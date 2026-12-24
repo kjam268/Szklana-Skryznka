@@ -31,6 +31,39 @@ export const Library: React.FC = () => {
     return `${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
   };
 
+  // 7-tier color scale for the Quality Percentage badge (Pass 1 preliminary vs Pass 2 verified)
+  const getQualityBadgeClass = (score: number, isDone: boolean, hasCodec: boolean): string => {
+    if (!hasCodec) {
+      return "bg-blue-600/85 text-white border-blue-400/30 border-dashed";
+    }
+    const base =
+      score >= 95
+        ? "bg-cyan-400/95 text-slate-950 border-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.65)]"
+        : score >= 85
+        ? "bg-emerald-500/95 text-slate-950 border-emerald-300/70"
+        : score >= 75
+        ? "bg-lime-400/95 text-slate-950 border-lime-200/70"
+        : score >= 62
+        ? "bg-yellow-400/95 text-slate-950 border-yellow-200/70"
+        : score >= 48
+        ? "bg-orange-500/95 text-white border-orange-300/70"
+        : score >= 30
+        ? "bg-rose-500/95 text-white border-rose-300/70"
+        : "bg-red-700/95 text-white border-red-400/70";
+    return isDone ? base : `${base} border-dashed opacity-90`;
+  };
+
+  const getQualityTierLabel = (score: number): string => {
+    const r = Math.round(score);
+    if (r >= 95) return "Reference Quality";
+    if (r >= 85) return "Excellent";
+    if (r >= 75) return "Very Good";
+    if (r >= 62) return "Good";
+    if (r >= 48) return "Fair";
+    if (r >= 30) return "Poor";
+    return "Critically Deficient";
+  };
+
   const capitalizeTitle = (title: string): string => {
     if (!title) return "";
     return title
@@ -1081,22 +1114,21 @@ export const Library: React.FC = () => {
                                     </div>
                                   );
                                 })}
-                                {details.files && details.files[0] && details.files[0].quality_score !== undefined && details.files[0].quality_score !== null && (
-                                  <div className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 shadow border ${
-                                    details.files[0].quality_score_done === 1
-                                      ? "bg-amber-500/90 text-white border-amber-400/20"
-                                      : (details.files[0].video_codec && details.files[0].video_codec !== "Unknown"
-                                          ? "bg-slate-500/90 text-white border-slate-400/20"
-                                          : "bg-blue-600/90 text-white border-blue-400/20")
-                                  }`}>
-                                    <Crown size={8} className="fill-current text-white" />
-                                    <span>
-                                      {details.files[0].video_codec && details.files[0].video_codec !== "Unknown"
-                                        ? Math.round(details.files[0].quality_score)
-                                        : "-"}
-                                    </span>
-                                  </div>
-                                )}
+                                {details.files && details.files[0] && details.files[0].quality_score !== undefined && details.files[0].quality_score !== null && (() => {
+                                  const f = details.files[0];
+                                  const hasCodec = Boolean(f.video_codec && f.video_codec !== "Unknown");
+                                  const isDone = f.quality_score_done === 1;
+                                  const pct = Math.round(f.quality_score!);
+                                  return (
+                                    <div
+                                      title={hasCodec ? `${pct}% — ${getQualityTierLabel(pct)} (${isDone ? "Pass 2 Verified" : "Pass 1 Quick Estimate"})` : "Pending Analysis"}
+                                      className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 shadow border ${getQualityBadgeClass(pct, isDone, hasCodec)}`}
+                                    >
+                                      <Crown size={8} className="fill-current" />
+                                      <span>{hasCodec ? `${isDone ? "" : "~"}${pct}%` : "-"}</span>
+                                    </div>
+                                  );
+                                })()}
                               </div>
 
                               {/* Live Background Analysis Progress Bar Overlay */}
@@ -1794,22 +1826,21 @@ export const Library: React.FC = () => {
                                 </div>
                               );
                             })}
-                            {details.files && details.files[0] && details.files[0].quality_score !== undefined && details.files[0].quality_score !== null && (
-                              <div className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 shadow border ${
-                                details.files[0].quality_score_done === 1
-                                  ? "bg-amber-500/90 text-white border-amber-400/20"
-                                  : (details.files[0].video_codec && details.files[0].video_codec !== "Unknown"
-                                      ? "bg-slate-500/90 text-white border-slate-400/20"
-                                      : "bg-blue-600/90 text-white border-blue-400/20")
-                              }`}>
-                                <Crown size={8} className="fill-current text-white" />
-                                <span>
-                                  {details.files[0].video_codec && details.files[0].video_codec !== "Unknown"
-                                    ? Math.round(details.files[0].quality_score)
-                                    : "-"}
-                                </span>
-                              </div>
-                            )}
+                            {details.files && details.files[0] && details.files[0].quality_score !== undefined && details.files[0].quality_score !== null && (() => {
+                              const f = details.files[0];
+                              const hasCodec = Boolean(f.video_codec && f.video_codec !== "Unknown");
+                              const isDone = f.quality_score_done === 1;
+                              const pct = Math.round(f.quality_score!);
+                              return (
+                                <div
+                                  title={hasCodec ? `${pct}% — ${getQualityTierLabel(pct)} (${isDone ? "Pass 2 Verified" : "Pass 1 Quick Estimate"})` : "Pending Analysis"}
+                                  className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 shadow border ${getQualityBadgeClass(pct, isDone, hasCodec)}`}
+                                >
+                                  <Crown size={8} className="fill-current" />
+                                  <span>{hasCodec ? `${isDone ? "" : "~"}${pct}%` : "-"}</span>
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           {/* Live Background Analysis Progress Bar Overlay */}
@@ -2143,15 +2174,23 @@ export const Library: React.FC = () => {
                           {selectedItem.files[0].file_path.split("/").pop()}
                         </span>
                       </div>
-                      <div className="flex justify-between border-b border-gray-900 pb-1.5">
+                      <div className="flex justify-between items-center border-b border-gray-900 pb-1.5">
                         <span className="text-gray-500">QUALITY SCORE:</span>
-                        <span className="text-accent font-bold">
-                          {selectedItem.files[0].quality_score !== undefined && selectedItem.files[0].quality_score !== null
-                            ? (selectedItem.files[0].video_codec && selectedItem.files[0].video_codec !== "Unknown"
-                                ? `${Math.round(selectedItem.files[0].quality_score)} / 100 (${selectedItem.files[0].quality_score_done === 1 ? "Phase 2 Complete" : "Phase 1 - Basic"})`
-                                : `- / 100 (Pending Analysis)`)
-                            : "N/A"}
-                        </span>
+                        {selectedItem.files[0].quality_score !== undefined && selectedItem.files[0].quality_score !== null ? (() => {
+                          const f = selectedItem.files[0];
+                          const hasCodec = Boolean(f.video_codec && f.video_codec !== "Unknown");
+                          const isDone = f.quality_score_done === 1;
+                          const pct = Math.round(f.quality_score!);
+                          return (
+                            <span className={`text-[10px] px-2 py-0.5 rounded font-extrabold border ${getQualityBadgeClass(pct, isDone, hasCodec)}`}>
+                              {hasCodec
+                                ? `${isDone ? "" : "~"}${pct}% · ${getQualityTierLabel(pct)} (${isDone ? "Verified" : "Quick Pass"})`
+                                : "Pending Analysis"}
+                            </span>
+                          );
+                        })() : (
+                          <span className="text-gray-500 font-bold">N/A</span>
+                        )}
                       </div>
                       <div className="flex justify-between">
                         <span className="text-gray-500">RESOLUTION:</span>

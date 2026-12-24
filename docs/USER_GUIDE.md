@@ -16,14 +16,15 @@
 7. [The Grid — 7-Day Broadcast Schedule Editor](#7-the-grid--7-day-broadcast-schedule-editor)
 8. [Schedule Templates & Channel Profiles](#8-schedule-templates--channel-profiles)
 9. [The Library — Media Asset Manager](#9-the-library--media-asset-manager)
-10. [Database Viewer — Bulk Metadata Spreadsheet](#10-database-viewer--bulk-metadata-spreadsheet)
-11. [Statistics — Analytics, Health & Genre Heatmap](#11-statistics--analytics-health--genre-heatmap)
-12. [Smart Suggestions & Acquisition Watchlist](#12-smart-suggestions--acquisition-watchlist)
-13. [Settings & Integrations](#13-settings--integrations)
-14. [System Tray & Background Automation](#14-system-tray--background-automation)
-15. [Auto-Updates (macOS & Windows)](#15-auto-updates-macos--windows)
-16. [Complete Keyboard Shortcuts Reference](#16-complete-keyboard-shortcuts-reference)
-17. [Troubleshooting & FAQ](#17-troubleshooting--faq)
+10. [Quality Scoring & Ratings Guide](#10-quality-scoring--ratings-guide)
+11. [Database Viewer — Bulk Metadata Spreadsheet](#11-database-viewer--bulk-metadata-spreadsheet)
+12. [Statistics — Analytics, Health & Genre Heatmap](#12-statistics--analytics-health--genre-heatmap)
+13. [Smart Suggestions & Acquisition Watchlist](#13-smart-suggestions--acquisition-watchlist)
+14. [Settings & Integrations](#14-settings--integrations)
+15. [System Tray & Background Automation](#15-system-tray--background-automation)
+16. [Auto-Updates (macOS & Windows)](#16-auto-updates-macos--windows)
+17. [Complete Keyboard Shortcuts Reference](#17-complete-keyboard-shortcuts-reference)
+18. [Troubleshooting & FAQ](#18-troubleshooting--faq)
 
 ---
 
@@ -258,7 +259,49 @@ Click any card to open its full inspector:
 
 ---
 
-## 10. Database Viewer — Bulk Metadata Spreadsheet
+## 10. Quality Scoring & Ratings Guide
+
+Szklana Skryznka evaluates every video file in your library against a **Reference Mastering Benchmark (`100%`)** — equivalent to a 4K UHD Blu-ray remux (`2160p` 10-bit HDR HEVC/AV1 at transparency bitrate + Lossless 7.1/Atmos audio in MKV/MP4).
+
+### Two-Pass Low-Resource Pipeline
+To keep your computer fast and quiet even when importing thousands of files, scoring runs in two passes using the **exact same 0–100% benchmark formula**:
+
+1. **Pass 1 — Quick Estimate (`~XX%`, dashed badge)**: Runs `ffprobe` on container/stream headers (~10 ms/file, zero video decoding) so every card immediately displays a preliminary quality percentage.
+2. **Pass 2 — Deep Verification (`XX%`, solid badge)**: Runs quietly in the background at low OS priority (`nice 15` / Below Normal, single-threaded) and automatically yields whenever a live HLS broadcast is transcoding:
+   - Measures **EBU R128 integrated loudness** (`-vn` audio-only, 6s sampled at 30% into the file).
+   - Samples **5 strategic keyframes** (`15%, 35%, 50%, 70%, 85%`) for sharpness (`blurdetect`) and compression macroblocking (`blockdetect`) with thermal breathers between frames.
+
+### How the 0–100% Score Is Calculated
+
+| Dimension | Weight | What It Measures |
+|---|---|---|
+| **Visual Quality** | **30%** | Resolution (`4K` / `1080p` / `720p` / `SD`), codec-normalized bitrate transparency, 10-bit/HDR color, frame rate, blended with Pass 2 frame sharpness/blockiness (`75% technical + 25% visual`). |
+| **Audio Quality** | **25%** | Codec tier (`TrueHD`/`DTS-HD`/`FLAC`/`PCM` > `EAC3`/`DTS`/`Opus` > `AAC`/`AC3` > `MP3`), channel layout (`7.1` / `5.1` / `Stereo` / `Mono`), sample rate (`96 kHz` / `48 kHz` / `44.1 kHz`), and EBU R128 loudness health (`-26` to `-14 LUFS`). |
+| **Encoding Quality** | **15%** | Codec generation & profile (`AV1` / `HEVC 10-bit` > `HEVC 8-bit` / `VP9` > `H.264 High` > legacy `MPEG-4`/`Xvid`), with bitrate-starvation deductions. |
+| **Container Quality** | **10%** | Modern `.mkv`/`.mp4`/`.m4v` vs legacy `.avi`/`.wmv`/`.flv`, plus bonuses for embedded subtitles and multi-track audio. |
+| **Compatibility** | **10%** | Direct hardware playout readiness vs HLS transcode requirement. |
+| **Integrity** | **5%** | Valid duration, non-zero dimensions, and intact audio/video streams. |
+| **Archival Quality** | **5%** | Lossless audio, 10-bit/HDR video, archival container, and multi-track/subtitle completeness. |
+
+### Quality Badge Color Scale
+
+| Score | Qualitative Tier | Badge Color |
+|---|---|---|
+| `95% – 100%` | **Reference Quality** | Cyan Glow |
+| `85% – 94%` | **Excellent** | Emerald |
+| `75% – 84%` | **Very Good** | Lime |
+| `62% – 74%` | **Good** | Yellow |
+| `48% – 61%` | **Fair** | Orange |
+| `30% – 47%` | **Poor** | Rose |
+| `< 30%` | **Critically Deficient** | Deep Red |
+
+### Content Ratings (IMDb, Rotten Tomatoes, TMDb)
+- **With OMDb API Key**: Real **IMDb** scores and **Rotten Tomatoes** percentages are fetched directly from OMDb.
+- **Without OMDb**: The base rating comes from **TMDb** `vote_average` (or TVmaze / Jikan for series/anime), and the Rotten Tomatoes indicator is approximated from the TMDb score (`rating × 10%`).
+
+---
+
+## 11. Database Viewer — Bulk Metadata Spreadsheet
 
 Powered by **AG Grid**, the Database Viewer exposes your entire catalog in an interactive spreadsheet:
 - **Live Autosave**: Double-click any editable cell (`LIBRARY TITLE`, `TYPE`, `YEAR`, `RUNTIME (SEC)`, `IMDb SCORE`, `RT SCORE`, `GENRES`, `TAGS`, `POSTER PATH/URL`) to edit and immediately persist to SQLite.
@@ -268,7 +311,7 @@ Powered by **AG Grid**, the Database Viewer exposes your entire catalog in an in
 
 ---
 
-## 11. Statistics — Analytics, Health & Genre Heatmap
+## 12. Statistics — Analytics, Health & Genre Heatmap
 
 Four top KPI cards summarize **Total Broadcast Plays**, **Catalog Runtime** (hours & days), **Indexed Assets**, and **Station Health Index**.
 
@@ -281,7 +324,7 @@ Five sub-tabs provide deep visibility:
 
 ---
 
-## 12. Smart Suggestions & Acquisition Watchlist
+## 13. Smart Suggestions & Acquisition Watchlist
 
 ### Smart Suggestions
 - Queries the offline **100,000-title reference database** (`all_movies`) excluding titles you already own.
@@ -295,7 +338,7 @@ Five sub-tabs provide deep visibility:
 
 ---
 
-## 13. Settings & Integrations
+## 14. Settings & Integrations
 
 Open **Settings** from the sidebar (4 tabs):
 
@@ -308,7 +351,7 @@ Open **Settings** from the sidebar (4 tabs):
 
 ---
 
-## 14. System Tray & Background Automation
+## 15. System Tray & Background Automation
 
 Szklana Skryznka installs a native **System Tray / macOS Menu Bar** icon showing real-time station telemetry:
 - Current worker status (`Idle`, `Importing: XX%`, `Phase 1: Analyzing ...`, `Processing: ... (XX%)`) with a live Unicode progress bar.
@@ -320,7 +363,7 @@ Szklana Skryznka installs a native **System Tray / macOS Menu Bar** icon showing
 
 ---
 
-## 15. Auto-Updates (macOS & Windows)
+## 16. Auto-Updates (macOS & Windows)
 
 Szklana Skryznka includes a cryptographically signed **Auto-Updater**:
 - **Automatic Check**: Shortly after launch, the app silently checks GitHub Releases (`latest.json`) for a newer version.
@@ -331,7 +374,7 @@ Szklana Skryznka includes a cryptographically signed **Auto-Updater**:
 
 ---
 
-## 16. Complete Keyboard Shortcuts Reference
+## 17. Complete Keyboard Shortcuts Reference
 
 Shortcuts are automatically disabled whenever your cursor is focused inside a text input, textarea, or select dropdown.
 
@@ -350,7 +393,7 @@ Shortcuts are automatically disabled whenever your cursor is focused inside a te
 
 ---
 
-## 17. Troubleshooting & FAQ
+## 18. Troubleshooting & FAQ
 
 ### Video shows "Initializing Live Broadcast Feed..." indefinitely
 - Verify FFmpeg is installed (`ffmpeg -version` in Terminal / PowerShell) or bundled in `src-tauri/binaries/`.

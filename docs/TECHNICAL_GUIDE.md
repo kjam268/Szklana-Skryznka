@@ -316,9 +316,26 @@ Audio is normalized to AAC Stereo `128k` / `44.1 kHz` with 4-second `independent
 
 ## 9. Video Quality Score (VQS), EBU R128 & Frame Sampling
 
-- **Phase 1 (Metadata Score)**: Weighted formula in `scanner::calculate_quality_score` combining resolution (4K=500, 1080p=200, 720p=100, SD=50), bitrate (10 pts/Mbps, cap 300), video codec (HEVC/AV1=50, H.264=30), HDR/10-bit (+50), profile/level (+40), audio channels (7.1=150, 5.1=100, Stereo=50), audio codec (DTS/TrueHD/Atmos=50, AAC/AC3/Opus=30), sample rate, frame rate, and EBU R128 loudness (`-30` to `-12` LUFS = +20).
-- **Phase 2 (Visual Sampling)**: `evaluate_visual_quality` samples 10 keyframes (every 10% of duration) with FFmpeg `blurdetect,blockdetect`, maps sharpness (60%) + blockiness (40%) to a `0–100` visual score, and blends `70% visual + 30% metadata`.
-- **On-Demand VQS Breakdown** (`media_engine::compute_video_quality_score`): Returns a 7-dimension `VideoQualityScore` object (`overall`, `visual_quality`, `audio_quality`, `encoding_quality`, `container_quality`, `integrity`, `compatibility`, `archival_quality`) plus actionable `deductions` and `recommendations`.
+Szklana Skryznka uses a **single unified Reference-Benchmarked scoring engine** in `src-tauri/src/media_engine.rs` (`compute_quality_score_unified`) shared by Pass 1, Pass 2, Library badges, Database Viewer, and the Inspector modal (`get_video_quality_score`).
+
+### Reference Benchmark (`100.0`)
+- **Video**: `4K (2160p)` · `10-bit+ HDR` (BT.2020 + PQ/HLG) · `AV1` / `HEVC Main 10` · codec-normalized transparency bitrate (`≥ 24 Mbps` 4K HEVC/AV1 or `≥ 40 Mbps` 4K H.264) · `≥ 23.976 fps`.
+- **Audio**: Lossless (`TrueHD/Atmos`, `DTS-HD MA`, `FLAC`, `PCM`) · `7.1` channels · `≥ 96 kHz` · broadcast-safe loudness (`-26` to `-14 LUFS`).
+
+### 7-Dimension Weights
+- **Visual Quality (30%)**: Resolution (`0–45`) + Codec-normalized bitrate transparency (`0–35`) + Color/HDR (`0–15`) + FPS (`0–5`); blended `75% technical + 25% sampled visual` when Pass 2 blur/block metrics exist.
+- **Audio Quality (25%)**: Codec tier (`0–45`) + Channels (`0–30`) + Sample rate (`0–15`) + EBU R128 / bitrate health (`0–10`).
+- **Encoding Quality (15%)**: Codec generation + bit-depth profile + bitrate-starvation penalty.
+- **Container Quality (10%)**: Modern container (`.mkv`/`.mp4`/`.m4v`) + embedded subtitle/multi-audio bonuses.
+- **Compatibility (10%)**: Direct WebKit playout vs HLS transcode requirement.
+- **Integrity (5%)**: Non-zero duration, valid video dimensions, valid audio stream.
+- **Archival Quality (5%)**: Lossless audio, 10-bit/HDR, archival container, multi-track/subtitles.
+
+### Low-Resource Pass 2 Execution (`lib.rs` & `media_engine.rs`)
+- **Auto-Yield**: Background Pass 2 checks `TranscoderState` and pauses automatically whenever live HLS transcoding is active.
+- **OS Low Priority**: Pass 2 FFmpeg subprocesses run with `-threads 1` and `setpriority(PRIO_PROCESS, 0, 15)` on Unix / `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW` on Windows.
+- **Audio-Only Loudness**: `run_ffmpeg_ebur128` passes `-vn -sn` and analyzes 6 seconds starting at 30% of duration (~90% less CPU than decoding video).
+- **Strategic Keyframe Sampling**: `evaluate_visual_quality` samples 5 frames (`15%, 35%, 50%, 70%, 85%`) with a `400 ms` breather between frames and a `2 s` cooldown between files.
 
 ---
 

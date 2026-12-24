@@ -1,4 +1,8 @@
 use serde_json::Value;
+use crate::models::{
+    AudioStreamInfo, ContainerInfo, MediaFileMetadata, QualityIssue, Recommendation,
+    SubtitleStreamInfo, UniversalMediaInfo, VideoQualityScore, VideoStreamInfo,
+};
 
 pub fn find_ffprobe() -> &'static str {
     let alt_paths = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"];
@@ -13,24 +17,73 @@ pub fn find_ffprobe() -> &'static str {
 pub fn find_ffmpeg() -> &'static str {
     let alt_paths = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", "ffmpeg"];
     for p in alt_paths {
-        if std::path::Path::new(p).exists() || p == "ffmpeg" {
-            if std::process::Command::new(p)
+        if (std::path::Path::new(p).exists() || p == "ffmpeg")
+            && std::process::Command::new(p)
                 .arg("-version")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok()
-            {
-                return p;
-            }
+        {
+            return p;
         }
     }
     "ffmpeg"
 }
 
+/// Apply low OS scheduling priority to background FFmpeg processes so foreground apps
+/// and live broadcast playback never experience CPU contention.
+fn apply_low_priority(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        // BELOW_NORMAL_PRIORITY_CLASS (0x00004000) | CREATE_NO_WINDOW (0x08000000)
+        cmd.creation_flags(0x00004000 | 0x08000000);
+    }
+}
+
 pub struct FrameMetrics {
     pub blur: f64,
     pub block: f64,
+}
+
+fn parse_frame_rate_str(fr_str: &str) -> f64 {
+    if let Some((num_s, den_s)) = fr_str.split_once('/') {
+        if let (Ok(num), Ok(den)) = (num_s.parse::<f64>(), den_s.parse::<f64>()) {
+            if den > 0.0 {
+                return (num / den * 1000.0).round() / 1000.0;
+            }
+        }
+    } else if let Ok(v) = fr_str.parse::<f64>() {
+        return v;
+    }
+    24.0
+}
+
+fn detect_bit_depth(pix_fmt: &str, profile: &str) -> u32 {
+    let pf = pix_fmt.to_lowercase();
+    let pr = profile.to_lowercase();
+    if pf.contains("12le") || pf.contains("12be") || pf.contains("p12") {
+        12
+    } else if pf.contains("10le")
+        || pf.contains("10be")
+        || pf.contains("p10")
+        || pr.contains("main 10")
+        || pr.contains("high 10")
+        || pr.contains("main10")
+    {
+        10
+    } else {
+        8
+    }
 }
 
 pub async fn run_ffprobe_json(file_path: &str) -> Result<Value, String> {
@@ -41,9 +94,9 @@ pub async fn run_ffprobe_json(file_path: &str) -> Result<Value, String> {
         "-v", "error",
         "-nostdin",
         "-show_entries", "format=duration,bit_rate,size,format_name,format_long_name,tags",
-        "-show_entries", "stream=index,codec_type,codec_name,codec_long_name,width,height,channels,channel_layout,bit_rate,r_frame_rate,sample_rate,tags,color_space,color_transfer,color_primaries,profile,level,disposition",
+        "-show_entries", "stream=index,codec_type,codec_name,codec_long_name,pix_fmt,width,height,channels,channel_layout,bit_rate,r_frame_rate,sample_rate,tags,color_space,color_transfer,color_primaries,profile,level,disposition",
         "-of", "json",
-        file_path
+        file_path,
     ]);
 
     let output = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output())
@@ -64,19 +117,23 @@ pub async fn run_ffprobe_json(file_path: &str) -> Result<Value, String> {
     Ok(parsed)
 }
 
+/// Low-resource single-frame blur/blockiness probe (1 thread, low OS priority).
 pub async fn run_ffmpeg_frame_metrics(file_path: &str, timestamp: f64) -> Result<FrameMetrics, String> {
     let exe = find_ffmpeg();
     let mut cmd = tokio::process::Command::new(exe);
     cmd.kill_on_drop(true);
+    apply_low_priority(&mut cmd);
     cmd.args([
         "-nostdin",
-        "-threads", "2",
+        "-threads", "1",
         "-ss", &format!("{:.2}", timestamp),
         "-i", file_path,
         "-vframes", "1",
+        "-an",
+        "-sn",
         "-vf", "blurdetect,blockdetect,metadata=print:file=-",
         "-f", "null",
-        "-"
+        "-",
     ]);
 
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
@@ -91,20 +148,19 @@ pub async fn run_ffmpeg_frame_metrics(file_path: &str, timestamp: f64) -> Result
     let stderr_str = String::from_utf8_lossy(&output.stderr);
     let stdout_str = String::from_utf8_lossy(&output.stdout);
 
-    // Parse the output for blurdetect and blockdetect metadata printed to stdout/stderr
     let mut blur = 0.0;
     let mut block = 0.0;
 
     for line in stdout_str.lines().chain(stderr_str.lines()) {
         if line.contains("lavfi.blur=") {
-            if let Some(val_str) = line.split('=').last() {
+            if let Some(val_str) = line.split('=').next_back() {
                 if let Ok(v) = val_str.trim().parse::<f64>() {
                     blur = v;
                 }
             }
         }
         if line.contains("lavfi.block=") {
-            if let Some(val_str) = line.split('=').last() {
+            if let Some(val_str) = line.split('=').next_back() {
                 if let Ok(v) = val_str.trim().parse::<f64>() {
                     block = v;
                 }
@@ -115,30 +171,45 @@ pub async fn run_ffmpeg_frame_metrics(file_path: &str, timestamp: f64) -> Result
     Ok(FrameMetrics { blur, block })
 }
 
-pub async fn run_ffmpeg_ebur128(file_path: &str) -> Result<f64, String> {
+/// Low-resource EBU R128 loudness probe:
+/// - Passes `-vn` (skips video decoding completely — ~90% less CPU)
+/// - Seeks to 30% into the file (avoids silent opening logos) and analyzes 6 seconds
+/// - Runs single-threaded at low OS priority
+pub async fn run_ffmpeg_ebur128(file_path: &str, duration_sec: i32) -> Result<f64, String> {
     let exe = find_ffmpeg();
     let mut cmd = tokio::process::Command::new(exe);
     cmd.kill_on_drop(true);
+    apply_low_priority(&mut cmd);
+
+    let seek_sec = if duration_sec > 30 {
+        (duration_sec as f64) * 0.30
+    } else {
+        0.0
+    };
+
     cmd.args([
         "-nostdin",
-        "-threads", "2",
-        "-t", "10",
+        "-threads", "1",
+        "-ss", &format!("{:.1}", seek_sec),
+        "-t", "6",
         "-i", file_path,
+        "-vn",
+        "-sn",
         "-filter_complex", "ebur128=peak=true",
         "-f", "null",
-        "-"
+        "-",
     ]);
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+    let output = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output())
         .await
-        .map_err(|_| "ffmpeg ebur128 timed out after 15 seconds".to_string())?
+        .map_err(|_| "ffmpeg ebur128 timed out after 12 seconds".to_string())?
         .map_err(|e| format!("Failed to execute ffmpeg ebur128: {}", e))?;
-    
+
     let stderr_str = String::from_utf8_lossy(&output.stderr);
-    let mut loudness = -23.0; // standard default
+    let mut loudness = -23.0;
     for line in stderr_str.lines() {
         if line.contains("I:") && line.contains("LUFS") {
-            if let Some(val_str) = line.split("I:").last() {
+            if let Some(val_str) = line.rsplit("I:").next() {
                 let clean_val = val_str.replace("LUFS", "").trim().to_string();
                 if let Ok(v) = clean_val.parse::<f64>() {
                     loudness = v;
@@ -149,163 +220,370 @@ pub async fn run_ffmpeg_ebur128(file_path: &str) -> Result<f64, String> {
     Ok(loudness)
 }
 
-use crate::models::{QualityIssue, Recommendation, VideoQualityScore};
-
-/// Center compression function mapping raw scores to central range per evaluation directives
-fn compress_to_center(raw: f32) -> f32 {
-    let compressed = 30.0 + (raw.clamp(0.0, 100.0) * 0.40);
-    (compressed * 10.0).round() / 10.0
+/// Structured input for the unified Reference-Benchmarked Quality Scorer (0.0 – 100.0).
+/// Benchmark 100.0 = 4K UHD 10-bit+ HDR AV1/HEVC (≥25 Mbps) + Lossless 7.1/Atmos (≥48-96 kHz, broadcast-safe LUFS) in MKV/MP4.
+pub struct QualityScoreInput<'a> {
+    pub file_path: &'a str,
+    pub height: i64,
+    pub duration_sec: f64,
+    pub video_bitrate_bps: Option<i64>,
+    pub frame_rate: Option<f64>,
+    pub video_codec: &'a str,
+    pub video_profile: &'a str,
+    pub bit_depth: u32,
+    pub is_hdr: bool,
+    pub has_audio: bool,
+    pub audio_codec: &'a str,
+    pub audio_channels: i32,
+    pub audio_sample_rate_hz: u32,
+    pub audio_bitrate_bps: i64,
+    pub audio_track_count: usize,
+    pub subtitle_track_count: usize,
+    pub visual_frame_score: Option<f64>, // Phase 2 blur/block score (0–100)
+    pub ebur128_loudness: Option<f64>,   // Phase 2 integrated LUFS
 }
 
-fn get_qualitative_label(score: f32) -> String {
-    match score as u32 {
-        98..=100 => "Reference Quality".to_string(),
-        95..=97 => "Excellent".to_string(),
-        90..=94 => "Very Good".to_string(),
-        80..=89 => "Good".to_string(),
-        70..=79 => "Fair".to_string(),
-        60..=69 => "Acceptable".to_string(),
-        40..=59 => "Poor".to_string(),
-        20..=39 => "Very Poor".to_string(),
+pub fn get_qualitative_label(score: f32) -> String {
+    match score.round() as u32 {
+        95..=100 => "Reference Quality".to_string(),
+        85..=94 => "Excellent".to_string(),
+        75..=84 => "Very Good".to_string(),
+        62..=74 => "Good".to_string(),
+        48..=61 => "Fair".to_string(),
+        30..=47 => "Poor".to_string(),
         _ => "Critically Deficient".to_string(),
     }
 }
 
-pub async fn compute_video_quality_score(file_path: &str) -> Result<VideoQualityScore, String> {
-    let metadata = run_ffprobe_json(file_path).await.unwrap_or(Value::Null);
+/// Unified Reference-Benchmarked Quality Scorer (0.0 – 100.0, no artificial center compression).
+/// Used by both Pass 1 (fast ffprobe estimate), Pass 2 (deep verification), and Inspector VQS.
+pub fn compute_quality_score_unified(input: &QualityScoreInput<'_>) -> VideoQualityScore {
     let mut deductions = Vec::new();
     let mut recommendations = Vec::new();
 
-    let streams = metadata.get("streams").and_then(|s| s.as_array());
-    let format_obj = metadata.get("format");
-    let _bitrate = format_obj
-        .and_then(|f| f.get("bit_rate"))
-        .and_then(|b| b.as_str())
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
+    let v_codec = input.video_codec.to_lowercase();
+    let a_codec = input.audio_codec.to_lowercase();
+    let profile = input.video_profile.to_lowercase();
+    let ext = input.file_path.rsplit('.').next().unwrap_or("").to_lowercase();
 
-    let video_stream = streams.and_then(|arr| arr.iter().find(|s| s.get("codec_type").and_then(|c| c.as_str()) == Some("video")));
-    let audio_stream = streams.and_then(|arr| arr.iter().find(|s| s.get("codec_type").and_then(|c| c.as_str()) == Some("audio")));
+    // Codec efficiency multiplier relative to H.264 (HEVC/AV1 need ~55-65% of H.264 bitrate for equal transparency)
+    let is_modern_vcodec = v_codec.contains("av1") || v_codec.contains("hevc") || v_codec.contains("h265") || v_codec.contains("h.265");
+    let is_h264 = v_codec.contains("h264") || v_codec.contains("h.264") || v_codec.contains("avc");
+    let is_vp9 = v_codec.contains("vp9");
+    let is_legacy_vcodec = v_codec.contains("mpeg2") || v_codec.contains("mpeg4") || v_codec.contains("msmpeg") || v_codec.contains("xvid") || v_codec.contains("divx");
 
-    let height = video_stream.and_then(|s| s.get("height")).and_then(|v| v.as_i64()).unwrap_or(0);
-    let v_codec = video_stream.and_then(|s| s.get("codec_name")).and_then(|v| v.as_str()).unwrap_or("unknown");
-    let a_codec = audio_stream.and_then(|s| s.get("codec_name")).and_then(|v| v.as_str()).unwrap_or("none");
-    let channels = audio_stream.and_then(|s| s.get("channels")).and_then(|v| v.as_i64()).unwrap_or(2);
+    let codec_eff_factor = if is_modern_vcodec {
+        0.60
+    } else if is_vp9 {
+        0.70
+    } else if is_h264 {
+        1.00
+    } else {
+        1.35
+    };
 
-    // 1. Visual Quality Score (Raw 0-100)
-    let mut raw_visual = 85.0f32;
-    if height >= 2160 {
-        raw_visual += 10.0;
-    } else if height >= 1080 {
-        raw_visual += 5.0;
-    } else if height < 720 && height > 0 {
-        raw_visual -= 15.0;
+    // ── 1. VISUAL QUALITY (0 – 100, Weight 30%) ─────────────────────────────────
+    // Resolution (0–45)
+    let res_pts: f32 = if input.height >= 2160 {
+        45.0
+    } else if input.height >= 1080 {
+        34.0
+    } else if input.height >= 720 {
+        22.0
+    } else if input.height > 0 {
+        10.0
+    } else {
+        0.0
+    };
+
+    if input.height > 0 && input.height < 720 {
         deductions.push(QualityIssue {
             category: "Visual".to_string(),
-            description: "Sub-HD resolution (SD video content).".to_string(),
-            penalty: 15.0,
+            description: format!("Sub-HD resolution ({}p SD source).", input.height),
+            penalty: 24.0,
         });
         recommendations.push(Recommendation {
-            action: "Upscale / Replace".to_string(),
-            expected_gain: 10.0,
-            description: "Upgrade source file to HD/4K copy.".to_string(),
+            action: "Upgrade to HD / 4K".to_string(),
+            expected_gain: 18.0,
+            description: "Replace SD source with a 1080p or 4K Blu-ray/WEB-DL master.".to_string(),
         });
     }
 
-    // 2. Encoding Quality (Raw 0-100)
-    let mut raw_encoding = 80.0f32;
-    match v_codec.to_lowercase().as_str() {
-        "av1" | "hevc" | "h265" => raw_encoding += 10.0,
-        "h264" => raw_encoding += 5.0,
-        "mpeg2video" | "mpeg4" | "msmpeg4v3" | "xvid" => {
-            raw_encoding -= 20.0;
-            deductions.push(QualityIssue {
-                category: "Encoding".to_string(),
-                description: "Legacy video codec detected.".to_string(),
-                penalty: 20.0,
-            });
-            recommendations.push(Recommendation {
-                action: "Transcode to AV1/H.264".to_string(),
-                expected_gain: 15.0,
-                description: "Transcode source to modern AV1 or H.264 codec.".to_string(),
-            });
-        }
-        _ => {}
+    // Codec-normalized Bitrate Transparency (0–35)
+    // Transparency benchmark (H.264 equivalent Mbps): 4K=40, 1080p=16, 720p=8, SD=4
+    let ref_mbps_h264 = if input.height >= 2160 {
+        40.0
+    } else if input.height >= 1080 {
+        16.0
+    } else if input.height >= 720 {
+        8.0
+    } else {
+        4.0
+    };
+    let target_mbps = ref_mbps_h264 * codec_eff_factor;
+    let mbps = input.video_bitrate_bps.unwrap_or(0) as f64 / 1_000_000.0;
+    let bitrate_ratio = if mbps > 0.0 && target_mbps > 0.0 {
+        (mbps / target_mbps).clamp(0.0, 1.0)
+    } else {
+        0.55 // neutral fallback when container omits bitrate
+    };
+    let bitrate_pts = (bitrate_ratio as f32) * 35.0;
+
+    if mbps > 0.0 && bitrate_ratio < 0.25 {
+        deductions.push(QualityIssue {
+            category: "Visual".to_string(),
+            description: format!("Low bitrate ({:.1} Mbps) for {}p — compression artifacts likely.", mbps, input.height),
+            penalty: 15.0,
+        });
     }
 
-    // 3. Audio Quality (Raw 0-100)
-    let mut raw_audio = 80.0f32;
-    if a_codec == "none" {
-        raw_audio = 40.0;
+    // Color Depth & HDR (0–15)
+    let color_pts: f32 = if input.is_hdr && input.bit_depth >= 10 {
+        15.0
+    } else if input.bit_depth >= 10 || input.is_hdr {
+        10.0
+    } else {
+        5.0
+    };
+
+    // Frame Rate (0–5)
+    let fps = input.frame_rate.unwrap_or(24.0);
+    let fps_pts: f32 = if fps >= 23.9 { 5.0 } else if fps >= 15.0 { 3.0 } else { 1.0 };
+
+    let technical_visual = (res_pts + bitrate_pts + color_pts + fps_pts).clamp(0.0, 100.0);
+    // If Phase 2 visual frame sampling ran, blend 75% technical + 25% sampled visual quality
+    let visual_quality = match input.visual_frame_score {
+        Some(v_score) => ((technical_visual * 0.75) + ((v_score as f32).clamp(0.0, 100.0) * 0.25)).clamp(0.0, 100.0),
+        None => technical_visual,
+    };
+
+    // ── 2. AUDIO QUALITY (0 – 100, Weight 25%) ──────────────────────────────────
+    let is_lossless_audio = a_codec.contains("truehd")
+        || a_codec.contains("dts-hd")
+        || a_codec.contains("dtshd")
+        || a_codec.contains("flac")
+        || a_codec.contains("pcm")
+        || a_codec.contains("alac")
+        || a_codec.contains("mlp")
+        || a_codec.contains("atmos");
+    let is_high_audio = a_codec.contains("eac3") || a_codec.contains("dts") || a_codec.contains("opus");
+    let is_std_audio = a_codec.contains("aac") || a_codec.contains("ac3");
+
+    let audio_quality: f32 = if !input.has_audio || a_codec == "none" || a_codec.is_empty() {
         deductions.push(QualityIssue {
             category: "Audio".to_string(),
-            description: "No audio stream present.".to_string(),
-            penalty: 40.0,
+            description: "No audio stream present in media file.".to_string(),
+            penalty: 100.0,
         });
-    } else if channels >= 6 {
-        raw_audio += 10.0;
-    }
+        0.0
+    } else {
+        // Codec tier (0–45)
+        let a_codec_pts: f32 = if is_lossless_audio {
+            45.0
+        } else if is_high_audio {
+            34.0
+        } else if is_std_audio {
+            25.0
+        } else {
+            12.0
+        };
 
-    // 4. Container & Compatibility Quality (Raw 0-100)
-    let mut raw_container = 85.0f32;
-    let mut raw_compatibility = 85.0f32;
-    let ext = file_path.rsplit('.').next().unwrap_or("").to_lowercase();
-    if ext == "avi" || ext == "wmv" || ext == "flv" {
-        raw_container -= 15.0;
-        raw_compatibility -= 20.0;
+        // Channels (0–30)
+        let ch_pts: f32 = if input.audio_channels >= 8 {
+            30.0 // 7.1
+        } else if input.audio_channels >= 6 {
+            24.0 // 5.1
+        } else if input.audio_channels >= 2 {
+            14.0 // Stereo
+        } else {
+            6.0  // Mono
+        };
+
+        // Sample rate (0–15)
+        let sr_pts: f32 = if input.audio_sample_rate_hz >= 96000 {
+            15.0
+        } else if input.audio_sample_rate_hz >= 48000 {
+            12.0
+        } else if input.audio_sample_rate_hz >= 44100 {
+            9.0
+        } else {
+            4.0
+        };
+
+        // Loudness / Audio Bitrate health (0–10)
+        let mut health_pts: f32 = 8.0;
+        if let Some(lufs) = input.ebur128_loudness {
+            if (-26.0..=-14.0).contains(&lufs) {
+                health_pts = 10.0;
+            } else if (-32.0..=-10.0).contains(&lufs) {
+                health_pts = 7.0;
+            } else {
+                health_pts = 3.0;
+                deductions.push(QualityIssue {
+                    category: "Audio".to_string(),
+                    description: format!("Non-standard loudness ({:.1} LUFS — broadcast target is -24 to -14 LUFS).", lufs),
+                    penalty: 7.0,
+                });
+            }
+        } else if input.audio_bitrate_bps > 0 && input.audio_bitrate_bps < 96_000 && !is_lossless_audio {
+            health_pts = 3.0;
+            deductions.push(QualityIssue {
+                category: "Audio".to_string(),
+                description: format!("Low audio bitrate ({} kbps).", input.audio_bitrate_bps / 1000),
+                penalty: 5.0,
+            });
+        }
+
+        (a_codec_pts + ch_pts + sr_pts + health_pts).clamp(0.0, 100.0)
+    };
+
+    // ── 3. ENCODING QUALITY (0 – 100, Weight 15%) ───────────────────────────────
+    let mut encoding_quality: f32 = if is_modern_vcodec && input.bit_depth >= 10 {
+        100.0
+    } else if is_modern_vcodec || is_vp9 {
+        88.0
+    } else if is_h264 && profile.contains("high") {
+        82.0
+    } else if is_h264 {
+        72.0
+    } else if is_legacy_vcodec {
         deductions.push(QualityIssue {
-            category: "Container".to_string(),
-            description: "Legacy container format (AVI/WMV/FLV).".to_string(),
-            penalty: 15.0,
+            category: "Encoding".to_string(),
+            description: format!("Legacy video codec ({}) detected.", input.video_codec.to_uppercase()),
+            penalty: 35.0,
         });
         recommendations.push(Recommendation {
-            action: "Remux to MP4/MKV".to_string(),
-            expected_gain: 12.0,
-            description: "Remux file container into modern MP4 or MKV format.".to_string(),
+            action: "Transcode to HEVC / AV1".to_string(),
+            expected_gain: 14.0,
+            description: "Re-encode or replace legacy codec with modern 10-bit HEVC or H.264.".to_string(),
         });
+        35.0
+    } else {
+        60.0
+    };
+
+    if mbps > 0.0 && bitrate_ratio < 0.25 {
+        encoding_quality = (encoding_quality - 15.0).max(10.0);
     }
 
-    // 5. Integrity & Archival (Raw 0-100)
-    let raw_integrity = 90.0f32;
-    let raw_archival = 80.0f32;
+    // ── 4. CONTAINER QUALITY (0 – 100, Weight 10%) ──────────────────────────────
+    let mut container_quality: f32 = match ext.as_str() {
+        "mkv" | "mp4" | "m4v" => 90.0,
+        "mov" | "webm" => 80.0,
+        "avi" | "wmv" | "flv" => {
+            deductions.push(QualityIssue {
+                category: "Container".to_string(),
+                description: format!("Legacy container format (.{}).", ext),
+                penalty: 25.0,
+            });
+            recommendations.push(Recommendation {
+                action: "Remux to MKV / MP4".to_string(),
+                expected_gain: 8.0,
+                description: "Losslessly remux into a modern MKV or MP4 container.".to_string(),
+            });
+            40.0
+        }
+        _ => 70.0,
+    };
+    if input.subtitle_track_count > 0 {
+        container_quality += 5.0;
+    }
+    if input.audio_track_count > 1 {
+        container_quality += 5.0;
+    }
+    container_quality = container_quality.clamp(0.0, 100.0);
 
-    let raw_overall = (raw_visual * 0.30)
-        + (raw_encoding * 0.20)
-        + (raw_audio * 0.20)
-        + (raw_container * 0.10)
-        + (raw_integrity * 0.10)
-        + (raw_compatibility * 0.10);
+    // ── 5. COMPATIBILITY (0 – 100, Weight 10%) ──────────────────────────────────
+    let compatibility: f32 = if (ext == "mp4" || ext == "m4v" || ext == "mov") && is_h264 && (is_std_audio || !input.has_audio) {
+        100.0 // Direct hardware playout without transcode
+    } else if ext == "mp4" || ext == "mkv" || ext == "mov" {
+        if is_modern_vcodec { 82.0 } else { 88.0 }
+    } else if ext == "avi" || ext == "wmv" || ext == "flv" {
+        45.0
+    } else {
+        70.0
+    };
 
-    let overall = compress_to_center(raw_overall);
-    let visual_quality = compress_to_center(raw_visual);
-    let audio_quality = compress_to_center(raw_audio);
-    let encoding_quality = compress_to_center(raw_encoding);
-    let container_quality = compress_to_center(raw_container);
-    let integrity = compress_to_center(raw_integrity);
-    let compatibility = compress_to_center(raw_compatibility);
-    let archival_quality = compress_to_center(raw_archival);
+    // ── 6. INTEGRITY (0 – 100, Weight 5%) ───────────────────────────────────────
+    let mut integrity: f32 = 10.0;
+    if input.duration_sec > 0.0 { integrity += 40.0; }
+    if input.height > 0 { integrity += 30.0; }
+    if input.has_audio { integrity += 20.0; }
+    integrity = integrity.clamp(0.0, 100.0);
 
-    let qualitative_rating = get_qualitative_label(overall);
+    // ── 7. ARCHIVAL QUALITY (0 – 100, Weight 5%) ────────────────────────────────
+    let mut archival_quality: f32 = 10.0;
+    if is_lossless_audio { archival_quality += 35.0; } else if is_high_audio { archival_quality += 20.0; } else if is_std_audio { archival_quality += 10.0; }
+    if input.is_hdr && input.bit_depth >= 10 { archival_quality += 30.0; } else if input.bit_depth >= 10 { archival_quality += 20.0; } else if input.height >= 1080 { archival_quality += 10.0; }
+    if ext == "mkv" || ext == "mp4" { archival_quality += 15.0; }
+    if input.subtitle_track_count > 0 || input.audio_track_count > 1 { archival_quality += 10.0; }
+    archival_quality = archival_quality.clamp(0.0, 100.0);
 
-    Ok(VideoQualityScore {
+    // ── WEIGHTED OVERALL SCORE (0.0 – 100.0) ────────────────────────────────────
+    let overall_raw = (visual_quality * 0.30)
+        + (audio_quality * 0.25)
+        + (encoding_quality * 0.15)
+        + (container_quality * 0.10)
+        + (compatibility * 0.10)
+        + (integrity * 0.05)
+        + (archival_quality * 0.05);
+
+    let round1 = |v: f32| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+    let overall = round1(overall_raw);
+    let confidence = if input.visual_frame_score.is_some() && input.ebur128_loudness.is_some() {
+        96.0
+    } else {
+        78.0
+    };
+
+    VideoQualityScore {
         overall,
-        visual_quality,
-        audio_quality,
-        encoding_quality,
-        container_quality,
-        integrity,
-        compatibility,
-        archival_quality,
-        confidence: 85.0,
-        qualitative_rating,
+        visual_quality: round1(visual_quality),
+        audio_quality: round1(audio_quality),
+        encoding_quality: round1(encoding_quality),
+        container_quality: round1(container_quality),
+        integrity: round1(integrity),
+        compatibility: round1(compatibility),
+        archival_quality: round1(archival_quality),
+        confidence,
+        qualitative_rating: get_qualitative_label(overall),
         deductions,
         recommendations,
-    })
+    }
 }
 
-use crate::models::{
-    AudioStreamInfo, ContainerInfo, MediaFileMetadata, SubtitleStreamInfo, UniversalMediaInfo, VideoStreamInfo
-};
+pub async fn compute_video_quality_score(
+    file_path: &str,
+    visual_frame_score: Option<f64>,
+    ebur128_loudness: Option<f64>,
+) -> Result<VideoQualityScore, String> {
+    let info = probe_universal_media(file_path).await?;
+    let v = info.video_streams.first();
+    let a = info.audio_streams.first();
+
+    let input = QualityScoreInput {
+        file_path,
+        height: v.map(|s| s.height as i64).unwrap_or(0),
+        duration_sec: info.container.duration_sec,
+        video_bitrate_bps: if info.container.bitrate > 0 { Some(info.container.bitrate) } else { None },
+        frame_rate: v.map(|s| s.frame_rate),
+        video_codec: v.map(|s| s.codec_name.as_str()).unwrap_or("unknown"),
+        video_profile: v.map(|s| s.profile.as_str()).unwrap_or("unknown"),
+        bit_depth: v.map(|s| s.bit_depth).unwrap_or(8),
+        is_hdr: v.map(|s| s.is_hdr).unwrap_or(false),
+        has_audio: a.is_some(),
+        audio_codec: a.map(|s| s.codec_name.as_str()).unwrap_or("none"),
+        audio_channels: a.map(|s| s.channels as i32).unwrap_or(0),
+        audio_sample_rate_hz: a.map(|s| s.sample_rate).unwrap_or(48000),
+        audio_bitrate_bps: a.map(|s| s.bitrate).unwrap_or(0),
+        audio_track_count: info.audio_streams.len(),
+        subtitle_track_count: info.subtitle_streams.len(),
+        visual_frame_score,
+        ebur128_loudness,
+    };
+
+    Ok(compute_quality_score_unified(&input))
+}
 
 pub struct MediaReader {
     pub file_path: String,
@@ -346,15 +624,16 @@ pub async fn extract_thumbnail_frame(file_path: &str, timestamp_sec: f64) -> Res
 
     let mut cmd = tokio::process::Command::new(exe);
     cmd.kill_on_drop(true);
+    apply_low_priority(&mut cmd);
     cmd.args([
         "-nostdin",
-        "-threads", "2",
+        "-threads", "1",
         "-ss", &format!("{:.2}", timestamp_sec),
         "-i", file_path,
         "-vframes", "1",
         "-q:v", "2",
         "-y",
-        out_file.to_str().unwrap_or("")
+        out_file.to_str().unwrap_or(""),
     ]);
 
     let output = tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output())
@@ -431,9 +710,21 @@ pub async fn probe_universal_media(file_path: &str) -> Result<UniversalMediaInfo
                     let width = stream.get("width").and_then(|w| w.as_u64()).unwrap_or(0) as u32;
                     let height = stream.get("height").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
                     let profile = stream.get("profile").and_then(|p| p.as_str()).unwrap_or("Main").to_string();
+                    let pix_fmt = stream.get("pix_fmt").and_then(|p| p.as_str()).unwrap_or("");
                     let level = stream.get("level").and_then(|l| l.as_i64()).unwrap_or(0);
+                    let color_space = stream.get("color_space").and_then(|c| c.as_str()).unwrap_or("bt709").to_string();
                     let color_transfer = stream.get("color_transfer").and_then(|c| c.as_str()).unwrap_or("bt709").to_string();
-                    let is_hdr = color_transfer.contains("smpte2084") || color_transfer.contains("arib-std-b67");
+                    let color_primaries = stream.get("color_primaries").and_then(|c| c.as_str()).unwrap_or("bt709").to_string();
+                    let is_hdr = color_transfer.contains("smpte2084")
+                        || color_transfer.contains("arib-std-b67")
+                        || color_primaries.contains("bt2020")
+                        || color_space.contains("bt2020");
+                    let bit_depth = detect_bit_depth(pix_fmt, &profile);
+                    let frame_rate = stream
+                        .get("r_frame_rate")
+                        .and_then(|f| f.as_str())
+                        .map(parse_frame_rate_str)
+                        .unwrap_or(24.0);
 
                     video_streams.push(VideoStreamInfo {
                         index: stream_index,
@@ -443,16 +734,16 @@ pub async fn probe_universal_media(file_path: &str) -> Result<UniversalMediaInfo
                         level,
                         width,
                         height,
-                        bit_depth: 8,
-                        frame_rate: 24.0,
-                        color_space: stream.get("color_space").and_then(|c| c.as_str()).unwrap_or("bt709").to_string(),
+                        bit_depth,
+                        frame_rate,
+                        color_space,
                         color_transfer,
-                        color_primaries: stream.get("color_primaries").and_then(|c| c.as_str()).unwrap_or("bt709").to_string(),
+                        color_primaries,
                         is_hdr,
                     });
                 }
                 "audio" => {
-                    let sample_rate = stream.get("sample_rate").and_then(|s| s.as_str()).and_then(|s| s.parse::<u32>().ok()).unwrap_or(44100);
+                    let sample_rate = stream.get("sample_rate").and_then(|s| s.as_str()).and_then(|s| s.parse::<u32>().ok()).unwrap_or(48000);
                     let channels = stream.get("channels").and_then(|c| c.as_u64()).unwrap_or(2) as u32;
                     let lang = stream.get("tags").and_then(|t| t.get("language")).and_then(|l| l.as_str()).unwrap_or("und").to_string();
                     let channel_layout = stream.get("channel_layout").and_then(|c| c.as_str()).unwrap_or("").to_string();

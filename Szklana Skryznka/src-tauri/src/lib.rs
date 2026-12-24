@@ -566,23 +566,13 @@ pub fn run() {
                                     let path = std::path::Path::new(&file_path);
                                     let meta = scanner::extract_metadata(path).await;
 
-                                    // Calculate initial metadata score
-                                    let initial_score = scanner::calculate_quality_score(
-                                        &meta.resolution,
-                                        meta.video_bitrate,
-                                        meta.audio_channels,
-                                        &meta.video_codec,
-                                        &meta.audio_codec,
-                                        meta.frame_rate,
-                                        &meta.color_space,
-                                        &meta.color_transfer,
-                                        &meta.color_primaries,
-                                        &meta.video_profile,
-                                        meta.video_level,
-                                        &meta.audio_sample_rate,
+                                    // Calculate Pass 1 fast metadata score using unified 0–100 benchmark
+                                    let initial_score = scanner::calculate_quality_score_from_meta(
+                                        &file_path,
+                                        &meta,
                                         None,
                                         None,
-                                     );
+                                    );
 
                                     // Update database with ffprobe details and initial quality_score (done = 0)
                                     let _ = sqlx::query(
@@ -641,6 +631,27 @@ pub fn run() {
                             }
                         }
 
+                        // --- Stage 2: Yield automatically if a live HLS broadcast transcode is active ---
+                        let is_transcoding_live = {
+                            if let Some(transcoder) = worker_handle.try_state::<commands::TranscoderState>() {
+                                let mut proc_lock = transcoder.process.lock().await;
+                                if let Some(ref mut child) = *proc_lock {
+                                    matches!(child.try_wait(), Ok(None))
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+
+                        if is_transcoding_live {
+                            let _ = status_item_clone.set_text("Live Broadcast Active (Analysis Yielded)");
+                            let _ = progress_item_clone.set_text("");
+                            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                            continue;
+                        }
+
                         // --- Stage 2: Pick next pending job from analysis_jobs queue ---
                         let next_job: Option<(String, String, String, String)> = sqlx::query_as(
                             "SELECT id, media_file_id, file_path, job_type FROM analysis_jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
@@ -675,8 +686,8 @@ pub fn run() {
                             let path = std::path::Path::new(&file_path);
                             let meta = scanner::extract_metadata(path).await;
 
-                            // Run Phase 2 analysis
-                            let loudness = crate::media_engine::run_ffmpeg_ebur128(&file_path).await.ok();
+                            // Run Phase 2 low-resource analysis (-vn loudness + 5 strategic keyframes)
+                            let loudness = crate::media_engine::run_ffmpeg_ebur128(&file_path, meta.duration).await.ok();
 
                             let visual_score = evaluate_visual_quality(
                                 &job_id,
@@ -692,19 +703,9 @@ pub fn run() {
 
                             let vmaf_score = visual_score;
 
-                            let score = scanner::calculate_quality_score(
-                                &meta.resolution,
-                                meta.video_bitrate,
-                                meta.audio_channels,
-                                &meta.video_codec,
-                                &meta.audio_codec,
-                                meta.frame_rate,
-                                &meta.color_space,
-                                &meta.color_transfer,
-                                &meta.color_primaries,
-                                &meta.video_profile,
-                                meta.video_level,
-                                &meta.audio_sample_rate,
+                            let score = scanner::calculate_quality_score_from_meta(
+                                &file_path,
+                                &meta,
                                 vmaf_score,
                                 loudness,
                             );
@@ -762,6 +763,9 @@ pub fn run() {
                             // Run second-layer deduplication pass
                             let _ = scanner::run_second_layer_deduplication(&worker_pool).await;
                             let _ = worker_handle.emit("library-updated", ());
+
+                            // Thermal/IO breather between files so background scoring stays silent
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
                             if let Some(tray) = worker_handle.tray_by_id("main-tray") {
                                 let _ = tray.set_tooltip(Some("Szklana Skryznka: Idle".to_string()));
@@ -959,12 +963,12 @@ async fn evaluate_visual_quality<R: tauri::Runtime>(
     let mut total_block = 0.0;
     let mut count = 0;
 
-    // Fast Keyframe Sampling on 10 specific keyframes (every 10% of the video duration)
-    for i in 1..=10 {
-        let pct = (i as f64) * 0.10;
-        let timestamp = (duration as f64) * pct;
+    // Low-resource strategic keyframe sampling (5 frames skipping intros & end credits)
+    let sample_points: [f64; 5] = [0.15, 0.35, 0.50, 0.70, 0.85];
+    for (idx, pct) in sample_points.iter().enumerate() {
+        let timestamp = (duration as f64) * (*pct);
 
-        let progress = ((i as f64) / 10.0 * 100.0) as i32;
+        let progress = (((idx + 1) as f64) / (sample_points.len() as f64) * 100.0) as i32;
         let tooltip = format!("Processing: {} ({}%)", filename, progress);
         if let Some(tray) = app_handle.tray_by_id("main-tray") {
             let _ = tray.set_tooltip(Some(tooltip));
@@ -989,7 +993,7 @@ async fn evaluate_visual_quality<R: tauri::Runtime>(
             media_file_id: media_file_id.to_string(),
             filename: filename.to_string(),
             progress,
-            stage: "VMAF/SSIM Frame Sampling".to_string(),
+            stage: "Visual Frame Sampling".to_string(),
         });
 
         // Run FFmpeg to parse blur and blocking artifacts for a single frame via media_engine
@@ -998,6 +1002,9 @@ async fn evaluate_visual_quality<R: tauri::Runtime>(
             total_block += metrics.block;
             count += 1;
         }
+
+        // Brief cooldown between frames to keep CPU thermals and fan noise minimal
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     }
 
     if count == 0 {

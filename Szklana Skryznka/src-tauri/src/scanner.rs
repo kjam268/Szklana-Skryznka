@@ -1044,146 +1044,97 @@ pub fn parse_filename(path: &Path) -> (String, Option<i32>, String) {
     (title, year, media_type)
 }
 
-pub fn calculate_quality_score(
-    resolution: &str,
-    video_bitrate: Option<i64>,
-    audio_channels: Option<i32>,
-    video_codec: &str,
-    audio_codec: &str,
-    frame_rate: Option<f64>,
-    color_space: &str,
-    color_transfer: &str,
-    color_primaries: &str,
-    video_profile: &str,
-    video_level: i64,
-    audio_sample_rate: &str,
+/// Unified quality score wrapper — delegates directly to `media_engine::compute_quality_score_unified`
+/// so Pass 1 (fast ffprobe), Pass 2 (deep verification), Library badges, and Inspector VQS all use
+/// the exact same 0–100 Reference-Benchmarked rubric.
+pub fn calculate_quality_score_from_meta(
+    file_path: &str,
+    meta: &ExtractedFileMetadata,
     vmaf_score: Option<f64>,
     ebur128_loudness: Option<f64>,
 ) -> f64 {
-    let mut score = 0;
-
-    // 1. Video Resolution
-    let height = if resolution.eq_ignore_ascii_case("4K") {
+    let height: i64 = if meta.resolution.eq_ignore_ascii_case("4K") {
         2160
-    } else if resolution.contains('x') {
-        resolution.split('x')
+    } else if meta.resolution.contains('x') {
+        meta.resolution
+            .split('x')
             .nth(1)
-            .and_then(|s| s.chars().filter(|c| c.is_digit(10)).collect::<String>().parse::<i32>().ok())
+            .and_then(|s| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<i64>().ok())
             .unwrap_or(0)
     } else {
-        resolution.chars()
-            .filter(|c| c.is_digit(10))
+        meta.resolution
+            .chars()
+            .filter(|c| c.is_ascii_digit())
             .collect::<String>()
-            .parse::<i32>()
+            .parse::<i64>()
             .unwrap_or(0)
     };
 
-    if height >= 2160 {
-        score += 500; // 4K / UHD
-    } else if height >= 1080 {
-        score += 200; // Full HD 1080p
-    } else if height >= 720 {
-        score += 100; // HD 720p
-    } else {
-        score += 50;  // Standard definition baseline
-    }
+    let color_space_lower = meta.color_space.to_lowercase();
+    let color_transfer_lower = meta.color_transfer.to_lowercase();
+    let color_primaries_lower = meta.color_primaries.to_lowercase();
+    let v_codec_lower = meta.video_codec.to_lowercase();
+    let profile_lower = meta.video_profile.to_lowercase();
 
-    // 2. Video Bitrate (10 points per Mbps)
-    if let Some(bitrate_bps) = video_bitrate {
-        let mbps = (bitrate_bps as f64) / 1_000_000.0;
-        let bitrate_points = (mbps * 10.0) as i32;
-        score += bitrate_points.min(300); // capped at 300 points
-    }
-
-    // 3. Video Codec Efficiency
-    let v_codec = video_codec.to_uppercase();
-    if v_codec.contains("HEVC") || v_codec.contains("H265") || v_codec.contains("H.265") || v_codec.contains("AV1") {
-        score += 50;
-    } else if v_codec.contains("H264") || v_codec.contains("H.264") || v_codec.contains("AVC") {
-        score += 30;
-    } else {
-        score += 10;
-    }
-
-    // 4. Color Depth / HDR Telemetry Features
-    let color_space_lower = color_space.to_lowercase();
-    let color_transfer_lower = color_transfer.to_lowercase();
-    let color_primaries_lower = color_primaries.to_lowercase();
-    if color_space_lower.contains("bt2020")
+    let is_hdr = color_space_lower.contains("bt2020")
         || color_transfer_lower.contains("smpte2084")
         || color_transfer_lower.contains("arib-std-b67")
         || color_primaries_lower.contains("bt2020")
-        || v_codec.contains("10BIT")
-        || v_codec.contains("HDR")
+        || v_codec_lower.contains("hdr");
+
+    let bit_depth = if profile_lower.contains("main 10")
+        || profile_lower.contains("high 10")
+        || profile_lower.contains("main10")
+        || v_codec_lower.contains("10bit")
+        || is_hdr
     {
-        score += 50; // 10-bit color / HDR bonus
-    }
-
-    // 5. Video Codec Profile & Level
-    let profile_lower = video_profile.to_lowercase();
-    if profile_lower.contains("main 10") || profile_lower.contains("high 10") || profile_lower.contains("main10") {
-        score += 30; // 10-bit profile bonus
-    } else if profile_lower.contains("high") || profile_lower.contains("main") {
-        score += 15; // standard profile bonus
-    }
-
-    if video_level >= 41 {
-        score += 10; // high level
-    }
-
-    // 6. Audio Channels
-    let channels = audio_channels.unwrap_or(2);
-    if channels >= 8 {
-        score += 150; // 7.1 Surround
-    } else if channels >= 6 {
-        score += 100; // 5.1 Surround
-    } else if channels >= 2 {
-        score += 50;  // Stereo
-    } else if channels >= 1 {
-        score += 20;  // Mono
-    }
-
-    // 7. Audio Codec Quality
-    let a_codec = audio_codec.to_uppercase();
-    if a_codec.contains("DTS") || a_codec.contains("TRUEHD") || a_codec.contains("ATMOS") {
-        score += 50;
-    } else if a_codec.contains("AAC") || a_codec.contains("AC3") || a_codec.contains("EAC3") || a_codec.contains("OPUS") {
-        score += 30;
+        10
     } else {
-        score += 10;
-    }
+        8
+    };
 
-    // 8. Audio Sample Rate
-    let rate_digits: String = audio_sample_rate.chars().filter(|c| c.is_digit(10)).collect();
-    if let Ok(rate_hz) = rate_digits.parse::<i32>() {
-        if rate_hz >= 96000 {
-            score += 25;
-        } else if rate_hz >= 48000 {
-            score += 15;
-        }
-    }
+    let sr_hz = meta
+        .audio_sample_rate
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse::<u32>()
+        .unwrap_or(48000);
 
-    // 9. Frame Rate Bonus
-    if let Some(fps) = frame_rate {
-        if fps >= 50.0 {
-            score += 10;
-        }
-    }
+    let audio_track_count = meta
+        .audio_tracks
+        .as_deref()
+        .map(|s| s.split(',').filter(|p| !p.trim().is_empty()).count())
+        .unwrap_or(if meta.audio_codec != "none" && !meta.audio_codec.is_empty() { 1 } else { 0 });
 
-    // 10. EBU R128 Loudness Bonus
-    if let Some(loudness) = ebur128_loudness {
-        if loudness >= -30.0 && loudness <= -12.0 {
-            score += 20;
-        }
-    }
+    let subtitle_track_count = meta
+        .embedded_subtitles
+        .as_deref()
+        .map(|s| s.split(',').filter(|p| !p.trim().is_empty()).count())
+        .unwrap_or(0);
 
-    // 11. Final score calculation & VMAF blending
-    let mut final_score = ((score as f64) / 10.0).clamp(0.0, 100.0);
-    if let Some(vmaf) = vmaf_score {
-        final_score = ((vmaf * 0.7) + (final_score * 0.3)).clamp(0.0, 100.0);
-    }
+    let input = crate::media_engine::QualityScoreInput {
+        file_path,
+        height,
+        duration_sec: meta.duration as f64,
+        video_bitrate_bps: meta.video_bitrate,
+        frame_rate: meta.frame_rate,
+        video_codec: &meta.video_codec,
+        video_profile: &meta.video_profile,
+        bit_depth,
+        is_hdr,
+        has_audio: audio_track_count > 0 && meta.audio_codec != "none",
+        audio_codec: &meta.audio_codec,
+        audio_channels: meta.audio_channels.unwrap_or(2),
+        audio_sample_rate_hz: sr_hz,
+        audio_bitrate_bps: 0,
+        audio_track_count,
+        subtitle_track_count,
+        visual_frame_score: vmaf_score,
+        ebur128_loudness,
+    };
 
-    (final_score * 10.0).round() / 10.0
+    crate::media_engine::compute_quality_score_unified(&input).overall as f64
 }
 
 pub async fn deduplicate_database(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

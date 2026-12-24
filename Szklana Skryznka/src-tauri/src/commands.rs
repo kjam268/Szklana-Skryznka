@@ -3321,8 +3321,21 @@ pub async fn open_tv_window(app_handle: tauri::AppHandle, channel_id: Option<Str
 }
 
 #[tauri::command]
-pub async fn get_video_quality_score(file_path: String) -> Result<crate::models::VideoQualityScore, String> {
-    crate::media_engine::compute_video_quality_score(&file_path).await
+pub async fn get_video_quality_score(
+    pool: DbState<'_>,
+    file_path: String,
+) -> Result<crate::models::VideoQualityScore, String> {
+    // Include stored Phase 2 visual/loudness metrics when available so Inspector VQS matches Library badge
+    let stored: Option<(Option<f64>, Option<f64>)> = sqlx::query_as(
+        "SELECT vmaf_score, ebur128_loudness FROM media_files WHERE file_path = $1 LIMIT 1"
+    )
+    .bind(&file_path)
+    .fetch_optional(&*pool)
+    .await
+    .unwrap_or(None);
+
+    let (vmaf, loudness) = stored.unwrap_or((None, None));
+    crate::media_engine::compute_video_quality_score(&file_path, vmaf, loudness).await
 }
 
 #[tauri::command]
