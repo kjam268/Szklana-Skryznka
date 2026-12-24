@@ -127,7 +127,7 @@ export const Grid: React.FC = () => {
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [scheduleEntries]);
+  }, [startOfWeek]);
 
   // Calculate 7 rolling days of the week starting from Monday (startOfWeek)
   const weekDays = Array.from({ length: 7 }, (_, i) => {
@@ -419,15 +419,18 @@ export const Grid: React.FC = () => {
                               // Calculate exact target start date and time including 15-minute slip
                               let targetTime = new Date(dayStart.getTime() + slotIdx * 30 * 60 * 1000 + (isBottom ? 15 : 0) * 60 * 1000);
 
+                              const originId = e.dataTransfer.getData("originEntryId") || draggedOriginEntryId || draggedOriginEntryIdRef.current;
+
                               // Smart conflict auto-resolution:
                               // If there is an earlier movie on the same day that overlaps with targetTime,
-                              // snap targetTime to the end_time of that earlier movie.
+                              // snap targetTime to the end_time of that earlier movie (excluding the card being moved).
                               const dayEntriesForDrop = scheduleEntries.filter((details) => {
+                                if (originId && details.id === originId) return false;
                                 const entryStart = new Date(details.start_time);
                                 return entryStart >= dayStart && entryStart < dayEnd;
                               });
 
-                               const overlappingEarlier = dayEntriesForDrop.find((details) => {
+                              const overlappingEarlier = dayEntriesForDrop.find((details) => {
                                 const entryStart = new Date(details.start_time);
                                 const durationSec = Math.max(details.duration, 3960);
                                 const entryEnd = new Date(entryStart.getTime() + durationSec * 1000);
@@ -442,7 +445,7 @@ export const Grid: React.FC = () => {
 
                               try {
                                 await invoke("create_schedule", {
-                                  channelId: activeChannelId,
+                                  channelId,
                                   mediaItemId,
                                   startTimeIso: targetTime.toISOString(),
                                   isLocked: true,
@@ -450,7 +453,6 @@ export const Grid: React.FC = () => {
                                 });
 
                                 // Delete original entry if we dragged an existing scheduled card
-                                const originId = e.dataTransfer.getData("originEntryId") || draggedOriginEntryId || draggedOriginEntryIdRef.current;
                                 if (originId) {
                                   await invoke("delete_schedule_entry", { entryId: originId });
                                 }
@@ -905,7 +907,7 @@ export const Grid: React.FC = () => {
                     tagMatch = true;
                   } else if (selectedTab === "Not Found") {
                     const poster = details.item.poster_path;
-                    const hasPoster = poster && (poster.startsWith("http://") || poster.startsWith("https://"));
+                    const hasPoster = Boolean(poster && poster.trim().length > 0);
                     tagMatch = !hasPoster;
                   } else {
                     tagMatch = details.tags.includes(selectedTab);
@@ -1031,8 +1033,7 @@ export const Grid: React.FC = () => {
           channelId={channelId}
           selectedDayIso={startOfWeek.toISOString()}
           onApplied={() => {
-            const endIso = new Date(startOfWeek.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
-            useScheduleStore.getState().fetchEntries(channelId, startOfWeek.toISOString(), endIso);
+            fetchSchedule();
           }}
         />
       )}

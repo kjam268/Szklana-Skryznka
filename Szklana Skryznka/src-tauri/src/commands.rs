@@ -2000,6 +2000,7 @@ pub async fn start_transcode(
     start_time_sec: f64,
     audio_track_index: Option<usize>,
     channel_id: Option<String>,
+    force_restart: Option<bool>,
 ) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     info!("start_transcode: file={} start_time_sec={} audio_track={:?}", file_path, start_time_sec, audio_track_index);
@@ -2022,8 +2023,9 @@ pub async fn start_transcode(
         return Ok(hls_url);
     }
 
-    // 1. Check if already streaming this exact file
-    {
+    // 1. Check if already streaming this exact file (skip early return when force_restart is requested,
+    //    e.g. for audio track switching or manual SYNC resync)
+    if !force_restart.unwrap_or(false) {
         let file_lock = state.current_file.lock().await;
         let mut proc_lock = state.process.lock().await;
         if let Some(ref cur_f) = *file_lock {

@@ -983,6 +983,8 @@ pub fn parse_filename(path: &Path) -> (String, Option<i32>, String) {
     let filename = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown");
     let name_lower = filename.to_lowercase();
 
+    let re_episode_marker = regex::Regex::new(r"(?i)\b(s\d{1,2}e\d{1,2}|\d{1,2}x\d{2})\b").unwrap();
+
     // Check for identity markers
     let media_type = if name_lower.contains("bumper") {
         "Bumper".to_string()
@@ -1000,8 +1002,8 @@ pub fn parse_filename(path: &Path) -> (String, Option<i32>, String) {
         "Anime".to_string()
     } else if name_lower.contains("musicvideo") || name_lower.contains("music_video") || name_lower.contains("music-video") {
         "MusicVideo".to_string()
-    } else if name_lower.contains("s0") || name_lower.contains("s1") || name_lower.contains("e0") || name_lower.contains("e1") {
-        "Episode".to_string() // standard S01E01 tv shows
+    } else if re_episode_marker.is_match(filename) {
+        "Episode".to_string() // standard S01E01 / 1x01 tv shows
     } else {
         "Movie".to_string()
     };
@@ -1323,6 +1325,19 @@ async fn merge_duplicate_item_ids(pool: &SqlitePool, item_ids: Vec<String>) -> R
             .await?;
 
         let _ = sqlx::query("UPDATE subtitles SET media_item_id = $1 WHERE media_item_id = $2")
+            .bind(&best_item_id)
+            .bind(id)
+            .execute(pool)
+            .await?;
+
+        // Reassign schedule entries and playback history before deleting duplicate item
+        let _ = sqlx::query("UPDATE schedule_entries SET media_item_id = $1 WHERE media_item_id = $2")
+            .bind(&best_item_id)
+            .bind(id)
+            .execute(pool)
+            .await?;
+
+        let _ = sqlx::query("UPDATE playback_history SET media_item_id = $1 WHERE media_item_id = $2")
             .bind(&best_item_id)
             .bind(id)
             .execute(pool)

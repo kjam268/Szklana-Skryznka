@@ -489,7 +489,7 @@ export const Library: React.FC = () => {
       tagMatch = true;
     } else if (selectedTab === "Not Found") {
       const poster = details.item.poster_path;
-      const hasPoster = poster && (poster.startsWith("http://") || poster.startsWith("https://"));
+      const hasPoster = Boolean(poster && poster.trim().length > 0);
       tagMatch = !hasPoster;
     } else {
       tagMatch = details.tags.includes(selectedTab);
@@ -501,7 +501,7 @@ export const Library: React.FC = () => {
       const hasMatch = [...filterGenres].some(g => itemGenres.has(g));
       if (!hasMatch) return false;
     }
-    if (filterMinYear > 0 && filterMaxYear > 0) {
+    if ((filterMinYear > libMinYear || filterMaxYear < libMaxYear) && filterMinYear > 0 && filterMaxYear > 0) {
       const y = details.item.year || 0;
       if (y < filterMinYear || y > filterMaxYear) return false;
     }
@@ -527,7 +527,7 @@ export const Library: React.FC = () => {
     if (filterHasSubs && !(details.subtitles && details.subtitles.length > 0)) return false;
     if (filterHasPoster) {
       const poster = details.item.poster_path;
-      const hasPoster = poster && (poster.startsWith("http://") || poster.startsWith("https://"));
+      const hasPoster = Boolean(poster && poster.trim().length > 0);
       if (!hasPoster) return false;
     }
 

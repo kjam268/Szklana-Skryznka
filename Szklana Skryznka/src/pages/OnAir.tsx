@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useChannelStore, ScheduleEntryDetails, SubtitleRecordInfo, AudioStreamInfo } from "../store";
 import { 
   Clock, Eye, AlertTriangle, StopCircle, RefreshCw, Globe, Subtitles, 
@@ -404,6 +405,7 @@ export const OnAir: React.FC = () => {
         startTimeSec: targetSec,
         audioTrackIndex: newIdx,
         channelId: currentChId,
+        forceRestart: true,
       })
         .then(() => setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}&a=${newIdx}`))
         .catch((err) => console.error("Audio track switch transcode failed:", err));
@@ -739,15 +741,14 @@ export const OnAir: React.FC = () => {
               {urlCopied ? <Check size={11} /> : <Copy size={11} />}
               <span>{urlCopied ? "COPIED" : "COPY"}</span>
             </button>
-            <a
-              href={playerUrl}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
+              onClick={() => openUrl(playerUrl).catch(() => window.open(playerUrl, "_blank"))}
               className="flex items-center space-x-1 px-2.5 py-1.5 bg-gray-900 text-gray-400 hover:text-accent hover:bg-gray-800 transition-all border-l border-gray-700"
               title="Open in browser"
             >
               <ExternalLink size={11} />
-            </a>
+            </button>
           </div>
           <button
             onClick={() => window.dispatchEvent(new CustomEvent("switch-tab", { detail: "grid" }))}
@@ -1060,11 +1061,15 @@ export const OnAir: React.FC = () => {
                       videoRef.current.currentTime = targetSec;
                     }
                     if (hlsSrc) {
+                      const currentChId = activeChannelId || channels[0]?.id || "chan_default";
+                      hlsPlayoutStartRef.current = targetSec;
                       setHlsSrc("");
                       invoke<string>("start_transcode", {
                         filePath: activeEntry.file_path,
                         startTimeSec: targetSec,
-                        audioTrackIndex: null,
+                        audioTrackIndex: selectedAudioTrackIdx,
+                        channelId: currentChId,
+                        forceRestart: true,
                       })
                       .then(() => {
                         setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}`);

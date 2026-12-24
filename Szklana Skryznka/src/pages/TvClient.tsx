@@ -417,6 +417,7 @@ export const TvClient: React.FC = () => {
         startTimeSec: targetSec,
         audioTrackIndex: newIdx,
         channelId: activeChannelId || channels[0]?.id || "chan_default",
+        forceRestart: true,
       })
         .then(() => setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}&a=${newIdx}`))
         .catch((err) => console.error("TV audio track switch failed:", err));
