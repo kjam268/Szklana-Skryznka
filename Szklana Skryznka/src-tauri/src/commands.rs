@@ -273,13 +273,20 @@ pub async fn get_media(pool: DbState<'_>) -> Result<Vec<MediaItemDetails>, Strin
 
 #[tauri::command]
 pub async fn save_media(pool: DbState<'_>, details: MediaItemDetails) -> Result<String, String> {
-    // 1. Update MediaItem
+    // 1. Upsert MediaItem (supports both editing existing items and bulk CSV import)
     let cap_title = crate::scanner::capitalize_title(&details.item.title);
+    let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "UPDATE media_items SET title = $1, original_title = $2, media_type = $3, year = $4, \
-         runtime = $5, synopsis = $6, rating = $7, poster_path = $8, backdrop_path = $9, updated_at = $10, \
-         rt_score = $11, imdb_score = $12, imdb_id = $13 WHERE id = $14"
+        "INSERT INTO media_items (id, title, original_title, media_type, year, runtime, synopsis, rating, \
+         poster_path, backdrop_path, created_at, updated_at, rt_score, imdb_score, imdb_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+         ON CONFLICT(id) DO UPDATE SET \
+         title = excluded.title, original_title = excluded.original_title, media_type = excluded.media_type, \
+         year = excluded.year, runtime = excluded.runtime, synopsis = excluded.synopsis, rating = excluded.rating, \
+         poster_path = excluded.poster_path, backdrop_path = excluded.backdrop_path, updated_at = excluded.updated_at, \
+         rt_score = excluded.rt_score, imdb_score = excluded.imdb_score, imdb_id = excluded.imdb_id"
     )
+    .bind(&details.item.id)
     .bind(&cap_title)
     .bind(&details.item.original_title)
     .bind(&details.item.media_type)
@@ -289,11 +296,11 @@ pub async fn save_media(pool: DbState<'_>, details: MediaItemDetails) -> Result<
     .bind(details.item.rating)
     .bind(&details.item.poster_path)
     .bind(&details.item.backdrop_path)
-    .bind(Utc::now().to_rfc3339())
+    .bind(&now)
+    .bind(&now)
     .bind(&details.item.rt_score)
     .bind(&details.item.imdb_score)
     .bind(&details.item.imdb_id)
-    .bind(&details.item.id)
     .execute(&*pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -607,6 +614,25 @@ pub async fn record_movie_played(
     channel_id: Option<String>,
     duration_aired: Option<i32>,
 ) -> Result<(), String> {
+    let ch = channel_id.unwrap_or_else(|| "chan_default".to_string());
+
+    // Deduplicate: ignore if this exact (media_item_id, channel_id) was already recorded in the last 5 minutes
+    // (prevents double-counting when both OnAir and TvClient windows are open simultaneously).
+    let recent_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM playback_history \
+         WHERE media_item_id = $1 AND channel_id = $2 \
+         AND datetime(aired_at) >= datetime('now', '-5 minutes')"
+    )
+    .bind(&media_item_id)
+    .bind(&ch)
+    .fetch_one(&*pool)
+    .await
+    .unwrap_or(0);
+
+    if recent_count > 0 {
+        return Ok(());
+    }
+
     // 1. Increment play count
     sqlx::query("UPDATE media_items SET play_count = coalesce(play_count, 0) + 1 WHERE id = $1")
         .bind(&media_item_id)
@@ -614,8 +640,7 @@ pub async fn record_movie_played(
         .await
         .map_err(|e| e.to_string())?;
 
-    // 2. Write playback_history row if channel is known
-    let ch = channel_id.unwrap_or_else(|| "chan_default".to_string());
+    // 2. Write playback_history row
     let dur = duration_aired.unwrap_or(0);
     let history_id = format!("ph_{}", uuid::Uuid::new_v4().to_string().replace('-', ""));
     let _ = sqlx::query(
@@ -826,32 +851,43 @@ pub async fn apply_template(
             continue;
         }
 
-        // Pick a matching media_item from the library
-        let mut query = String::from(
+        // Pick a matching media_item from the library using bound parameters
+        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
             "SELECT mi.id, mf.duration FROM media_items mi \
              JOIN media_files mf ON mf.media_item_id = mi.id \
              WHERE mf.duration > 0"
         );
         if let Some(ref mt) = type_filter {
-            query.push_str(&format!(" AND mi.media_type = '{}'", mt.replace('\'', "''")));
+            if !mt.trim().is_empty() {
+                qb.push(" AND mi.media_type = ");
+                qb.push_bind(mt.as_str());
+            }
         }
         if let Some(ref genre) = genre_filter {
-            query.push_str(&format!(
-                " AND mi.id IN (SELECT mt2.media_item_id FROM media_tags mt2 \
-                 JOIN tags tg ON tg.id = mt2.tag_id WHERE tg.name = '{}')",
-                genre.replace('\'', "''") 
-            ));
+            if !genre.trim().is_empty() {
+                qb.push(
+                    " AND (mi.id IN (SELECT mg.media_item_id FROM media_genres mg \
+                     JOIN genres g ON g.id = mg.genre_id WHERE LOWER(g.name) = LOWER("
+                );
+                qb.push_bind(genre.as_str());
+                qb.push(
+                    ")) OR mi.id IN (SELECT mt2.media_item_id FROM media_tags mt2 \
+                     JOIN tags tg ON tg.id = mt2.tag_id WHERE LOWER(tg.name) = LOWER("
+                );
+                qb.push_bind(genre.as_str());
+                qb.push(")))");
+            }
         }
-        query.push_str(" ORDER BY mi.play_count ASC, RANDOM() LIMIT 1");
+        qb.push(" ORDER BY coalesce(mi.play_count, 0) ASC, RANDOM() LIMIT 1");
 
-        let picked = sqlx::query(&query)
+        let picked = qb.build()
             .fetch_optional(&*pool)
             .await
             .map_err(|e| e.to_string())?;
 
         if let Some(item_row) = picked {
             let media_item_id: String = item_row.get("id");
-            let actual_duration: f64 = item_row.get("duration");
+            let actual_duration: i32 = item_row.get("duration");
             let actual_end = slot_start + Duration::seconds(actual_duration as i64);
 
             // Ensure a schedule record exists for this channel
@@ -868,10 +904,12 @@ pub async fn apply_template(
                 } else {
                     let new_id = format!("sched_{}", uuid::Uuid::new_v4());
                     sqlx::query(
-                        "INSERT INTO schedules (id, channel_id, name) VALUES ($1, $2, 'Main Schedule')"
+                        "INSERT INTO schedules (id, channel_id, name, start_time, end_time) VALUES ($1, $2, 'Main Schedule', $3, $4)"
                     )
                     .bind(&new_id)
                     .bind(&channel_id)
+                    .bind(slot_start)
+                    .bind(slot_start + Duration::days(30))
                     .execute(&*pool)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1296,11 +1334,11 @@ pub async fn get_smart_suggestions(
 
     // ── Step 1: Derive top 3 genres from the user's most-played library content ──
     let top_genres: Vec<String> = sqlx::query_scalar(
-        "SELECT t.name FROM tags t \
-         JOIN media_tags mt ON mt.tag_id = t.id \
-         JOIN media_items mi ON mi.id = mt.media_item_id \
-         WHERE t.tag_type = 'genre' AND mi.play_count > 0 \
-         GROUP BY t.id ORDER BY SUM(mi.play_count) DESC LIMIT 3"
+        "SELECT g.name FROM genres g \
+         JOIN media_genres mg ON mg.genre_id = g.id \
+         JOIN media_items mi ON mi.id = mg.media_item_id \
+         WHERE coalesce(mi.play_count, 0) > 0 \
+         GROUP BY g.id ORDER BY SUM(mi.play_count) DESC LIMIT 3"
     )
     .fetch_all(&*pool)
     .await
@@ -1308,40 +1346,43 @@ pub async fn get_smart_suggestions(
 
     let use_affinity = !top_genres.is_empty();
 
-    // ── Step 2: Query all_movies, boosting affinity genres ──
-    // Build a CASE weight expression based on genre matches in the title/synopsis (best-effort
-    // since all_movies has no genre column — we search synopsis + title keywords)
-    let genre_keywords: Vec<String> = top_genres.clone();
-
-    let rows = if use_affinity && !genre_keywords.is_empty() {
-        // Weighted: items whose synopsis mentions a favourite genre rank higher
-        let like_clauses: Vec<String> = genre_keywords
-            .iter()
-            .map(|g| format!("(LOWER(synopsis) LIKE '%{}%' OR LOWER(title) LIKE '%{}%')",
-                g.to_lowercase(), g.to_lowercase()))
-            .collect();
-        let affinity_expr = like_clauses.join(" OR ");
-        let q = format!(
-            "SELECT id, title, year, director, cast_actors, synopsis, rating, poster_path, \
-             CASE WHEN ({}) THEN 1 ELSE 0 END AS affinity_hit \
+    // ── Step 2: Query all_movies, boosting affinity genres using bound parameters ──
+    let rows = if use_affinity {
+        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+            "SELECT id, title, year, director, cast_actors, synopsis, rating, poster_path, CASE WHEN ("
+        );
+        for (i, g) in top_genres.iter().enumerate() {
+            if i > 0 {
+                qb.push(" OR ");
+            }
+            let pattern = format!("%{}%", g.to_lowercase());
+            qb.push("(LOWER(synopsis) LIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(" OR LOWER(title) LIKE ");
+            qb.push_bind(pattern);
+            qb.push(")");
+        }
+        qb.push(
+            ") THEN 1 ELSE 0 END AS affinity_hit \
              FROM all_movies \
              WHERE title NOT IN (SELECT title FROM media_items) \
-             AND rating >= {} \
-             ORDER BY affinity_hit DESC, rating DESC, RANDOM() \
-             LIMIT 20",
-            affinity_expr, rating_threshold
+             AND rating >= "
         );
-        sqlx::query(&q).fetch_all(&*pool).await.map_err(|e| e.to_string())?
+        qb.push_bind(rating_threshold);
+        qb.push(" ORDER BY affinity_hit DESC, rating DESC, RANDOM() LIMIT 20");
+        qb.build().fetch_all(&*pool).await.map_err(|e| e.to_string())?
     } else {
-        let q = format!(
+        sqlx::query(
             "SELECT id, title, year, director, cast_actors, synopsis, rating, poster_path, 0 AS affinity_hit \
              FROM all_movies \
              WHERE title NOT IN (SELECT title FROM media_items) \
-             AND rating >= {} \
-             ORDER BY RANDOM() LIMIT 20",
-            rating_threshold
-        );
-        sqlx::query(&q).fetch_all(&*pool).await.map_err(|e| e.to_string())?
+             AND rating >= $1 \
+             ORDER BY RANDOM() LIMIT 20"
+        )
+        .bind(rating_threshold)
+        .fetch_all(&*pool)
+        .await
+        .map_err(|e| e.to_string())?
     };
 
     // Take up to 10, prefer affinity hits first (already sorted)
@@ -1958,6 +1999,7 @@ pub async fn start_transcode(
     file_path: String,
     start_time_sec: f64,
     audio_track_index: Option<usize>,
+    channel_id: Option<String>,
 ) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     info!("start_transcode: file={} start_time_sec={} audio_track={:?}", file_path, start_time_sec, audio_track_index);
@@ -2031,12 +2073,7 @@ pub async fn start_transcode(
             }
         }
 
-        // Candidate 3: absolute path to src-tauri/binaries in workspace (compiled-in fallback)
-        candidates.push(std::path::PathBuf::from(
-            "/Users/george/Work/Code/Szklana Skryznka/Szklana Skryznka/src-tauri/binaries/ffmpeg-aarch64-apple-darwin"
-        ));
-
-        // Candidate 4: Homebrew locations
+        // Candidate 3: Homebrew & system locations
         for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
             candidates.push(std::path::PathBuf::from(p));
         }
@@ -2057,11 +2094,20 @@ pub async fn start_transcode(
 
     info!("start_transcode: ffmpeg binary path: {} (exists={})", ffmpeg_bin.display(), ffmpeg_bin.exists());
 
-    // 5. Probe media to select adaptive transcode parameters
+    // 5. Probe media and read hls_quality preset from SQLite settings
     let media_info = crate::media_engine::probe_universal_media(&file_path).await.ok();
     let is_4k = media_info.as_ref().map(|info| {
         info.video_streams.iter().any(|v| v.width > 1920 || v.height > 1080)
     }).unwrap_or(false);
+
+    let hls_quality: String = {
+        let pool = app_handle.state::<SqlitePool>();
+        sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = 'hls_quality'")
+            .fetch_optional(&*pool)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_else(|| "standard".to_string())
+    };
 
     let segment_path_pattern = hls_dir.join("stream-%05d.ts").to_string_lossy().to_string();
     let m3u8_path_str = m3u8_path.to_string_lossy().to_string();
@@ -2082,16 +2128,42 @@ pub async fn start_transcode(
             "-map".into(), format!("0:a:{}", audio_idx),
         ]);
     }
-    args.extend([
-        "-c:v".into(), "libx264".into(),
-        "-preset".into(), "veryfast".into(),
-        "-b:v".into(), if is_4k { "4000k".into() } else { "3000k".into() },
-        // Hard-cap x264's internal thread pool — prevents runaway multi-core usage.
-        // Without this, x264 spawns one thread per logical core regardless of -threads.
-        "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
-    ]);
-    if is_4k {
-        args.extend(["-vf".into(), "scale=-2:1080".into()]);
+    match hls_quality.as_str() {
+        "passthrough" => {
+            args.extend(["-c:v".into(), "copy".into()]);
+        }
+        "low" => {
+            args.extend([
+                "-c:v".into(), "libx264".into(),
+                "-preset".into(), "veryfast".into(),
+                "-b:v".into(), "1500k".into(),
+                "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
+                "-vf".into(), "scale=-2:720".into(),
+            ]);
+        }
+        "high" => {
+            args.extend([
+                "-c:v".into(), "libx264".into(),
+                "-preset".into(), "veryfast".into(),
+                "-b:v".into(), "6000k".into(),
+                "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
+            ]);
+            if is_4k {
+                args.extend(["-vf".into(), "scale=-2:1080".into()]);
+            }
+        }
+        _ => {
+            // "standard" (default)
+            args.extend([
+                "-c:v".into(), "libx264".into(),
+                "-preset".into(), "veryfast".into(),
+                "-b:v".into(), if is_4k { "4000k".into() } else { "3000k".into() },
+                "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
+            ]);
+            if is_4k {
+                args.extend(["-vf".into(), "scale=-2:1080".into()]);
+            }
+        }
     }
     args.extend([
         "-c:a".into(), "aac".into(),
@@ -2192,8 +2264,8 @@ pub async fn start_transcode(
     // Write now-playing info to global so the HLS server can serve it
     {
         let pool = app_handle.state::<SqlitePool>();
-        let channel_id = "chan_default".to_string();
-        let now_info: Option<NowPlayingInfo> = match get_playout_state(&pool, &channel_id, Utc::now()).await {
+        let active_ch = channel_id.unwrap_or_else(|| "chan_default".to_string());
+        let now_info: Option<NowPlayingInfo> = match get_playout_state(&pool, &active_ch, Utc::now()).await {
             Ok(ps) => {
                 if let Some(active) = &ps.active_entry {
                     // Build a poster URL: if the poster_path is an absolute filesystem path,
@@ -2778,6 +2850,15 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
   /* ── Now-playing info ────────────────────────────── */
   let nowPlaying = null;
 
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   async function fetchInfo() {
     try {
       const r = await fetch(API, { cache: 'no-store' });
@@ -2801,8 +2882,8 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
       // Badges
       const badgesEl = document.getElementById('ov-badges');
       badgesEl.innerHTML = [
-        d.media_type ? `<span class="badge badge-type">${d.media_type}</span>` : '',
-        d.year       ? `<span class="badge badge-year">${d.year}</span>` : '',
+        d.media_type ? `<span class="badge badge-type">${escapeHtml(d.media_type)}</span>` : '',
+        d.year       ? `<span class="badge badge-year">${escapeHtml(d.year)}</span>` : '',
       ].join('');
 
       // Poster
@@ -2819,7 +2900,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
       // Info bar
       document.getElementById('on-now').textContent = '▶ ' + (d.title || 'Live broadcast');
       document.getElementById('next-up').innerHTML  = d.next_title
-        ? 'Up next: <span>' + d.next_title + (d.next_year ? ' (' + d.next_year + ')' : '') + '</span>'
+        ? 'Up next: <span>' + escapeHtml(d.next_title) + (d.next_year ? ' (' + escapeHtml(d.next_year) + ')' : '') + '</span>'
         : '';
     } catch {}
   }
@@ -2880,9 +2961,9 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                 }
 
                 // Endpoint P3: /api/poster?path=<url-encoded-path> — serves poster images to browser
-                if path.starts_with("/api/poster") {
-                    // Decode the ?path= query parameter
-                    let file_path_opt = path.split('?').nth(1).and_then(|qs| {
+                if path == "/api/poster" {
+                    // Decode the ?path= query parameter from raw_path (path has query stripped)
+                    let file_path_opt = raw_path.split('?').nth(1).and_then(|qs| {
                         qs.split('&').find_map(|kv| {
                             let mut parts = kv.splitn(2, '=');
                             if parts.next() == Some("path") {
@@ -2892,15 +2973,22 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                             }
                         })
                     });
-                    match file_path_opt.and_then(|p| std::fs::read(&p).ok().map(|b| (p, b))) {
+                    // Restrict to image files and disallow path traversal
+                    let validated_opt = file_path_opt.filter(|p| {
+                        if p.contains("..") { return false; }
+                        let lower = p.to_lowercase();
+                        lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp")
+                    });
+                    match validated_opt.and_then(|p| std::fs::read(&p).ok().map(|b| (p, b))) {
                         Some((fp, bytes)) => {
-                            let mime = if fp.ends_with(".jpg") || fp.ends_with(".jpeg") { "image/jpeg" }
-                                else if fp.ends_with(".png") { "image/png" }
-                                else if fp.ends_with(".webp") { "image/webp" }
+                            let lower = fp.to_lowercase();
+                            let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+                                else if lower.ends_with(".png") { "image/png" }
+                                else if lower.ends_with(".webp") { "image/webp" }
                                 else { "image/jpeg" };
                             let headers = format!(
                                 "HTTP/1.1 200 OK\r\n\
-                                 Access-Control-Allow-Origin: *\r\n\
+                                 Access-Control-Allow-Origin: http://127.0.0.1:8098\r\n\
                                  Content-Type: {}\r\n\
                                  Content-Length: {}\r\n\
                                  Cache-Control: public, max-age=3600\r\n\
@@ -3041,6 +3129,16 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                 if raw_path.starts_with("/media_file?path=") {
                     let target_encoded = &raw_path["/media_file?path=".len()..];
                     let target_path = url_decode(target_encoded);
+                    let ext = target_path.rsplit('.').next().unwrap_or("").to_lowercase();
+                    let allowed_media_ext = matches!(
+                        ext.as_str(),
+                        "mkv" | "mp4" | "m4v" | "mov" | "avi" | "webm" | "ts" | "mp3" | "aac" | "wav" | "flac" | "m4a" | "srt" | "vtt" | "ass"
+                    );
+                    if target_path.contains("..") || !allowed_media_ext {
+                        let response = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes());
+                        return;
+                    }
                     let mut file = match std::fs::File::open(&target_path) {
                         Ok(f) => f,
                         Err(e) => {
@@ -3107,7 +3205,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     let response_headers = if is_range {
                         format!(
                             "HTTP/1.1 206 Partial Content\r\n\
-                             Access-Control-Allow-Origin: *\r\n\
+                             Access-Control-Allow-Origin: http://127.0.0.1:8098\r\n\
                              Accept-Ranges: bytes\r\n\
                              Content-Range: bytes {}-{}/{}\r\n\
                              Content-Type: {}\r\n\
@@ -3118,7 +3216,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     } else {
                         format!(
                             "HTTP/1.1 200 OK\r\n\
-                             Access-Control-Allow-Origin: *\r\n\
+                             Access-Control-Allow-Origin: http://127.0.0.1:8098\r\n\
                              Accept-Ranges: bytes\r\n\
                              Content-Type: {}\r\n\
                              Content-Length: {}\r\n\
@@ -3192,23 +3290,26 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
 }
 
 #[tauri::command]
-pub async fn open_tv_window(app_handle: tauri::AppHandle) -> Result<(), String> {
-    info!("Request to open TV client window");
+pub async fn open_tv_window(app_handle: tauri::AppHandle, channel_id: Option<String>) -> Result<(), String> {
+    info!("Request to open TV client window (channel={:?})", channel_id);
+    let ch = channel_id.unwrap_or_else(|| "chan_default".to_string());
     
-    // Check if the window already exists, if so bring it to focus
+    // Check if the window already exists, if so bring it to focus and notify channel
     if let Some(win) = app_handle.get_webview_window("tv-client") {
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = app_handle.emit("tv-channel-changed", &ch);
         return Ok(());
     }
 
     // Build and spawn a new window pointing to the TV client query path
+    let url = format!("/?view=tv&channel={}", url_encode(&ch));
     let _window = tauri::WebviewWindowBuilder::new(
         &app_handle,
         "tv-client",
-        tauri::WebviewUrl::App("/?view=tv".into())
+        tauri::WebviewUrl::App(url.into())
     )
-    .title("Szklana Skrzynka - Live TV")
+    .title("Szklana Skryznka - Live TV")
     .inner_size(960.0, 540.0)
     .resizable(true)
     .build()
@@ -3586,10 +3687,12 @@ pub async fn add_watchlist_item_to_schedule(
         } else {
             let new_id = format!("sched_{}", uuid::Uuid::new_v4());
             sqlx::query(
-                "INSERT INTO schedules (id, channel_id, name) VALUES ($1, $2, 'Main Schedule')"
+                "INSERT INTO schedules (id, channel_id, name, start_time, end_time) VALUES ($1, $2, 'Main Schedule', $3, $4)"
             )
             .bind(&new_id)
             .bind(&channel_id)
+            .bind(slot_start)
+            .bind(slot_start + Duration::days(30))
             .execute(&*pool)
             .await
             .map_err(|e| e.to_string())?;

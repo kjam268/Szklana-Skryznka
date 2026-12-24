@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useChannelStore, SubtitleRecordInfo, AudioStreamInfo } from "../store";
 import { Globe, Subtitles, ChevronDown, Check, RefreshCw } from "lucide-react";
 
@@ -46,7 +47,31 @@ function parseSrtToCues(srtText: string): SubtitleCue[] {
 
 
 export const TvClient: React.FC = () => {
-  const { playoutState, fetchPlayoutState, channels, fetchChannels, activeChannelId } = useChannelStore();
+  const { playoutState, fetchPlayoutState, channels, fetchChannels, activeChannelId, setActiveChannelId } = useChannelStore();
+  const [defaultSubLang, setDefaultSubLang] = useState<string>("en");
+  const [defaultAudioLang, setDefaultAudioLang] = useState<string>("en");
+
+  // Initialize channel from URL (?channel=...) and listen for tv-channel-changed events
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const chParam = params.get("channel");
+    if (chParam) {
+      setActiveChannelId(chParam);
+    }
+    let unlisten: (() => void) | null = null;
+    listen<string>("tv-channel-changed", (event) => {
+      if (event.payload) setActiveChannelId(event.payload);
+    }).then((fn) => { unlisten = fn; }).catch(() => {});
+
+    invoke<Record<string, string>>("get_all_settings")
+      .then((all) => {
+        if (all["default_subtitle_lang"]) setDefaultSubLang(all["default_subtitle_lang"].toLowerCase());
+        if (all["default_audio_lang"]) setDefaultAudioLang(all["default_audio_lang"].toLowerCase());
+      })
+      .catch(() => {});
+
+    return () => { if (unlisten) unlisten(); };
+  }, [setActiveChannelId]);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const [hlsSrc, setHlsSrc] = useState<string>("");
@@ -77,7 +102,7 @@ export const TvClient: React.FC = () => {
   }, [fetchChannels]);
 
   useEffect(() => {
-    const channelId = channels[0]?.id || "chan_default";
+    const channelId = activeChannelId || channels[0]?.id || "chan_default";
     fetchPlayoutState(channelId, new Date().toISOString());
 
     const slowInterval = setInterval(() => {
@@ -85,7 +110,7 @@ export const TvClient: React.FC = () => {
     }, 6000);
 
     return () => clearInterval(slowInterval);
-  }, [channels, fetchPlayoutState]);
+  }, [activeChannelId, channels, fetchPlayoutState]);
 
   const activeEntry = playoutState?.active_entry;
   const isAudioOnly = activeEntry?.file_path
@@ -180,7 +205,8 @@ export const TvClient: React.FC = () => {
     })
       .then((res) => {
         setSubtitles(res || []);
-        const defaultSub = res?.find(s => s.is_default === 1) || res?.[0];
+        const prefSub = res?.find(s => s.language?.toLowerCase().startsWith(defaultSubLang));
+        const defaultSub = prefSub || res?.find(s => s.is_default === 1) || res?.[0];
         if (defaultSub) {
           setSelectedSubtitleId(defaultSub.id);
         } else {
@@ -198,7 +224,8 @@ export const TvClient: React.FC = () => {
         .then((streams) => {
           const audioTracks = streams.audio || [];
           setAvailableAudioTracks(audioTracks);
-          const defaultIdx = audioTracks.findIndex(t => t.is_default);
+          const prefIdx = audioTracks.findIndex(t => t.language?.toLowerCase().startsWith(defaultAudioLang));
+          const defaultIdx = prefIdx >= 0 ? prefIdx : audioTracks.findIndex(t => t.is_default);
           setSelectedAudioTrackIdx(defaultIdx >= 0 ? defaultIdx : 0);
         })
         .catch(() => {
@@ -234,6 +261,7 @@ export const TvClient: React.FC = () => {
       return;
     }
 
+    let createdUrl: string | null = null;
     const trackIndex = (sub as SubtitleRecordInfo).track_index;
     invoke<string>("read_subtitle_content", {
       filePath: sub.file_path || activeEntry?.file_path || null,
@@ -245,13 +273,18 @@ export const TvClient: React.FC = () => {
         setCurrentCues(cues);
         const vttText = "WEBVTT\n\n" + text.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
         const blob = new Blob([vttText], { type: "text/vtt" });
-        setVttTrackUrl(URL.createObjectURL(blob));
+        createdUrl = URL.createObjectURL(blob);
+        setVttTrackUrl(createdUrl);
       })
       .catch(err => {
         console.error("Failed to load subtitle content in TV Client:", err);
         setCurrentCues([]);
         setVttTrackUrl("");
       });
+
+    return () => {
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
   }, [selectedSubtitleId, subtitles, activeEntry?.file_path]);
 
   // Update active subtitle cue text on playback tick with high frequency
@@ -310,6 +343,7 @@ export const TvClient: React.FC = () => {
                 filePath,
                 startTimeSec: posMs / 1000,
                 audioTrackIndex: null,
+                channelId: activeChannelId || channels[0]?.id || "chan_default",
               });
               // Fetch updated status to get the real hls_url
               const newStatus = await invoke<HlsStatus>("get_hls_status");
@@ -363,7 +397,7 @@ export const TvClient: React.FC = () => {
     }
   }, [activeEntry?.id, isWebCompatible, playoutState?.playout_position_ms]);
 
-  const handleAudioTrackSelect = (track: AudioStreamInfo, newIdx: number) => {
+  const handleAudioTrackSelect = (_track: AudioStreamInfo, newIdx: number) => {
     const prevIdx = selectedAudioTrackIdx;
     setSelectedAudioTrackIdx(newIdx);
     setShowAudioMenu(false);
@@ -374,14 +408,15 @@ export const TvClient: React.FC = () => {
         at[i].enabled = (i === newIdx);
       }
     }
-    // For HLS: restart transcoder with the new audio track index
+    // For HLS: restart transcoder with the 0-based audio stream index (for -map 0:a:<idx>)
     if (hlsSrc && activeEntry?.file_path && newIdx !== prevIdx) {
       const targetSec = playoutState?.playout_position_ms ? playoutState.playout_position_ms / 1000 : 0;
       setHlsSrc("");
       invoke<string>("start_transcode", {
         filePath: activeEntry.file_path,
         startTimeSec: targetSec,
-        audioTrackIndex: track.index,
+        audioTrackIndex: newIdx,
+        channelId: activeChannelId || channels[0]?.id || "chan_default",
       })
         .then(() => setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}&a=${newIdx}`))
         .catch((err) => console.error("TV audio track switch failed:", err));

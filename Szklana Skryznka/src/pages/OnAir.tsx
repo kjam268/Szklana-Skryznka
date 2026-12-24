@@ -70,7 +70,10 @@ export const OnAir: React.FC = () => {
   };
   const [hlsSrc, setHlsSrc] = useState<string>("");
   const [directVideoFailed, setDirectVideoFailed] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
+  // Monitor is muted by default: it is a control-room preview feed.
+  // Audio comes from the TV window (TvClient) or Browser player, not the monitor.
+  // The operator can unmute via the volume button or spacebar.
+  const [isMuted, setIsMuted] = useState(true);
   const [showPlayerOverlay, setShowPlayerOverlay] = useState(false);
   const [showChannelMenu, setShowChannelMenu] = useState(false);
   const [showNewChannelForm, setShowNewChannelForm] = useState(false);
@@ -109,6 +112,18 @@ export const OnAir: React.FC = () => {
   const [showAudioMenu, setShowAudioMenu] = useState(false);
   const [showTelemetrySubMenu, setShowTelemetrySubMenu] = useState(false);
   const [showTelemetryAudioMenu, setShowTelemetryAudioMenu] = useState(false);
+  const [defaultSubLang, setDefaultSubLang] = useState<string>("en");
+  const [defaultAudioLang, setDefaultAudioLang] = useState<string>("en");
+
+  // Load default subtitle/audio language preferences from Settings
+  useEffect(() => {
+    invoke<Record<string, string>>("get_all_settings")
+      .then((all) => {
+        if (all["default_subtitle_lang"]) setDefaultSubLang(all["default_subtitle_lang"].toLowerCase());
+        if (all["default_audio_lang"]) setDefaultAudioLang(all["default_audio_lang"].toLowerCase());
+      })
+      .catch(() => {});
+  }, []);
 
   const activeEntry = playoutState?.active_entry;
   const nextEntry = playoutState?.next_entry;
@@ -256,7 +271,8 @@ export const OnAir: React.FC = () => {
     })
       .then((res) => {
         setSubtitles(res || []);
-        const defaultSub = res?.find(s => s.is_default === 1) || res?.[0];
+        const prefSub = res?.find(s => s.language?.toLowerCase().startsWith(defaultSubLang));
+        const defaultSub = prefSub || res?.find(s => s.is_default === 1) || res?.[0];
         setSelectedSubtitleId(defaultSub ? defaultSub.id : "off");
       })
       .catch((err) => {
@@ -270,8 +286,9 @@ export const OnAir: React.FC = () => {
         .then((streams) => {
           const audioTracks = streams.audio || [];
           setAvailableAudioTracks(audioTracks);
-          // Pre-select the default track, or the first one
-          const defaultIdx = audioTracks.findIndex(t => t.is_default);
+          // Pre-select preferred language track, or default track, or first track
+          const prefIdx = audioTracks.findIndex(t => t.language?.toLowerCase().startsWith(defaultAudioLang));
+          const defaultIdx = prefIdx >= 0 ? prefIdx : audioTracks.findIndex(t => t.is_default);
           setSelectedAudioTrackIdx(defaultIdx >= 0 ? defaultIdx : 0);
         })
         .catch(() => {
@@ -308,6 +325,7 @@ export const OnAir: React.FC = () => {
       return;
     }
 
+    let createdUrl: string | null = null;
     invoke<string>("read_subtitle_content", {
       filePath: sub.file_path || activeEntry?.file_path || null,
       subtitleId: sub.id,
@@ -316,14 +334,18 @@ export const OnAir: React.FC = () => {
       .then(text => {
         const cues = parseSrtToCues(text);
         setCurrentCues(cues);
-        const vttUrl = srtToVttBlobUrl(text);
-        setVttTrackUrl(vttUrl);
+        createdUrl = srtToVttBlobUrl(text);
+        setVttTrackUrl(createdUrl);
       })
       .catch(err => {
         console.warn("Failed to load subtitle content:", err);
         setCurrentCues([]);
         setVttTrackUrl("");
       });
+
+    return () => {
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
   }, [selectedSubtitleId, subtitles, activeEntry?.file_path]);
 
   // Update active subtitle cue text on playback tick
@@ -357,7 +379,7 @@ export const OnAir: React.FC = () => {
   }, [localProgress, currentCues, subOffsetMs]);
 
   // Handle audio track change: for direct playout use HTMLMediaElement API; for HLS restart transcode with new track
-  const handleAudioTrackSelect = (track: AudioStreamInfo, newIdx: number) => {
+  const handleAudioTrackSelect = (_track: AudioStreamInfo, newIdx: number) => {
     const prevIdx = selectedAudioTrackIdx;
     setSelectedAudioTrackIdx(newIdx);
     setShowAudioMenu(false);
@@ -372,14 +394,16 @@ export const OnAir: React.FC = () => {
         }
       }
     } else if (hlsSrc && activeEntry?.file_path && newIdx !== prevIdx) {
-      // HLS: restart transcode with the selected audio track index
+      // HLS: restart transcode with the 0-based audio stream index (for -map 0:a:<idx>)
       const targetSec = playoutState?.playout_position_ms ? playoutState.playout_position_ms / 1000 : 0;
+      const currentChId = activeChannelId || channels[0]?.id || "chan_default";
       setHlsSrc("");
       currentPlayingFileRef.current = null;
       invoke<string>("start_transcode", {
         filePath: activeEntry.file_path,
         startTimeSec: targetSec,
-        audioTrackIndex: track.index,
+        audioTrackIndex: newIdx,
+        channelId: currentChId,
       })
         .then(() => setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}&a=${newIdx}`))
         .catch((err) => console.error("Audio track switch transcode failed:", err));
@@ -448,7 +472,7 @@ export const OnAir: React.FC = () => {
 
   // Sync timer - fetch playout state every 8 seconds, update clock and progress every 1 second
   useEffect(() => {
-    const channelId = channels[0]?.id || "chan_default";
+    const channelId = activeChannelId || channels[0]?.id || "chan_default";
     fetchPlayoutState(channelId, new Date().toISOString());
 
     const fastInterval = setInterval(() => {
@@ -478,14 +502,11 @@ export const OnAir: React.FC = () => {
       clearInterval(fastInterval);
       clearInterval(slowInterval);
     };
-  }, [channels, playoutState?.active_entry?.id, fetchPlayoutState]);
+  }, [activeChannelId, channels, playoutState?.active_entry?.id, fetchPlayoutState]);
 
-  // Clean up transcoder on unmount
-  useEffect(() => {
-    return () => {
-      invoke("stop_transcode").catch((err) => console.error("Transcoder unmount cleanup failed:", err));
-    };
-  }, []);
+  // Note: Do NOT stop_transcode on unmount — switching sidebar tabs unmounts OnAir,
+  // and killing the transcoder would interrupt the TV window and browser player.
+  // Orphaned ffmpeg processes are cleaned up on app exit in lib.rs.
 
   const currentPlayingFileRef = useRef<string | null>(null);
 
@@ -504,11 +525,13 @@ export const OnAir: React.FC = () => {
       }
       currentPlayingFileRef.current = activeFilePath;
       const targetSec = playoutState?.playout_position_ms ? playoutState.playout_position_ms / 1000 : 0;
+      const currentChId = activeChannelId || channels[0]?.id || "chan_default";
       hlsPlayoutStartRef.current = targetSec;
       invoke<string>("start_transcode", {
         filePath: activeFilePath,
         startTimeSec: targetSec,
         audioTrackIndex: null,
+        channelId: currentChId,
       })
       .then(() => {
         setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}`);
@@ -694,7 +717,7 @@ export const OnAir: React.FC = () => {
         <div className="flex items-center space-x-4">
           {/* Quick Action Navigation */}
           <button
-            onClick={() => invoke("open_tv_window").catch(err => console.error(err))}
+            onClick={() => invoke("open_tv_window", { channelId: activeChannelId || channels[0]?.id || "chan_default" }).catch(err => console.error(err))}
             className="flex items-center space-x-1.5 text-xs font-bold text-onair bg-onair/10 border border-onair/30 hover:bg-onair hover:text-black transition-all px-3 py-1.5 rounded tracking-wider cursor-pointer"
             title="Open Dedicated TV Window"
           >

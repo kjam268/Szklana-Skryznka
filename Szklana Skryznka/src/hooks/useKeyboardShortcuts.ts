@@ -1,4 +1,4 @@
-import { useEffect, useCallback } from "react";
+import { useEffect, useRef } from "react";
 
 interface ShortcutOptions {
   allowInInput?: boolean;
@@ -18,34 +18,39 @@ export function useKeyboardShortcut(
   handler: (e: KeyboardEvent) => void,
   opts: ShortcutOptions = {}
 ) {
-  const stableHandler = useCallback(handler, [handler]);
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!opts.allowInInput && isInTextField(e)) return;
       if (opts.ctrl !== undefined && e.ctrlKey !== opts.ctrl) return;
       if (opts.shift !== undefined && e.shiftKey !== opts.shift) return;
       if (opts.alt !== undefined && e.altKey !== opts.alt) return;
-      if (e.key === key) stableHandler(e);
+      if (e.key === key) handlerRef.current(e);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [key, stableHandler, opts.allowInInput, opts.ctrl, opts.shift, opts.alt]);
+  }, [key, opts.allowInInput, opts.ctrl, opts.shift, opts.alt]);
 }
 
 export function useKeyboardShortcuts(
   map: Record<string, (e: KeyboardEvent) => void>,
   opts: ShortcutOptions = {}
 ) {
+  const mapRef = useRef(map);
+  mapRef.current = map;
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!opts.allowInInput && isInTextField(e)) return;
       if (opts.ctrl !== undefined && e.ctrlKey !== opts.ctrl) return;
       if (opts.shift !== undefined && e.shiftKey !== opts.shift) return;
       if (opts.alt !== undefined && e.altKey !== opts.alt) return;
-      const handler = map[e.key];
+      const handler = mapRef.current[e.key];
       if (handler) handler(e);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, [opts.allowInInput, opts.ctrl, opts.shift, opts.alt]);
 }

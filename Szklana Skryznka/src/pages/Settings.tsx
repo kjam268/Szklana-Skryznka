@@ -1,14 +1,15 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Settings2, Key, Radio, BookOpen, Info, Check, X,
   RefreshCw, Trash2, ExternalLink, Save, AlertTriangle
 } from "lucide-react";
-import { useNotificationStore } from "../store";
+import { useNotificationStore, useLibraryStore, useChannelStore } from "../store";
 
 type SettingsTab = "apis" | "broadcast" | "library" | "about";
 interface AppSettings {
-  tmdb_api_key: string; omdb_api_key: string; anilist_api_key: string;
+  tmdb_api_key: string; omdb_api_key: string; anilist_api_key: string; opensubtitles_api_key: string;
   hls_quality: string; default_subtitle_lang: string; default_audio_lang: string;
 }
 const QUALITY_PRESETS = [
@@ -23,7 +24,7 @@ export const Settings: React.FC = () => {
   const showToast = useNotificationStore(s => s.showToast);
   const [activeTab, setActiveTab] = useState<SettingsTab>("apis");
   const [settings, setSettings] = useState<AppSettings>({
-    tmdb_api_key: "", omdb_api_key: "", anilist_api_key: "",
+    tmdb_api_key: "", omdb_api_key: "", anilist_api_key: "", opensubtitles_api_key: "",
     hls_quality: "standard", default_subtitle_lang: "en", default_audio_lang: "en",
   });
   const [isLoading, setIsLoading] = useState(true);
@@ -40,6 +41,7 @@ export const Settings: React.FC = () => {
         tmdb_api_key: all["tmdb_api_key"] ?? "",
         omdb_api_key: all["omdb_api_key"] ?? "",
         anilist_api_key: all["anilist_api_key"] ?? "",
+        opensubtitles_api_key: all["opensubtitles_api_key"] ?? "",
         hls_quality: all["hls_quality"] ?? "standard",
         default_subtitle_lang: all["default_subtitle_lang"] ?? "en",
         default_audio_lang: all["default_audio_lang"] ?? "en",
@@ -63,10 +65,16 @@ export const Settings: React.FC = () => {
   };
 
   const testTmdb = async () => {
-    if (!settings.tmdb_api_key) return;
+    const keyTrimmed = settings.tmdb_api_key.trim();
+    if (!keyTrimmed) return;
     setTmdbTest("testing");
     try {
-      const r = await fetch(`https://api.themoviedb.org/3/configuration?api_key=${settings.tmdb_api_key}`);
+      const isV4 = keyTrimmed.length > 45;
+      const url = isV4
+        ? `https://api.themoviedb.org/3/configuration`
+        : `https://api.themoviedb.org/3/configuration?api_key=${encodeURIComponent(keyTrimmed)}`;
+      const headers: HeadersInit = isV4 ? { Authorization: `Bearer ${keyTrimmed}` } : {};
+      const r = await fetch(url, { headers });
       setTmdbTest(r.ok ? "ok" : "fail");
     } catch { setTmdbTest("fail"); }
   };
@@ -80,11 +88,15 @@ export const Settings: React.FC = () => {
   };
 
   const purgeDatabase = async () => {
-    if (!window.confirm("Delete ALL library data? This cannot be undone.")) return;
+    if (!window.confirm("Delete ALL library data, schedules, and settings? This cannot be undone.")) return;
     setIsPurging(true);
     try {
-      await invoke("purge_database");
-      showToast("Database purged — restart recommended", "success");
+      await invoke("purge_database", { target: "all" });
+      setWatchedPaths([]);
+      await useLibraryStore.getState().fetchItems();
+      const chId = useChannelStore.getState().activeChannelId || "chan_default";
+      await useChannelStore.getState().fetchPlayoutState(chId, new Date().toISOString());
+      showToast("Database purged successfully", "success");
     } catch (e) { showToast(`Purge failed: ${e}`, "error"); }
     finally { setIsPurging(false); }
   };
@@ -153,6 +165,10 @@ export const Settings: React.FC = () => {
                   docsUrl="https://anilist.co/settings/developer"
                   value={settings.anilist_api_key} onChange={v => setSettings(s => ({ ...s, anilist_api_key: v }))}
                   onSave={() => saveSetting("anilist_api_key", settings.anilist_api_key)} saving={!!isSaving["anilist_api_key"]} />
+                <ApiKeyRow label="OpenSubtitles API Key" desc="OpenSubtitles.com — automatic subtitle search & download"
+                  docsUrl="https://www.opensubtitles.com/consumers"
+                  value={settings.opensubtitles_api_key} onChange={v => setSettings(s => ({ ...s, opensubtitles_api_key: v }))}
+                  onSave={() => saveSetting("opensubtitles_api_key", settings.opensubtitles_api_key)} saving={!!isSaving["opensubtitles_api_key"]} />
               </div>
             )}
 
@@ -230,7 +246,7 @@ export const Settings: React.FC = () => {
             {activeTab === "about" && (
               <div className="max-w-xl space-y-4">
                 <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
-                  {[["Application","Szklana Skryznka"],["Version","v0.9.0 (Phase 2)"],["Framework","Tauri 2 · Rust · React"],
+                  {[["Application","Szklana Skryznka"],["Version","v0.8.0"],["Framework","Tauri 2 · Rust · React"],
                     ["Database","SQLite (sqlx)"],["Streaming","FFmpeg HLS + WebKit Playout"],
                     ["Subtitles","OpenSubtitles.org API"],["Metadata","TMDb · OMDb · AniList"]].map(([label, value]) => (
                     <div key={label} className="flex items-center justify-between text-[10px]">
@@ -259,9 +275,13 @@ const ApiKeyRow: React.FC<ApiKeyRowProps> = ({ label, desc, docsUrl, value, onCh
   <div className="space-y-1.5">
     <div className="flex items-center justify-between">
       <p className="text-[10px] font-bold text-gray-300 uppercase tracking-wider">{label}</p>
-      <a href={docsUrl} target="_blank" rel="noreferrer" className="flex items-center space-x-1 text-[9px] text-accent/60 hover:text-accent transition-colors">
+      <button
+        type="button"
+        onClick={() => openUrl(docsUrl).catch(() => window.open(docsUrl, "_blank"))}
+        className="flex items-center space-x-1 text-[9px] text-accent/60 hover:text-accent transition-colors"
+      >
         <ExternalLink size={9} /><span>GET KEY</span>
-      </a>
+      </button>
     </div>
     <p className="text-[9px] text-gray-600 leading-relaxed">{desc}</p>
     <div className="flex items-center space-x-2">

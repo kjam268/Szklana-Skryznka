@@ -119,8 +119,9 @@ pub fn run() {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "Media".to_string());
-                    let display_title = if filename.len() > 18 {
-                        format!("{}...", &filename[..16])
+                    let display_title = if filename.chars().count() > 18 {
+                        let truncated: String = filename.chars().take(16).collect();
+                        format!("{}...", truncated)
                     } else {
                         filename.clone()
                     };
@@ -143,6 +144,14 @@ pub fn run() {
 
             tauri::async_runtime::block_on(async move {
                 let pool = db::init_db(&handle).await.expect("Failed to initialize database");
+                
+                // Reset any stale scan_in_progress flag left from a previous crash/interruption
+                let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_in_progress', 'false')")
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_stop_requested', 'false')")
+                    .execute(&pool)
+                    .await;
                 
                 // Defer heavy database maintenance & metadata repair pass to async background task
                 let maintenance_pool = pool.clone();
@@ -234,6 +243,9 @@ pub fn run() {
                             let _ = scanner::scan_directory(&startup_handle, &startup_pool, &path).await;
                         }
                         
+                        let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_in_progress', 'false')")
+                            .execute(&startup_pool)
+                            .await;
                         let _ = startup_handle.emit("library-updated", ());
                     });
                 }
@@ -329,7 +341,7 @@ pub fn run() {
                                         if let Some(filename) = path.file_name().and_then(|f| f.to_str()) {
                                             let fn_lower = filename.to_lowercase();
                                             if fn_lower.starts_with('.') 
-                                                || fn_lower.contains("szklana_skrzynka.db")
+                                                || fn_lower.contains("szklana_skryznka.db")
                                                 || fn_lower.ends_with(".db")
                                                 || fn_lower.ends_with(".db-wal")
                                                 || fn_lower.ends_with(".db-shm")
@@ -797,18 +809,17 @@ pub fn run() {
                  app.exit(0);
              } else if event.id() == "pause_scans" {
                  let handle = app.clone();
-                 tauri::async_runtime::block_on(async move {
-                     if let Ok(pool) = db::init_db(&handle).await {
-                         let val: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'pause_background_scans'")
-                             .fetch_optional(&pool)
-                             .await
-                             .unwrap_or(None);
-                         let new_val = if val.unwrap_or_default() == "true" { "false" } else { "true" };
-                         let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('pause_background_scans', $1)")
-                             .bind(new_val)
-                             .execute(&pool)
-                             .await;
-                     }
+                 tauri::async_runtime::spawn(async move {
+                     let pool = handle.state::<sqlx::SqlitePool>();
+                     let val: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'pause_background_scans'")
+                         .fetch_optional(&*pool)
+                         .await
+                         .unwrap_or(None);
+                     let new_val = if val.unwrap_or_default() == "true" { "false" } else { "true" };
+                     let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('pause_background_scans', $1)")
+                         .bind(new_val)
+                         .execute(&*pool)
+                         .await;
                  });
              } else if event.id() == "recent_1" || event.id() == "recent_2" || event.id() == "recent_3" {
                  let id_str = event.id().0.as_str();
@@ -829,8 +840,15 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "main" {
+                    // Main window: hide instead of destroy so the app stays alive in the tray/dock
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    // All other windows (tv-client, etc.) close and destroy normally so their
+                    // audio / JavaScript stops immediately when the user closes them.
+                    // No prevent_close needed — the default is to destroy.
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![

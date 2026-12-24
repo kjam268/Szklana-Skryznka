@@ -32,6 +32,7 @@ export const DatabaseViewer: React.FC = () => {
         media_type: details.item.media_type,
         year: details.item.year || 2026,
         runtime: details.item.runtime,
+        rating: details.item.rating ?? 0,
         imdb_score: details.item.imdb_score || "N/A",
         rt_score: details.item.rt_score || "N/A",
         poster_path: details.item.poster_path || "N/A",
@@ -79,7 +80,7 @@ export const DatabaseViewer: React.FC = () => {
       } 
     },
     { field: "year", headerName: "YEAR", width: 70, editable: true },
-    { field: "runtime", headerName: "TMDb RUNTIME (MIN)", width: 140, editable: true },
+    { field: "runtime", headerName: "RUNTIME (SEC)", width: 130, editable: true },
     { field: "imdb_score", headerName: "IMDb SCORE", width: 100, editable: true },
     { field: "rt_score", headerName: "RT SCORE", width: 100, editable: true },
     { field: "genres", headerName: "GENRES", width: 130, editable: true },
@@ -121,8 +122,8 @@ export const DatabaseViewer: React.FC = () => {
         title: data.original_title, // Save the edited Library Title into item.title
         original_title: original.item.original_title, // Keep original unmodified database name
         media_type: data.media_type,
-        year: parseInt(data.year),
-        runtime: parseInt(data.runtime),
+        year: Number.isFinite(parseInt(data.year, 10)) ? parseInt(data.year, 10) : original.item.year,
+        runtime: Number.isFinite(parseInt(data.runtime, 10)) ? parseInt(data.runtime, 10) : original.item.runtime,
         imdb_score: data.imdb_score === "N/A" ? "" : data.imdb_score,
         rt_score: data.rt_score === "N/A" ? "" : data.rt_score,
         poster_path: data.poster_path === "N/A" ? "" : data.poster_path,
@@ -171,6 +172,30 @@ export const DatabaseViewer: React.FC = () => {
     }
   };
 
+  const parseCsvLine = (line: string): string[] => {
+    const result: string[] = [];
+    let current = "";
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === ',' && !inQuotes) {
+        result.push(current.trim());
+        current = "";
+      } else {
+        current += ch;
+      }
+    }
+    result.push(current.trim());
+    return result;
+  };
+
   const handleImportCSV = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -178,25 +203,24 @@ export const DatabaseViewer: React.FC = () => {
     const reader = new FileReader();
     reader.onload = async (evt) => {
       const text = evt.target?.result as string;
-      const lines = text.split("\n").filter((l) => l.trim() !== "");
+      const lines = text.split(/\r?\n/).filter((l) => l.trim() !== "");
       // Skip header
       let importedCount = 0;
       for (let i = 1; i < lines.length; i++) {
-        const parts = lines[i].split(",").map((p) => p.replace(/^"|"$/g, "").trim());
+        const parts = parseCsvLine(lines[i]);
         if (parts.length >= 7) {
-          // Construct item structures
-          const title = parts[1];
-          const origTitle = parts[2];
-          const mediaType = parts[3];
-          const year = parseInt(parts[4]) || 2026;
-          const runtime = parseInt(parts[5]) || 300;
+          const existingId = parts[0] && parts[0].startsWith("item_") ? parts[0] : `item_${Math.random().toString(36).slice(2, 11)}`;
+          const title = parts[2] || parts[1];
+          const origTitle = parts[1];
+          const mediaType = parts[3] || "Movie";
+          const year = parseInt(parts[4], 10) || 2026;
+          const runtime = parseInt(parts[5], 10) || 300;
           const rating = parseFloat(parts[6]) || 5.0;
-          const genres = parts[7] ? parts[7].split(";") : [];
+          const genres = parts[7] ? parts[7].split(/[,;]/).map(g => g.trim()).filter(Boolean) : [];
 
-          // Trigger sqlite insert via mock save or custom command
           const details: MediaItemDetails = {
             item: {
-              id: `item_${Math.random().toString(36).substr(2, 9)}`,
+              id: existingId,
               title,
               original_title: origTitle,
               media_type: mediaType,

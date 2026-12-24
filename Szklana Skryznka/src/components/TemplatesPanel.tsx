@@ -104,8 +104,8 @@ export const TemplatesPanel: React.FC<Props> = ({ channelId, selectedDayIso, onA
     setCreating(true);
     try {
       const entries = newEntries.map(e => ({
-        offset_seconds: (parseInt(e.offsetHH) * 3600) + (parseInt(e.offsetMM) * 60),
-        duration_seconds: (parseInt(e.durationHH) * 3600) + (parseInt(e.durationMM) * 60),
+        offset_seconds: ((parseInt(e.offsetHH, 10) || 0) * 3600) + ((parseInt(e.offsetMM, 10) || 0) * 60),
+        duration_seconds: ((parseInt(e.durationHH, 10) || 0) * 3600) + ((parseInt(e.durationMM, 10) || 0) * 60),
         media_type_filter: e.mediaTypeFilter || null,
         genre_filter: e.genreFilter || null,
         is_filler: false,

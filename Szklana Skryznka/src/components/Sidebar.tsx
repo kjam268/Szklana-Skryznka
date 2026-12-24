@@ -690,10 +690,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
                           </div>
 
                           <div className="space-y-1">
-                            <label className="text-[8px] text-gray-500 tracking-wider uppercase font-bold">Admin Password</label>
+                            <label className="text-[8px] text-gray-500 tracking-wider uppercase font-bold">Type CONFIRM to proceed</label>
                             <input
-                              type="password"
-                              placeholder="Enter admin password..."
+                              type="text"
+                              placeholder="Type CONFIRM..."
                               value={purgePassword}
                               onChange={(e) => {
                                 setPurgePassword(e.target.value);
@@ -724,8 +724,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
                         <button
                           type="button"
                           onClick={async () => {
-                            if (purgePassword !== "4dmin123") {
-                              setPurgeFeedback("Access Denied: Incorrect Password.");
+                            if (purgePassword.trim().toUpperCase() !== "CONFIRM") {
+                              setPurgeFeedback("Access Denied: Please type CONFIRM to purge.");
                               return;
                             }
                             

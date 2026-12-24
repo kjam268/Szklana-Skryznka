@@ -1435,21 +1435,27 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
                 continue;
             }
 
-            // Years must match, or at least one must be None
-            if let (Some(y_a), Some(y_b)) = (year_a, year_b) {
-                if y_a != y_b {
-                    continue;
-                }
+            // Require BOTH items to have matching years for fuzzy title merging to avoid false merges
+            match (year_a, year_b) {
+                (Some(y_a), Some(y_b)) if y_a == y_b => {}
+                _ => continue,
             }
 
             let clean_b = title_b.to_lowercase().replace('\'', "").replace(':', "").replace('.', "").replace('-', " ");
             let words_b: Vec<&str> = clean_b.split_whitespace().collect();
 
-            // Check if one title is a sub-phrase/word-subset of the other
-            let is_match = if words_a.len() > words_b.len() {
-                clean_a.contains(&clean_b) || (!words_b.is_empty() && words_b.iter().all(|w| words_a.contains(w)))
+            // Only merge if normalized titles are identical or share at least 2 words and one is a full word-subset
+            let min_words = words_a.len().min(words_b.len());
+            let is_match = if clean_a == clean_b {
+                true
+            } else if min_words >= 2 {
+                if words_a.len() > words_b.len() {
+                    words_b.iter().all(|w| words_a.contains(w))
+                } else {
+                    words_a.iter().all(|w| words_b.contains(w))
+                }
             } else {
-                clean_b.contains(&clean_a) || (!words_a.is_empty() && words_a.iter().all(|w| words_b.contains(w)))
+                false
             };
 
             if is_match {
@@ -1498,6 +1504,11 @@ pub async fn scan_directory(
             let file_path: String = row.get("file_path");
 
             let path = Path::new(&file_path);
+            // Only prune files that belong to the directory currently being scanned
+            // so temporarily disconnected external drives are not wiped.
+            if !path.starts_with(root) {
+                continue;
+            }
             if !path.exists() {
                 info!("File no longer exists on disk: {}. Removing from library database.", file_path);
                 
@@ -1535,6 +1546,11 @@ pub async fn scan_directory(
             let file_path: String = row.get("file_path");
 
             let path = Path::new(&file_path);
+            // Only prune files that belong to the directory currently being scanned
+            // so temporarily disconnected external drives are not wiped.
+            if !path.starts_with(root) {
+                continue;
+            }
             if !path.exists() {
                 info!("External subtitle file no longer exists: {}. Removing from library database.", file_path);
                 let _ = sqlx::query("DELETE FROM subtitles WHERE id = $1")
@@ -1901,6 +1917,9 @@ pub async fn scan_directory(
         }
     }
 
+    let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_in_progress', 'false')")
+        .execute(pool)
+        .await;
     let _ = app.emit("scan-progress", 100);
     info!("Completed directory scan. Imported {} new files. Found {} duplicates.", scanned_count, duplicate_count);
     Ok((scanned_count, duplicate_count))
