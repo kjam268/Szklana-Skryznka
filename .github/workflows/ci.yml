@@ -1,0 +1,61 @@
+name: CI (Typecheck, Tests & Security)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: "Szklana Skryznka"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: "Szklana Skryznka/package-lock.json"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit npm dependencies (high+)
+        run: npm audit --audit-level=high
+
+      - name: TypeScript typecheck & Vite build
+        run: npx tsc --noEmit && npm run build
+
+  rust:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: "Szklana Skryznka/src-tauri"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+        with:
+          workspaces: "Szklana Skryznka/src-tauri -> target"
+
+      - name: Run Rust unit tests
+        run: cargo test --lib
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets

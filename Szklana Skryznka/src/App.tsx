@@ -1,10 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, lazy, Suspense } from "react";
 import { Sidebar } from "./components/Sidebar";
 import { SplashScreen } from "./pages/SplashScreen";
 import { OnAir } from "./pages/OnAir";
 import { Library } from "./pages/Library";
 import { Grid } from "./pages/Grid";
-import { DatabaseViewer } from "./pages/Database";
 import { Health } from "./pages/Health";
 import { Suggestions } from "./pages/Suggestions";
 import { Watchlist } from "./pages/Watchlist";
@@ -14,6 +13,11 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { useNotificationStore } from "./store";
 import { useKeyboardShortcut } from "./hooks/useKeyboardShortcuts";
 import { Keyboard, X } from "lucide-react";
+
+// Lazy-load AG Grid heavy spreadsheet bundle (~650 KB) only when Database tab is opened
+const DatabaseViewer = lazy(() =>
+  import("./pages/Database").then((m) => ({ default: m.DatabaseViewer }))
+);
 
 const SHORTCUTS = [
   { section: "THE GRID", rows: [
@@ -67,7 +71,11 @@ function App() {
       case "onair":      return <OnAir />;
       case "library":    return <Library />;
       case "grid":       return <Grid />;
-      case "database":   return <DatabaseViewer />;
+      case "database":   return (
+        <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-gray-500 font-mono">Loading Database Viewer…</div>}>
+          <DatabaseViewer />
+        </Suspense>
+      );
       case "health":     return <Health />;
       case "suggestions":return <Suggestions />;
       case "watchlist":  return <Watchlist />;

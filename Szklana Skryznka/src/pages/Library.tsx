@@ -219,11 +219,14 @@ export const Library: React.FC = () => {
     let unlistenLib: (() => void) | null = null;
     let unlistenSelect: (() => void) | null = null;
     let unlistenProgress: (() => void) | null = null;
+    let libDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
     const setupListeners = async () => {
       const unsubLib = await listen("library-updated", () => {
-        console.log("React library-updated event triggered! Performing silent fetchItems...");
-        fetchItems(true);
+        if (libDebounceTimer) clearTimeout(libDebounceTimer);
+        libDebounceTimer = setTimeout(() => {
+          fetchItems(true);
+        }, 400);
       });
       const unsubSelect = await listen<string>("select-media-item", (event) => {
         const itemId = event.payload;

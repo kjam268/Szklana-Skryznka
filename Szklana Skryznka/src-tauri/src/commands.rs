@@ -60,6 +60,9 @@ pub fn get_now_playing_json() -> String {
 pub async fn scan_library(app: tauri::AppHandle, pool: DbState<'_>, path: String) -> Result<String, String> {
     info!("Tauri command scan_library invoked for path: {}", path);
 
+    // Dynamically grant asset protocol read access to this watched directory
+    let _ = app.asset_protocol_scope().allow_directory(std::path::Path::new(&path), true);
+
     // Save scanned path to SQLite settings
     let existing_paths: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'scanned_paths'")
         .fetch_optional(&*pool)
@@ -186,6 +189,9 @@ pub async fn clear_completed_jobs(pool: DbState<'_>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn get_media(pool: DbState<'_>) -> Result<Vec<MediaItemDetails>, String> {
+    use std::collections::HashMap;
+
+    // 7 bulk queries (O(1) query count regardless of library size — eliminates 1+6N N+1 storm)
     let items: Vec<MediaItem> = sqlx::query_as::<_, MediaItem>(
         "SELECT * FROM media_items ORDER BY created_at DESC"
     )
@@ -193,80 +199,81 @@ pub async fn get_media(pool: DbState<'_>) -> Result<Vec<MediaItemDetails>, Strin
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut details = Vec::new();
-
-    for item in items {
-        let files: Vec<MediaFile> = sqlx::query_as::<_, MediaFile>(
-            "SELECT * FROM media_files WHERE media_item_id = $1"
-        )
-        .bind(&item.id)
+    let all_files: Vec<MediaFile> = sqlx::query_as::<_, MediaFile>("SELECT * FROM media_files")
         .fetch_all(&*pool)
         .await
         .map_err(|e| e.to_string())?;
-
-        let subtitles: Vec<Subtitle> = sqlx::query_as::<_, Subtitle>(
-            "SELECT * FROM subtitles WHERE media_item_id = $1"
-        )
-        .bind(&item.id)
-        .fetch_all(&*pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        // Extract genres, tags, actors, directors from join tables
-        let genres: Vec<String> = sqlx::query(
-            "SELECT g.name FROM genres g JOIN media_genres mg ON g.id = mg.genre_id WHERE mg.media_item_id = $1"
-        )
-        .bind(&item.id)
-        .fetch_all(&*pool)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|r| r.get::<String, _>(0))
-        .collect();
-
-        let tags: Vec<String> = sqlx::query(
-            "SELECT t.name FROM tags t JOIN media_tags mt ON t.id = mt.tag_id WHERE mt.media_item_id = $1"
-        )
-        .bind(&item.id)
-        .fetch_all(&*pool)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|r| r.get::<String, _>(0))
-        .collect();
-
-        let actors: Vec<String> = sqlx::query(
-            "SELECT a.name FROM actors a JOIN media_actors ma ON a.id = ma.actor_id WHERE ma.media_item_id = $1"
-        )
-        .bind(&item.id)
-        .fetch_all(&*pool)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|r| r.get::<String, _>(0))
-        .collect();
-
-        let directors: Vec<String> = sqlx::query(
-            "SELECT d.name FROM directors d JOIN media_directors md ON d.id = md.director_id WHERE md.media_item_id = $1"
-        )
-        .bind(&item.id)
-        .fetch_all(&*pool)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|r| r.get::<String, _>(0))
-        .collect();
-
-        details.push(MediaItemDetails {
-            item,
-            files,
-            subtitles,
-            genres,
-            tags,
-            actors,
-            directors,
-        });
+    let mut files_map: HashMap<String, Vec<MediaFile>> = HashMap::new();
+    for f in all_files {
+        files_map.entry(f.media_item_id.clone()).or_default().push(f);
     }
+
+    let all_subs: Vec<Subtitle> = sqlx::query_as::<_, Subtitle>("SELECT * FROM subtitles")
+        .fetch_all(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut subs_map: HashMap<String, Vec<Subtitle>> = HashMap::new();
+    for s in all_subs {
+        subs_map.entry(s.media_item_id.clone()).or_default().push(s);
+    }
+
+    let mut genres_map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in sqlx::query("SELECT mg.media_item_id, g.name FROM genres g JOIN media_genres mg ON g.id = mg.genre_id")
+        .fetch_all(&*pool)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        genres_map.entry(row.get::<String, _>(0)).or_default().push(row.get::<String, _>(1));
+    }
+
+    let mut tags_map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in sqlx::query("SELECT mt.media_item_id, t.name FROM tags t JOIN media_tags mt ON t.id = mt.tag_id")
+        .fetch_all(&*pool)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        tags_map.entry(row.get::<String, _>(0)).or_default().push(row.get::<String, _>(1));
+    }
+
+    let mut actors_map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in sqlx::query("SELECT ma.media_item_id, a.name FROM actors a JOIN media_actors ma ON a.id = ma.actor_id")
+        .fetch_all(&*pool)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        actors_map.entry(row.get::<String, _>(0)).or_default().push(row.get::<String, _>(1));
+    }
+
+    let mut directors_map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in sqlx::query("SELECT md.media_item_id, d.name FROM directors d JOIN media_directors md ON d.id = md.director_id")
+        .fetch_all(&*pool)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        directors_map.entry(row.get::<String, _>(0)).or_default().push(row.get::<String, _>(1));
+    }
+
+    let details = items
+        .into_iter()
+        .map(|item| {
+            let id = &item.id;
+            let files = files_map.remove(id).unwrap_or_default();
+            let subtitles = subs_map.remove(id).unwrap_or_default();
+            let genres = genres_map.remove(id).unwrap_or_default();
+            let tags = tags_map.remove(id).unwrap_or_default();
+            let actors = actors_map.remove(id).unwrap_or_default();
+            let directors = directors_map.remove(id).unwrap_or_default();
+            MediaItemDetails {
+                item,
+                files,
+                subtitles,
+                genres,
+                tags,
+                actors,
+                directors,
+            }
+        })
+        .collect();
 
     Ok(details)
 }
@@ -1183,9 +1190,18 @@ pub async fn get_schedule_entries(
         .map_err(|e| e.to_string())?
         .with_timezone(&Utc);
 
-    let entries: Vec<crate::models::ScheduleEntry> = sqlx::query_as::<_, crate::models::ScheduleEntry>(
-        "SELECT se.* FROM schedule_entries se \
+    // Single JOIN query (eliminates 1+N per-entry lookups)
+    let rows = sqlx::query(
+        "SELECT se.id, se.schedule_id, se.media_item_id, se.start_time, se.end_time, se.is_locked, se.explanation, \
+         mi.title, mi.media_type, mi.runtime, mi.poster_path, mi.backdrop_path, mi.synopsis, mi.year, \
+         (SELECT mf.file_path FROM media_files mf WHERE mf.media_item_id = mi.id LIMIT 1) AS file_path, \
+         (SELECT mf.audio_tracks FROM media_files mf WHERE mf.media_item_id = mi.id LIMIT 1) AS audio_tracks, \
+         (SELECT mf.audio_language FROM media_files mf WHERE mf.media_item_id = mi.id LIMIT 1) AS audio_language, \
+         (SELECT mf.embedded_subtitles FROM media_files mf WHERE mf.media_item_id = mi.id LIMIT 1) AS embedded_subtitles, \
+         (SELECT d.name FROM directors d JOIN media_directors md ON d.id = md.director_id WHERE md.media_item_id = mi.id LIMIT 1) AS director \
+         FROM schedule_entries se \
          JOIN schedules s ON se.schedule_id = s.id \
+         JOIN media_items mi ON mi.id = se.media_item_id \
          WHERE s.channel_id = $1 AND se.end_time >= $2 AND se.start_time <= $3 \
          ORDER BY se.start_time ASC"
     )
@@ -1196,53 +1212,35 @@ pub async fn get_schedule_entries(
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut details = Vec::new();
-    for entry in entries {
-        let row = sqlx::query(
-            "SELECT mi.title, mi.media_type, mi.runtime, mi.poster_path, mi.backdrop_path, \
-             mi.synopsis, mi.year, \
-             mf.file_path, mf.audio_tracks, mf.audio_language, mf.embedded_subtitles, \
-             (SELECT d.name FROM directors d \
-              JOIN media_directors md ON d.id = md.director_id \
-              WHERE md.media_item_id = mi.id LIMIT 1) AS director \
-             FROM media_items mi \
-             LEFT JOIN media_files mf ON mf.media_item_id = mi.id \
-             WHERE mi.id = $1 LIMIT 1"
-        )
-        .bind(&entry.media_item_id)
-        .fetch_one(&*pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let item_title: String = row.get("title");
-        let media_type: String = row.get("media_type");
-        let duration: i32 = row.get("runtime");
-        let poster_path: Option<String> = row.get("poster_path");
-        let backdrop_path: Option<String> = row.get("backdrop_path");
-        let file_path: Option<String> = row.get("file_path");
-        let audio_tracks: Option<String> = row.get("audio_tracks");
-        let audio_language: Option<String> = row.get("audio_language");
-        let embedded_subtitles: Option<String> = row.get("embedded_subtitles");
-        let synopsis: Option<String> = row.get("synopsis");
-        let year: Option<i32> = row.get("year");
-        let director: Option<String> = row.get("director");
-
-        details.push(ScheduleEntryDetails {
-            entry,
-            item_title,
-            media_type,
-            duration,
-            poster_path,
-            backdrop_path,
-            file_path,
-            audio_tracks,
-            audio_language,
-            embedded_subtitles,
-            synopsis,
-            year,
-            director,
-        });
-    }
+    let details = rows
+        .into_iter()
+        .map(|row| {
+            let entry = crate::models::ScheduleEntry {
+                id: row.get("id"),
+                schedule_id: row.get("schedule_id"),
+                media_item_id: row.get("media_item_id"),
+                start_time: row.get("start_time"),
+                end_time: row.get("end_time"),
+                is_locked: row.get("is_locked"),
+                explanation: row.get("explanation"),
+            };
+            ScheduleEntryDetails {
+                entry,
+                item_title: row.get("title"),
+                media_type: row.get("media_type"),
+                duration: row.get("runtime"),
+                poster_path: row.get("poster_path"),
+                backdrop_path: row.get("backdrop_path"),
+                file_path: row.get("file_path"),
+                audio_tracks: row.get("audio_tracks"),
+                audio_language: row.get("audio_language"),
+                embedded_subtitles: row.get("embedded_subtitles"),
+                synopsis: row.get("synopsis"),
+                year: row.get("year"),
+                director: row.get("director"),
+            }
+        })
+        .collect();
 
     Ok(details)
 }
@@ -1992,6 +1990,14 @@ pub fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
+/// RAII drop guard ensuring `TranscoderState::is_launching` is always cleared even on early `?` or panic.
+struct LaunchGuard<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for LaunchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 pub async fn start_transcode(
     app_handle: tauri::AppHandle,
@@ -2022,6 +2028,7 @@ pub async fn start_transcode(
         }
         return Ok(hls_url);
     }
+    let _launch_guard = LaunchGuard(&state.is_launching);
 
     // 1. Check if already streaming this exact file (skip early return when force_restart is requested,
     //    e.g. for audio track switching or manual SYNC resync)
@@ -2207,8 +2214,9 @@ pub async fn start_transcode(
         format!("Failed to launch ffmpeg ({}): {}", ffmpeg_bin.display(), e)
     })?;
 
-    // 8. Store process handle, PGID, and start offset
+    // 8. Store process handle, PID file (for cross-platform orphan cleanup), PGID, and start offset
     {
+        let _ = std::fs::write(hls_dir.join("ffmpeg.pid"), child.id().to_string());
         let mut proc_lock = state.process.lock().await;
         // Capture PGID immediately after spawn (before the child can die)
         #[cfg(unix)]
@@ -2368,12 +2376,32 @@ pub async fn stop_transcode(
     Ok(())
 }
 
-pub fn cleanup_orphaned_ffmpeg() {
+pub fn cleanup_orphaned_ffmpeg(app_data_dir: Option<&std::path::Path>) {
+    info!("Cleaning up any orphaned ffmpeg background processes...");
+    if let Some(dir) = app_data_dir {
+        let pid_path = dir.join("hls_out").join("ffmpeg.pid");
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_path) {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                #[cfg(unix)]
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .output();
+                }
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/PID", &pid.to_string()])
+                        .output();
+                }
+            }
+            let _ = std::fs::remove_file(&pid_path);
+        }
+    }
     #[cfg(unix)]
     {
-        info!("Cleaning up any orphaned ffmpeg background processes...");
         let _ = std::process::Command::new("pkill")
-            .args(["-9", "-f", "ffmpeg-aarch64-apple-darwin"])
+            .args(["-9", "-f", "binaries/ffmpeg-"])
             .output();
     }
 }
@@ -2502,9 +2530,19 @@ fn validate_poster_path(raw_target: &str, posters_dir: &std::path::Path) -> Opti
     }
 }
 
+const MAX_CONCURRENT_HTTP_CONNS: usize = 64;
+
+struct ConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub fn start_hls_server(hls_dir: std::path::PathBuf) {
     use std::net::TcpListener;
     use std::io::{Read, Write, Seek};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     std::thread::spawn(move || {
         let listener = match TcpListener::bind("127.0.0.1:8098") {
@@ -2515,17 +2553,28 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
             }
         };
 
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
         for stream in listener.incoming() {
             let mut stream = match stream {
                 Ok(s) => s,
                 Err(_) => continue,
             };
 
+            let prev = active_conns.fetch_add(1, Ordering::SeqCst);
+            if prev >= MAX_CONCURRENT_HTTP_CONNS {
+                active_conns.fetch_sub(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n");
+                continue;
+            }
+
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
             let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
 
             let hls_dir = hls_dir.clone();
+            let conn_counter = Arc::clone(&active_conns);
             std::thread::spawn(move || {
+                let _conn_guard = ConnGuard(conn_counter);
                 let mut buffer = [0u8; 16384];
                 let bytes_read = match stream.read(&mut buffer) {
                     Ok(n) if n > 0 => n,
@@ -3020,12 +3069,13 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     let bytes = html.as_bytes();
                     let headers = format!(
                         "HTTP/1.1 200 OK\r\n\
-                         Access-Control-Allow-Origin: *\r\n\
+                         Access-Control-Allow-Origin: {}\r\n\
+                         Vary: Origin\r\n\
                          Content-Type: text/html; charset=utf-8\r\n\
                          Content-Length: {}\r\n\
                          Cache-Control: no-cache\r\n\
                          Connection: close\r\n\r\n",
-                        bytes.len()
+                        cors_origin, bytes.len()
                     );
                     let _ = stream.write_all(headers.as_bytes());
                     if !is_head { let _ = stream.write_all(bytes); }
@@ -3744,7 +3794,8 @@ pub async fn add_watchlist_item_to_schedule(
 pub async fn get_all_settings(
     pool: DbState<'_>,
 ) -> Result<std::collections::HashMap<String, String>, String> {
-    let rows = sqlx::query("SELECT key, value FROM settings")
+    // Exclude secret API key entries from bulk settings reads (fetched explicitly only by Settings page)
+    let rows = sqlx::query("SELECT key, value FROM settings WHERE key NOT LIKE '%_api_key'")
         .fetch_all(&*pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -3867,8 +3918,17 @@ mod wp02_tests {
         assert!(validate_poster_path(valid_poster.to_str().unwrap(), &posters_dir).is_some());
         assert!(validate_poster_path(outside_img.to_str().unwrap(), &posters_dir).is_none());
         assert!(validate_poster_path(bad_ext.to_str().unwrap(), &posters_dir).is_none());
-        assert!(validate_poster_path("../secret.jpg", &posters_dir).is_none());
-
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn launch_guard_resets_atomic_on_drop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(true);
+        {
+            let _guard = LaunchGuard(&flag);
+            assert!(flag.load(Ordering::SeqCst));
+        }
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

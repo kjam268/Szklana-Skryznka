@@ -812,3 +812,71 @@ pub async fn probe_universal_media(file_path: &str) -> Result<UniversalMediaInfo
         is_valid: true,
     })
 }
+
+#[cfg(test)]
+mod vqs_tests {
+    use super::*;
+
+    #[test]
+    fn reference_4k_hdr_lossless_scores_reference_quality() {
+        let input = QualityScoreInput {
+            file_path: "/movies/Dune.2021.2160p.Remux.mkv",
+            height: 2160,
+            duration_sec: 9300.0,
+            video_bitrate_bps: Some(55_000_000),
+            frame_rate: Some(23.976),
+            video_codec: "hevc",
+            video_profile: "Main 10",
+            bit_depth: 10,
+            is_hdr: true,
+            has_audio: true,
+            audio_codec: "truehd",
+            audio_channels: 8,
+            audio_sample_rate_hz: 96000,
+            audio_bitrate_bps: 4_500_000,
+            audio_track_count: 3,
+            subtitle_track_count: 5,
+            visual_frame_score: Some(98.0),
+            ebur128_loudness: Some(-20.0),
+        };
+        let score = compute_quality_score_unified(&input);
+        assert!(score.overall >= 95.0, "Expected Reference Quality >= 95, got {}", score.overall);
+        assert_eq!(score.qualitative_rating, "Reference Quality");
+    }
+
+    #[test]
+    fn sd_legacy_avi_with_missing_audio_scores_poor_or_deficient() {
+        let input = QualityScoreInput {
+            file_path: "/movies/old_rip.avi",
+            height: 480,
+            duration_sec: 5400.0,
+            video_bitrate_bps: Some(700_000),
+            frame_rate: Some(25.0),
+            video_codec: "xvid",
+            video_profile: "Simple",
+            bit_depth: 8,
+            is_hdr: false,
+            has_audio: false,
+            audio_codec: "none",
+            audio_channels: 0,
+            audio_sample_rate_hz: 0,
+            audio_bitrate_bps: 0,
+            audio_track_count: 0,
+            subtitle_track_count: 0,
+            visual_frame_score: None,
+            ebur128_loudness: None,
+        };
+        let score = compute_quality_score_unified(&input);
+        assert!(score.overall < 45.0, "Expected low score, got {}", score.overall);
+        assert!(!score.deductions.is_empty());
+    }
+
+    #[test]
+    fn frame_rate_and_bit_depth_helpers_parse_correctly() {
+        assert!((parse_frame_rate_str("24000/1001") - 23.976).abs() < 0.01);
+        assert_eq!(parse_frame_rate_str("60/1"), 60.0);
+        assert_eq!(detect_bit_depth("yuv420p10le", "Main 10"), 10);
+        assert_eq!(detect_bit_depth("yuv420p12le", "Main 12"), 12);
+        assert_eq!(detect_bit_depth("yuv420p", "High"), 8);
+    }
+}

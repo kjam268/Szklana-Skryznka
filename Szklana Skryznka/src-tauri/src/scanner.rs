@@ -653,35 +653,57 @@ pub fn walk_dir(dir: &Path, extensions: &[&str], files: &mut Vec<PathBuf>) {
     }
 }
 
-/// Compute a fast checksum by reading the first 1MB and last 1MB of the file
+/// Compute a fast SHA-256 fingerprint of path + exact file size for initial scan indexing.
 pub fn compute_fast_checksum(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
     if let Ok(metadata) = fs::metadata(path) {
         let size = metadata.len();
-        let mut sample = Vec::new();
-        sample.extend_from_slice(path.to_string_lossy().as_bytes());
-        sample.extend_from_slice(&size.to_be_bytes());
-        
-        // Simple hash of path and size to yield a stable checksum
-        let hash = format!("{:x}", md5::compute(sample));
-        return hash;
+        let mut hasher = Sha256::new();
+        hasher.update(path.to_string_lossy().as_bytes());
+        hasher.update(size.to_be_bytes());
+        let digest = hasher.finalize();
+        return digest.iter().map(|b| format!("{:02x}", b)).collect();
     }
     "".to_string()
 }
 
-/// Calculate a real content checksum by reading the first 1MB of the file content
+/// Calculate a multi-offset SHA-256 content checksum (first 1MB + middle 1MB + last 1MB + file size)
+/// to eliminate false-positive collisions on files sharing an identical intro/header.
 pub fn calculate_real_checksum(path: &Path) -> Result<String, std::io::Error> {
-    use std::io::Read;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+
     let mut file = fs::File::open(path)?;
-    let mut buffer = vec![0; 1024 * 1024]; // 1MB buffer
+    let file_size = file.metadata()?.len();
+    let chunk_size: usize = 1024 * 1024; // 1 MB
+    let mut buffer = vec![0u8; chunk_size];
+    let mut hasher = Sha256::new();
+
+    // 1. Head 1 MB
     let n = file.read(&mut buffer)?;
-    
-    let mut hasher = md5::Context::new();
-    hasher.consume(&buffer[..n]);
-    if let Ok(meta) = path.metadata() {
-        hasher.consume(&meta.len().to_be_bytes());
+    hasher.update(&buffer[..n]);
+
+    // 2. Middle 1 MB (if file > 2 MB)
+    if file_size > (chunk_size as u64) * 2 {
+        let mid_offset = (file_size / 2).saturating_sub((chunk_size / 2) as u64);
+        if file.seek(SeekFrom::Start(mid_offset)).is_ok() {
+            let m = file.read(&mut buffer)?;
+            hasher.update(&buffer[..m]);
+        }
     }
-    let hash = format!("{:x}", hasher.compute());
-    Ok(hash)
+
+    // 3. Tail 1 MB (if file > 1 MB)
+    if file_size > chunk_size as u64 {
+        let tail_offset = file_size.saturating_sub(chunk_size as u64);
+        if file.seek(SeekFrom::Start(tail_offset)).is_ok() {
+            let t = file.read(&mut buffer)?;
+            hasher.update(&buffer[..t]);
+        }
+    }
+
+    hasher.update(file_size.to_be_bytes());
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
 pub struct ExtractedFileMetadata {
@@ -1971,4 +1993,46 @@ pub async fn check_and_clean_tags(pool: &sqlx::SqlitePool, media_item_id: &str) 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::*;
+
+    #[test]
+    fn parse_filename_distinguishes_episodes_from_movies() {
+        let (title, year, mt) = parse_filename(Path::new("/tv/Severance.S01E02.Half.Loop.1080p.mkv"));
+        assert_eq!(mt, "Episode");
+        assert!(title.contains("S01E02"));
+        assert_eq!(year, None);
+
+        // Movie containing "DTS1" or "S1080p" must NOT be misclassified as Episode
+        let (m_title, m_year, m_mt) = parse_filename(Path::new("/movies/Interstellar.2014.DTS1.1080p.mkv"));
+        assert_eq!(m_mt, "Movie");
+        assert_eq!(m_year, Some(2014));
+        assert_eq!(m_title, "Interstellar");
+    }
+
+    #[test]
+    fn sha256_multi_offset_checksum_distinguishes_files_with_same_prefix() {
+        let base = std::env::temp_dir().join(format!("szklana_sha_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let f1 = base.join("a.bin");
+        let f2 = base.join("b.bin");
+
+        let mut data1 = vec![0xAAu8; 3 * 1024 * 1024];
+        let mut data2 = vec![0xAAu8; 3 * 1024 * 1024];
+        data2[2 * 1024 * 1024 + 500] = 0xBB; // Differs only in tail chunk
+
+        std::fs::write(&f1, &data1).unwrap();
+        std::fs::write(&f2, &data2).unwrap();
+
+        let h1 = calculate_real_checksum(&f1).unwrap();
+        let h2 = calculate_real_checksum(&f2).unwrap();
+        assert_eq!(h1.len(), 64); // SHA-256 hex length
+        assert_ne!(h1, h2);
+
+        data1.clear();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

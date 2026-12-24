@@ -17,6 +17,14 @@ pub struct RecentHistory {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Initialize structured tracing logs (honors RUST_LOG env var, defaults to info)
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+        )
+        .try_init();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -25,7 +33,8 @@ pub fn run() {
             let handle = app.handle().clone();
 
             // Terminate any orphaned ffmpeg processes left from previous runs/crashes
-            commands::cleanup_orphaned_ffmpeg();
+            let app_data_opt = handle.path().app_data_dir().ok();
+            commands::cleanup_orphaned_ffmpeg(app_data_opt.as_deref());
             
             // Build native macOS menus and append Settings submenu
             if let Ok(menu) = Menu::default(&handle) {
@@ -241,6 +250,7 @@ pub fn run() {
                             .collect();
 
                         for path in paths {
+                            let _ = startup_handle.asset_protocol_scope().allow_directory(std::path::Path::new(&path), true);
                             tracing::info!("Startup Scan: Pruning and scanning watched path: {}", path);
                             let _ = scanner::scan_directory(&startup_handle, &startup_pool, &path).await;
                         }
@@ -928,9 +938,10 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app_handle, event| {
+        .run(|app_handle, event| {
             if let tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. } = event {
-                commands::cleanup_orphaned_ffmpeg();
+                let app_data_opt = app_handle.path().app_data_dir().ok();
+                commands::cleanup_orphaned_ffmpeg(app_data_opt.as_deref());
             }
         });
 }

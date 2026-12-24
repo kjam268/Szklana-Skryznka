@@ -85,17 +85,23 @@ export const Settings: React.FC = () => {
   const loadSettings = useCallback(async () => {
     setIsLoading(true);
     try {
-      const all = await invoke<Record<string, string>>("get_all_settings");
+      const [all, tmdbKey, omdbKey, anilistKey, osKey, paths] = await Promise.all([
+        invoke<Record<string, string>>("get_all_settings"),
+        invoke<string | null>("get_setting", { key: "tmdb_api_key" }),
+        invoke<string | null>("get_setting", { key: "omdb_api_key" }),
+        invoke<string | null>("get_setting", { key: "anilist_api_key" }),
+        invoke<string | null>("get_setting", { key: "opensubtitles_api_key" }),
+        invoke<string[]>("get_watched_paths"),
+      ]);
       setSettings({
-        tmdb_api_key: all["tmdb_api_key"] ?? "",
-        omdb_api_key: all["omdb_api_key"] ?? "",
-        anilist_api_key: all["anilist_api_key"] ?? "",
-        opensubtitles_api_key: all["opensubtitles_api_key"] ?? "",
+        tmdb_api_key: tmdbKey ?? "",
+        omdb_api_key: omdbKey ?? "",
+        anilist_api_key: anilistKey ?? "",
+        opensubtitles_api_key: osKey ?? "",
         hls_quality: all["hls_quality"] ?? "standard",
         default_subtitle_lang: all["default_subtitle_lang"] ?? "en",
         default_audio_lang: all["default_audio_lang"] ?? "en",
       });
-      const paths = await invoke<string[]>("get_watched_paths");
       setWatchedPaths(paths);
     } catch (e) { console.error("Settings load failed:", e); }
     finally { setIsLoading(false); }

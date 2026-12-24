@@ -136,7 +136,7 @@ pub async fn seed_movies_if_empty(pool: &SqlitePool) -> Result<(), sqlx::Error> 
     let mut tx = pool.begin().await?;
 
     let batch_size = 100;
-    for chunk in (0..100_000).collect::<Vec<usize>>().chunks(batch_size) {
+    for chunk in (0..2_500).collect::<Vec<usize>>().chunks(batch_size) {
         let mut query_builder: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
             "INSERT INTO all_movies (id, title, year, director, cast_actors, synopsis, rating, poster_path) "
         );
