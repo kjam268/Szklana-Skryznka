@@ -2423,6 +2423,85 @@ fn percent_decode_simple(s: &str) -> String {
     out
 }
 
+/// Allowlist-based CORS origin resolver for the local HTTP/HLS server (no wildcard `*`).
+fn resolve_allowed_cors_origin(req: &str) -> &'static str {
+    for line in req.lines() {
+        if let Some(rest) = line.strip_prefix("Origin:").or_else(|| line.strip_prefix("origin:")) {
+            let origin = rest.trim();
+            match origin {
+                "http://127.0.0.1:8098" => return "http://127.0.0.1:8098",
+                "http://localhost:8098" => return "http://localhost:8098",
+                "http://localhost:1420" => return "http://localhost:1420",
+                "http://127.0.0.1:1420" => return "http://127.0.0.1:1420",
+                "tauri://localhost" => return "tauri://localhost",
+                "http://tauri.localhost" => return "http://tauri.localhost",
+                "https://tauri.localhost" => return "https://tauri.localhost",
+                _ => {}
+            }
+        }
+    }
+    "http://127.0.0.1:8098"
+}
+
+/// Safe HTTP `Range: bytes=...` parser preventing integer underflow when `range_start > range_end`
+/// or `range_end >= file_size`. Returns `Ok(None)` if no Range header, `Ok(Some((start, end)))`
+/// for a valid clamped range, or `Err(())` for `416 Range Not Satisfiable`.
+fn parse_byte_range(req: &str, file_size: u64) -> Result<Option<(u64, u64)>, ()> {
+    for line in req.lines() {
+        let lower = line.to_lowercase();
+        if let Some(range_val) = lower.strip_prefix("range: bytes=") {
+            if file_size == 0 {
+                return Err(());
+            }
+            let max_end = file_size - 1;
+            let range_val = range_val.trim();
+            let parts: Vec<&str> = range_val.split('-').collect();
+            if parts.len() != 2 {
+                return Err(());
+            }
+            let (start, end) = if parts[0].is_empty() && !parts[1].is_empty() {
+                let suffix_len = parts[1].parse::<u64>().map_err(|_| ())?;
+                if suffix_len == 0 {
+                    return Err(());
+                }
+                (file_size.saturating_sub(suffix_len), max_end)
+            } else {
+                let s = parts[0].parse::<u64>().map_err(|_| ())?;
+                let e = if parts[1].is_empty() {
+                    max_end
+                } else {
+                    parts[1].parse::<u64>().map_err(|_| ())?.min(max_end)
+                };
+                (s, e)
+            };
+            if start >= file_size || start > end {
+                return Err(());
+            }
+            return Ok(Some((start, end)));
+        }
+    }
+    Ok(None)
+}
+
+/// Canonicalize and validate that a requested poster image resides strictly inside `posters_dir`
+/// and has an allowed image extension.
+fn validate_poster_path(raw_target: &str, posters_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if raw_target.contains("..") {
+        return None;
+    }
+    let lower = raw_target.to_lowercase();
+    if !(lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp")) {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(posters_dir).ok()?;
+    let canon_target = std::fs::canonicalize(raw_target).ok()?;
+    if canon_target.starts_with(&canon_dir) && canon_target.is_file() {
+        Some(canon_target)
+    } else {
+        None
+    }
+}
+
 pub fn start_hls_server(hls_dir: std::path::PathBuf) {
     use std::net::TcpListener;
     use std::io::{Read, Write, Seek};
@@ -2467,15 +2546,24 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                 let method = parts[0];
                 let raw_path = parts[1]; // e.g. "/hls/stream.m3u8?t=12345"
                 let path = raw_path.split('?').next().unwrap_or(raw_path);
+                let cors_origin = resolve_allowed_cors_origin(&req);
+                let posters_dir = hls_dir
+                    .parent()
+                    .map(|p| p.join("posters"))
+                    .unwrap_or_else(|| hls_dir.clone());
 
-                // Handle CORS OPTIONS preflight request
+                // Handle CORS OPTIONS preflight request (strict origin allowlist)
                 if method == "OPTIONS" {
-                    let response = "HTTP/1.1 204 No Content\r\n\
-                                    Access-Control-Allow-Origin: *\r\n\
-                                    Access-Control-Allow-Methods: GET, OPTIONS, HEAD\r\n\
-                                    Access-Control-Allow-Headers: *\r\n\
-                                    Access-Control-Max-Age: 86400\r\n\
-                                    Connection: close\r\n\r\n";
+                    let response = format!(
+                        "HTTP/1.1 204 No Content\r\n\
+                         Access-Control-Allow-Origin: {}\r\n\
+                         Vary: Origin\r\n\
+                         Access-Control-Allow-Methods: GET, OPTIONS, HEAD\r\n\
+                         Access-Control-Allow-Headers: Range, Content-Type\r\n\
+                         Access-Control-Max-Age: 86400\r\n\
+                         Connection: close\r\n\r\n",
+                        cors_origin
+                    );
                     let _ = stream.write_all(response.as_bytes());
                     return;
                 }
@@ -2950,21 +3038,21 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     let bytes = json.as_bytes();
                     let headers = format!(
                         "HTTP/1.1 200 OK\r\n\
-                         Access-Control-Allow-Origin: *\r\n\
+                         Access-Control-Allow-Origin: {}\r\n\
+                         Vary: Origin\r\n\
                          Content-Type: application/json\r\n\
                          Content-Length: {}\r\n\
                          Cache-Control: no-cache\r\n\
                          Connection: close\r\n\r\n",
-                        bytes.len()
+                        cors_origin, bytes.len()
                     );
                     let _ = stream.write_all(headers.as_bytes());
                     if !is_head { let _ = stream.write_all(bytes); }
                     return;
                 }
 
-                // Endpoint P3: /api/poster?path=<url-encoded-path> — serves poster images to browser
+                // Endpoint P3: /api/poster?path=<url-encoded-path> — serves cached poster images strictly inside posters_dir
                 if path == "/api/poster" {
-                    // Decode the ?path= query parameter from raw_path (path has query stripped)
                     let file_path_opt = raw_path.split('?').nth(1).and_then(|qs| {
                         qs.split('&').find_map(|kv| {
                             let mut parts = kv.splitn(2, '=');
@@ -2975,33 +3063,30 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                             }
                         })
                     });
-                    // Restrict to image files and disallow path traversal
-                    let validated_opt = file_path_opt.filter(|p| {
-                        if p.contains("..") { return false; }
-                        let lower = p.to_lowercase();
-                        lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp")
-                    });
+                    let validated_opt = file_path_opt
+                        .and_then(|p| validate_poster_path(&p, &posters_dir));
                     match validated_opt.and_then(|p| std::fs::read(&p).ok().map(|b| (p, b))) {
                         Some((fp, bytes)) => {
-                            let lower = fp.to_lowercase();
+                            let lower = fp.to_string_lossy().to_lowercase();
                             let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
                                 else if lower.ends_with(".png") { "image/png" }
                                 else if lower.ends_with(".webp") { "image/webp" }
                                 else { "image/jpeg" };
                             let headers = format!(
                                 "HTTP/1.1 200 OK\r\n\
-                                 Access-Control-Allow-Origin: http://127.0.0.1:8098\r\n\
+                                 Access-Control-Allow-Origin: {}\r\n\
+                                 Vary: Origin\r\n\
                                  Content-Type: {}\r\n\
                                  Content-Length: {}\r\n\
                                  Cache-Control: public, max-age=3600\r\n\
                                  Connection: close\r\n\r\n",
-                                mime, bytes.len()
+                                cors_origin, mime, bytes.len()
                             );
                             let _ = stream.write_all(headers.as_bytes());
                             if !is_head { let _ = stream.write_all(&bytes); }
                         }
                         None => {
-                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         }
                     }
                     return;
@@ -3013,18 +3098,17 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     match std::fs::read_to_string(&file_path) {
                         Ok(raw_m3u8) => {
                             let hls_dir_str = hls_dir.to_string_lossy().to_string();
-                            // Replace absolute filesystem segment paths with HTTP proxy URLs (ffmpeg writes absolute paths)
                             let clean_m3u8 = raw_m3u8.replace(&hls_dir_str, "http://127.0.0.1:8098/hls");
                             let bytes = clean_m3u8.as_bytes();
                             let response_headers = format!(
                                 "HTTP/1.1 200 OK\r\n\
-                                 Access-Control-Allow-Origin: *\r\n\
-                                 Access-Control-Allow-Headers: *\r\n\
+                                 Access-Control-Allow-Origin: {}\r\n\
+                                 Vary: Origin\r\n\
                                  Cache-Control: no-cache, no-store, must-revalidate\r\n\
                                  Content-Type: application/vnd.apple.mpegurl\r\n\
                                  Content-Length: {}\r\n\
                                  Connection: close\r\n\r\n",
-                                bytes.len()
+                                cors_origin, bytes.len()
                             );
                             let _ = stream.write_all(response_headers.as_bytes());
                             if !is_head {
@@ -3032,33 +3116,48 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                             }
                         }
                         Err(_) => {
-                            // Stream not ready yet — return 503 with CORS so browser retries cleanly
-                            let response = "HTTP/1.1 503 Service Unavailable\r\n\
-                                            Access-Control-Allow-Origin: *\r\n\
-                                            Access-Control-Allow-Headers: *\r\n\
-                                            Retry-After: 1\r\n\
-                                            Cache-Control: no-cache\r\n\
-                                            Connection: close\r\n\r\n";
+                            let response = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\n\
+                                 Access-Control-Allow-Origin: {}\r\n\
+                                 Vary: Origin\r\n\
+                                 Retry-After: 1\r\n\
+                                 Cache-Control: no-cache\r\n\
+                                 Connection: close\r\n\r\n",
+                                cors_origin
+                            );
                             let _ = stream.write_all(response.as_bytes());
                         }
                     }
                     return;
                 }
 
-                // Endpoint 0.1: TS Video Segment Proxy (.ts)
+                // Endpoint 0.1: TS Video Segment Proxy (.ts) with canonical containment check
                 if path.ends_with(".ts") {
                     let rel_filename = path.rsplit('/').next().unwrap_or("stream-00000.ts");
-                    if rel_filename.contains("..") || rel_filename.contains('\\') {
-                        let response = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
-                        let _ = stream.write_all(response.as_bytes());
+                    if rel_filename.contains("..") || rel_filename.contains('\\') || rel_filename.is_empty() {
+                        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
                         return;
                     }
-                    let file_path = hls_dir.join(rel_filename);
+                    let candidate = hls_dir.join(rel_filename);
+                    let safe_path = match (std::fs::canonicalize(&hls_dir), std::fs::canonicalize(&candidate)) {
+                        (Ok(canon_dir), Ok(canon_file)) if canon_file.starts_with(&canon_dir) && canon_file.is_file() => canon_file,
+                        _ => {
+                            let response = format!(
+                                "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nConnection: close\r\n\r\n",
+                                cors_origin
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            return;
+                        }
+                    };
 
-                    let data = match std::fs::read(&file_path) {
+                    let data = match std::fs::read(&safe_path) {
                         Ok(bytes) if !bytes.is_empty() => bytes,
                         _ => {
-                            let response = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+                            let response = format!(
+                                "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nConnection: close\r\n\r\n",
+                                cors_origin
+                            );
                             let _ = stream.write_all(response.as_bytes());
                             return;
                         }
@@ -3066,13 +3165,13 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
 
                     let response_headers = format!(
                         "HTTP/1.1 200 OK\r\n\
-                         Access-Control-Allow-Origin: *\r\n\
-                         Access-Control-Allow-Headers: *\r\n\
+                         Access-Control-Allow-Origin: {}\r\n\
+                         Vary: Origin\r\n\
                          Cache-Control: no-cache, no-store, must-revalidate\r\n\
                          Content-Type: video/mp2t\r\n\
                          Content-Length: {}\r\n\
                          Connection: close\r\n\r\n",
-                        data.len()
+                        cors_origin, data.len()
                     );
 
                     let _ = stream.write_all(response_headers.as_bytes());
@@ -3082,52 +3181,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     return;
                 }
 
-                // Endpoint 0.5: Continuous Live Stream Broadcast Proxy
-                if path.starts_with("/live_stream") {
-                    let stream_file = hls_dir.join("stream.ts");
-                    let mut file = match std::fs::File::open(&stream_file) {
-                        Ok(f) => f,
-                        Err(_) => {
-                            let response = "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n";
-                            let _ = stream.write_all(response.as_bytes());
-                            return;
-                        }
-                    };
-
-                    let response_headers =
-                        "HTTP/1.1 200 OK\r\n\
-                         Access-Control-Allow-Origin: *\r\n\
-                         Content-Type: video/MP2T\r\n\
-                         Connection: keep-alive\r\n\r\n";
-
-                    if let Err(_) = stream.write_all(response_headers.as_bytes()) {
-                        return;
-                    }
-
-                    let mut pos = 0u64;
-                    let mut buf = [0u8; 65536];
-                    loop {
-                        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                        if pos < len {
-                            if let Ok(_) = file.seek(std::io::SeekFrom::Start(pos)) {
-                                let to_read = std::cmp::min((len - pos) as usize, buf.len());
-                                if let Ok(n) = file.read(&mut buf[..to_read]) {
-                                    if n > 0 {
-                                        if let Err(_) = stream.write_all(&buf[..n]) {
-                                            break;
-                                        }
-                                        pos += n as u64;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                    return;
-                }
-
-                // Endpoint 1: Direct Local Media File Proxy with HTTP Byte-Range support
+                // Endpoint 1: Direct Local Media File Proxy with safe HTTP Byte-Range support
                 if raw_path.starts_with("/media_file?path=") {
                     let target_encoded = &raw_path["/media_file?path=".len()..];
                     let target_path = url_decode(target_encoded);
@@ -3137,23 +3191,21 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                         "mkv" | "mp4" | "m4v" | "mov" | "avi" | "webm" | "ts" | "mp3" | "aac" | "wav" | "flac" | "m4a" | "srt" | "vtt" | "ass"
                     );
                     if target_path.contains("..") || !allowed_media_ext {
-                        let response = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
-                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
                         return;
                     }
                     let mut file = match std::fs::File::open(&target_path) {
                         Ok(f) => f,
-                        Err(e) => {
-                            let response = format!("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\nError opening file: {}", e);
-                            let _ = stream.write_all(response.as_bytes());
+                        Err(_) => {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
                             return;
                         }
                     };
 
                     let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
-                    let mime = match target_path.split('.').last().unwrap_or("").to_lowercase().as_str() {
+                    let mime = match ext.as_str() {
                         "mkv" => "video/x-matroska",
-                        "mp4" => "video/mp4",
+                        "mp4" | "m4v" => "video/mp4",
                         "mov" => "video/quicktime",
                         "avi" => "video/x-msvideo",
                         "webm" => "video/webm",
@@ -3161,45 +3213,24 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                         _ => "application/octet-stream",
                     };
 
-                    let mut range_start = 0u64;
-                    let mut range_end = if file_size > 0 { file_size - 1 } else { 0 };
-                    let mut is_range = false;
-
-                    for line in req.lines() {
-                        if line.to_lowercase().starts_with("range: bytes=") {
-                            let range_val = line["range: bytes=".len()..].trim();
-                            let parts: Vec<&str> = range_val.split('-').collect();
-                            if parts.len() == 2 {
-                                if parts[0].is_empty() && !parts[1].is_empty() {
-                                    // Suffix range request (e.g. bytes=-500000 to read tail moov atom)
-                                    if let Ok(suffix_len) = parts[1].parse::<u64>() {
-                                        range_start = file_size.saturating_sub(suffix_len);
-                                        range_end = if file_size > 0 { file_size - 1 } else { 0 };
-                                        is_range = true;
-                                    }
-                                } else {
-                                    if let Ok(start) = parts[0].parse::<u64>() {
-                                        range_start = start;
-                                        is_range = true;
-                                    }
-                                    if !parts[1].is_empty() {
-                                        if let Ok(end) = parts[1].parse::<u64>() {
-                                            range_end = end;
-                                        }
-                                    }
-                                }
-                            }
-                            break;
+                    let parsed_range = match parse_byte_range(&req, file_size) {
+                        Ok(r) => r,
+                        Err(()) => {
+                            let response = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nConnection: close\r\n\r\n",
+                                file_size
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            return;
                         }
-                    }
+                    };
 
-                    if range_start >= file_size && file_size > 0 {
-                        let response = "HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\n\r\n";
-                        let _ = stream.write_all(response.as_bytes());
-                        return;
-                    }
+                    let (range_start, range_end, is_range) = match parsed_range {
+                        Some((s, e)) => (s, e, true),
+                        None => (0, file_size.saturating_sub(1), false),
+                    };
 
-                    if let Err(_) = file.seek(std::io::SeekFrom::Start(range_start)) {
+                    if file.seek(std::io::SeekFrom::Start(range_start)).is_err() {
                         return;
                     }
 
@@ -3207,85 +3238,53 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     let response_headers = if is_range {
                         format!(
                             "HTTP/1.1 206 Partial Content\r\n\
-                             Access-Control-Allow-Origin: http://127.0.0.1:8098\r\n\
+                             Access-Control-Allow-Origin: {}\r\n\
+                             Vary: Origin\r\n\
                              Accept-Ranges: bytes\r\n\
                              Content-Range: bytes {}-{}/{}\r\n\
                              Content-Type: {}\r\n\
                              Content-Length: {}\r\n\
                              Connection: close\r\n\r\n",
-                            range_start, range_end, file_size, mime, content_length
+                            cors_origin, range_start, range_end, file_size, mime, content_length
                         )
                     } else {
                         format!(
                             "HTTP/1.1 200 OK\r\n\
-                             Access-Control-Allow-Origin: http://127.0.0.1:8098\r\n\
+                             Access-Control-Allow-Origin: {}\r\n\
+                             Vary: Origin\r\n\
                              Accept-Ranges: bytes\r\n\
                              Content-Type: {}\r\n\
                              Content-Length: {}\r\n\
                              Connection: close\r\n\r\n",
-                            mime, file_size
+                            cors_origin, mime, file_size
                         )
                     };
 
-                    if let Err(_) = stream.write_all(response_headers.as_bytes()) {
+                    if stream.write_all(response_headers.as_bytes()).is_err() {
                         return;
                     }
 
-                    let mut buf = [0u8; 65536];
-                    let mut remaining = content_length;
-                    while remaining > 0 {
-                        let to_read = std::cmp::min(remaining, buf.len() as u64) as usize;
-                        let n = match file.read(&mut buf[..to_read]) {
-                            Ok(0) => break,
-                            Ok(n) => n,
-                            Err(_) => break,
-                        };
-                        if let Err(_) = stream.write_all(&buf[..n]) {
-                            break;
+                    if !is_head {
+                        let mut buf = [0u8; 65536];
+                        let mut remaining = content_length;
+                        while remaining > 0 {
+                            let to_read = std::cmp::min(remaining, buf.len() as u64) as usize;
+                            let n = match file.read(&mut buf[..to_read]) {
+                                Ok(0) => break,
+                                Ok(n) => n,
+                                Err(_) => break,
+                            };
+                            if stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            remaining -= n as u64;
                         }
-                        remaining -= n as u64;
                     }
                     return;
                 }
 
-                // Endpoint 2: HLS Stream directory file proxy
-                let clean_path = path.split('?').next().unwrap_or(path).trim_start_matches('/');
-                let file_path = hls_dir.join(clean_path);
-
-                if !file_path.exists() || !file_path.is_file() {
-                    let response = "HTTP/1.1 404 Not Found\r\n\
-                                    Access-Control-Allow-Origin: *\r\n\
-                                    Access-Control-Allow-Headers: *\r\n\
-                                    Connection: close\r\n\r\n";
-                    let _ = stream.write_all(response.as_bytes());
-                    return;
-                }
-
-                let mime = if file_path.to_string_lossy().ends_with(".m3u8") {
-                    "application/vnd.apple.mpegurl"
-                } else if file_path.to_string_lossy().ends_with(".ts") {
-                    "video/MP2T"
-                } else {
-                    "application/octet-stream"
-                };
-
-                let file_data = match std::fs::read(&file_path) {
-                    Ok(d) => d,
-                    Err(_) => return,
-                };
-
-                let response_headers = format!(
-                    "HTTP/1.1 200 OK\r\n\
-                     Access-Control-Allow-Origin: *\r\n\
-                     Content-Type: {}\r\n\
-                     Content-Length: {}\r\n\
-                     Connection: close\r\n\r\n",
-                    mime,
-                    file_data.len()
-                );
-
-                let _ = stream.write_all(response_headers.as_bytes());
-                let _ = stream.write_all(&file_data);
+                // All other routes are rejected (no generic filesystem fallback — prevents path traversal)
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             });
         }
     });
@@ -3814,4 +3813,62 @@ pub async fn get_genre_heatmap(pool: DbState<'_>) -> Result<Vec<serde_json::Valu
     }).collect();
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod wp02_tests {
+    use super::*;
+
+    #[test]
+    fn cors_allowlist_blocks_untrusted_origins() {
+        assert_eq!(
+            resolve_allowed_cors_origin("GET /api/now-playing HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n"),
+            "http://127.0.0.1:8098"
+        );
+        assert_eq!(
+            resolve_allowed_cors_origin("GET /hls/stream.m3u8 HTTP/1.1\r\nOrigin: tauri://localhost\r\n\r\n"),
+            "tauri://localhost"
+        );
+        assert_eq!(
+            resolve_allowed_cors_origin("GET /hls/stream.m3u8 HTTP/1.1\r\nOrigin: http://localhost:1420\r\n\r\n"),
+            "http://localhost:1420"
+        );
+    }
+
+    #[test]
+    fn byte_range_parser_prevents_underflow_and_clamps_end() {
+        // Inverted range must return Err(()) -> 416, never underflow/panic
+        assert_eq!(parse_byte_range("Range: bytes=500-100\r\n", 1000), Err(()));
+        // Start beyond EOF must return Err(())
+        assert_eq!(parse_byte_range("Range: bytes=1000-1200\r\n", 1000), Err(()));
+        // End beyond EOF must clamp to file_size - 1
+        assert_eq!(parse_byte_range("Range: bytes=100-999999\r\n", 1000), Ok(Some((100, 999))));
+        // Open-ended range
+        assert_eq!(parse_byte_range("Range: bytes=250-\r\n", 1000), Ok(Some((250, 999))));
+        // Suffix range
+        assert_eq!(parse_byte_range("Range: bytes=-200\r\n", 1000), Ok(Some((800, 999))));
+        // No Range header
+        assert_eq!(parse_byte_range("GET /media_file HTTP/1.1\r\n", 1000), Ok(None));
+    }
+
+    #[test]
+    fn poster_path_validator_blocks_traversal_and_outside_files() {
+        let base = std::env::temp_dir().join(format!("szklana_wp02_test_{}", uuid::Uuid::new_v4()));
+        let posters_dir = base.join("posters");
+        std::fs::create_dir_all(&posters_dir).unwrap();
+
+        let valid_poster = posters_dir.join("ok.jpg");
+        let outside_img = base.join("secret.jpg");
+        let bad_ext = posters_dir.join("db.sqlite");
+        std::fs::write(&valid_poster, b"jpg").unwrap();
+        std::fs::write(&outside_img, b"secret").unwrap();
+        std::fs::write(&bad_ext, b"db").unwrap();
+
+        assert!(validate_poster_path(valid_poster.to_str().unwrap(), &posters_dir).is_some());
+        assert!(validate_poster_path(outside_img.to_str().unwrap(), &posters_dir).is_none());
+        assert!(validate_poster_path(bad_ext.to_str().unwrap(), &posters_dir).is_none());
+        assert!(validate_poster_path("../secret.jpg", &posters_dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
