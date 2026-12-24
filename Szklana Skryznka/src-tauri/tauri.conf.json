@@ -24,14 +24,22 @@
       "csp": null,
       "assetProtocol": {
         "enable": true,
-        "scope": ["$HOME/**/*", "$APPDATA/**/*", "**/*", "**"]
+        "scope": [
+          "$HOME/**/*",
+          "$APPDATA/**/*",
+          "**/*",
+          "**"
+        ]
       }
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": ["binaries/ffmpeg"],
+    "createUpdaterArtifacts": true,
+    "externalBin": [
+      "binaries/ffmpeg"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -39,5 +47,16 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "REDACTED_ROTATED_KEY",
+      "endpoints": [
+        "https://github.com/kjam268/Szklana-Skryznka/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

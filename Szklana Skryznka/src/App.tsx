@@ -10,6 +10,7 @@ import { Suggestions } from "./pages/Suggestions";
 import { Watchlist } from "./pages/Watchlist";
 import { Settings } from "./pages/Settings";
 import { TvClient } from "./pages/TvClient";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { useNotificationStore } from "./store";
 import { useKeyboardShortcut } from "./hooks/useKeyboardShortcuts";
 import { Keyboard, X } from "lucide-react";
@@ -82,6 +83,7 @@ function App() {
       <main className="flex-1 h-full flex flex-col overflow-hidden relative pl-16">
         {/* Scanline overlay */}
         <div className="absolute inset-0 bg-[linear-gradient(rgba(18,16,16,0)_50%,rgba(0,0,0,0.15)_50%)] bg-[size:100%_4px] pointer-events-none z-40 opacity-30" />
+        <UpdateBanner />
         <div className="flex-1 flex flex-col overflow-hidden relative z-10">
           {renderContent()}
         </div>

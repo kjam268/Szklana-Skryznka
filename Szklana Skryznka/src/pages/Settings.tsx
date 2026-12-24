@@ -1,9 +1,11 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import {
   Settings2, Key, Radio, BookOpen, Info, Check, X,
-  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle
+  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download
 } from "lucide-react";
 import { useNotificationStore, useLibraryStore, useChannelStore } from "../store";
 
@@ -32,6 +34,53 @@ export const Settings: React.FC = () => {
   const [tmdbTest, setTmdbTest] = useState<"idle"|"testing"|"ok"|"fail">("idle");
   const [watchedPaths, setWatchedPaths] = useState<string[]>([]);
   const [isPurging, setIsPurging] = useState(false);
+  const [updateState, setUpdateState] = useState<"idle" | "checking" | "available" | "up-to-date" | "downloading" | "error">("idle");
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [updateProgress, setUpdateProgress] = useState(0);
+  const [updateError, setUpdateError] = useState("");
+
+  const handleCheckForUpdates = async () => {
+    setUpdateState("checking");
+    setUpdateError("");
+    try {
+      const res = await check();
+      if (res) {
+        setAvailableUpdate(res);
+        setUpdateState("available");
+      } else {
+        setAvailableUpdate(null);
+        setUpdateState("up-to-date");
+      }
+    } catch (e) {
+      setUpdateState("error");
+      setUpdateError(String(e));
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!availableUpdate) return;
+    setUpdateState("downloading");
+    setUpdateProgress(0);
+    let total = 0;
+    let downloaded = 0;
+    try {
+      await availableUpdate.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+          downloaded = 0;
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          if (total > 0) setUpdateProgress(Math.min(100, Math.round((downloaded / total) * 100)));
+        } else if (event.event === "Finished") {
+          setUpdateProgress(100);
+        }
+      });
+      await relaunch();
+    } catch (e) {
+      setUpdateState("error");
+      setUpdateError(String(e));
+    }
+  };
 
   const loadSettings = useCallback(async () => {
     setIsLoading(true);
@@ -254,6 +303,67 @@ export const Settings: React.FC = () => {
                       <span className="text-gray-300 font-mono">{value}</span>
                     </div>
                   ))}
+                </div>
+                <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-[10px] font-bold text-gray-300 uppercase tracking-wider">SOFTWARE UPDATES (macOS &amp; Windows)</p>
+                      <p className="text-[9px] text-gray-500 mt-0.5">Signed automatic updates via GitHub Releases</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCheckForUpdates}
+                      disabled={updateState === "checking" || updateState === "downloading"}
+                      className="flex items-center space-x-1.5 px-3 py-1.5 text-[10px] font-bold rounded border bg-accent/10 border-accent/30 text-accent hover:bg-accent hover:text-background transition-all disabled:opacity-50"
+                    >
+                      <RefreshCw size={10} className={updateState === "checking" ? "animate-spin" : ""} />
+                      <span>{updateState === "checking" ? "CHECKING…" : "CHECK FOR UPDATES"}</span>
+                    </button>
+                  </div>
+
+                  {updateState === "up-to-date" && (
+                    <div className="text-[10px] text-emerald-400 flex items-center space-x-1.5 pt-1">
+                      <Check size={11} />
+                      <span>You are running the latest version (v0.8.0).</span>
+                    </div>
+                  )}
+
+                  {updateState === "available" && availableUpdate && (
+                    <div className="bg-cyan-950/40 border border-accent/30 rounded p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-accent">Version v{availableUpdate.version} available</span>
+                        <button
+                          type="button"
+                          onClick={handleInstallUpdate}
+                          className="flex items-center space-x-1 bg-accent hover:bg-cyan-400 text-background text-[10px] font-extrabold px-3 py-1 rounded transition-colors"
+                        >
+                          <Download size={10} />
+                          <span>INSTALL &amp; RELAUNCH</span>
+                        </button>
+                      </div>
+                      {availableUpdate.body && (
+                        <p className="text-[10px] text-gray-400 whitespace-pre-line leading-relaxed">{availableUpdate.body}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {updateState === "downloading" && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex justify-between text-[10px] text-accent font-bold">
+                        <span>Downloading &amp; verifying signature…</span>
+                        <span>{updateProgress}%</span>
+                      </div>
+                      <div className="w-full h-1.5 bg-gray-900 rounded-full overflow-hidden border border-gray-800">
+                        <div className="h-full bg-accent transition-all duration-200" style={{ width: `${updateProgress}%` }} />
+                      </div>
+                    </div>
+                  )}
+
+                  {updateState === "error" && (
+                    <div className="text-[10px] text-rose-400 pt-1">
+                      Could not check for updates: {updateError}
+                    </div>
+                  )}
                 </div>
                 <p className="text-[9px] text-gray-600 text-center">Personal broadcast station — local-first, self-hosted, always-on.</p>
               </div>

@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="description" content="Szklana Skryznka — Turn your local media library into a 24/7 programmable TV station. Local-first broadcast automation for macOS and Windows." />
+  <title>Szklana Skryznka — Personal Broadcast Automation Station</title>
+  <link rel="icon" type="image/png" href="assets/app-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="scanlines" aria-hidden="true"></div>
+
+  <!-- Top Navigation -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#top" class="brand">
+        <img src="assets/app-icon.png" alt="" class="brand-icon" width="32" height="32" />
+        <span class="brand-name">SZKLANA SKRYZNKA</span>
+        <span class="onair-pill"><span class="pulse-dot"></span>ON AIR</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#outputs">Outputs</a>
+        <a href="#download">Download</a>
+        <a href="#docs">Docs</a>
+        <a href="https://github.com/kjam268/Szklana-Skryznka" target="_blank" rel="noreferrer" class="nav-cta">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="eyebrow">
+            <span class="badge-version" id="hero-version">v0.8.0</span>
+            <span>LOCAL-FIRST · MACOS &amp; WINDOWS · AUTO-UPDATING</span>
+          </div>
+          <h1>Your personal media library, broadcast like a <span class="text-gradient">real TV station.</span></h1>
+          <p class="hero-sub">
+            Point <strong>Szklana Skryznka</strong> at your local movies, series, anime, or documentaries.
+            It scans, enriches metadata, scores video quality, builds 7-day schedules, and plays out
+            linear TV in real time — 100% offline on your machine.
+          </p>
+          <div class="hero-actions">
+            <a id="primary-download-btn" href="#download" class="btn btn-primary">
+              <span id="primary-download-label">Download for macOS &amp; Windows</span>
+              <span aria-hidden="true">↓</span>
+            </a>
+            <a href="https://github.com/kjam268/Szklana-Skryznka/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noreferrer" class="btn btn-secondary">
+              Read User Guide
+            </a>
+          </div>
+          <div class="hero-meta">
+            <span>Zero Cloud</span>
+            <span>·</span>
+            <span>Tauri 2 + Rust</span>
+            <span>·</span>
+            <span>FFmpeg HLS</span>
+            <span>·</span>
+            <span>MIT License</span>
+          </div>
+        </div>
+
+        <!-- Simulated Broadcast Control Room Monitor -->
+        <div class="studio-card" aria-label="Broadcast monitor preview">
+          <div class="studio-header">
+            <div class="studio-status">
+              <span class="pulse-dot"></span>
+              <span>CH 01 · LATE NIGHT CINEMA</span>
+            </div>
+            <div class="studio-clock" id="live-clock">00:00:00</div>
+          </div>
+          <div class="studio-screen">
+            <img src="assets/banner.jpg" alt="Szklana Skryznka broadcast preview" class="studio-img" />
+            <div class="studio-overlay">
+              <div class="studio-tags">
+                <span class="tag-live">LIVE FEED</span>
+                <span class="tag-codec">HLS · 1080P · H.264 · AAC</span>
+              </div>
+              <div class="studio-now">
+                <div class="studio-now-title">24/7 Linear Playout Engine</div>
+                <div class="studio-now-sub">Millisecond-accurate schedule sync · Multi-track audio · SRT/VTT subtitles</div>
+                <div class="studio-progress">
+                  <div class="studio-progress-bar" id="demo-progress"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="smpte-bar" aria-hidden="true">
+            <span style="background:#e5e7eb"></span>
+            <span style="background:#facc15"></span>
+            <span style="background:#22d3ee"></span>
+            <span style="background:#22c55e"></span>
+            <span style="background:#ec4899"></span>
+            <span style="background:#ef4444"></span>
+            <span style="background:#2563eb"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features Bento -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">BROADCAST CAPABILITIES</span>
+          <h2>Everything a real station needs — built into one native app.</h2>
+          <p>Engineered in Rust and React 19 for sub-second startup, low memory overhead, and rock-solid 24/7 playout.</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="card reveal">
+            <div class="card-icon accent">📺</div>
+            <h3>Linear Real-Time Playout</h3>
+            <p>Wall-clock synchronized scheduling with automatic Direct Hardware Playout and adaptive FFmpeg HLS transcoding (<code>Low</code>, <code>Standard</code>, <code>High</code>, <code>Passthrough</code>).</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon onair">🗓️</div>
+            <h3>7-Day Visual EPG Grid</h3>
+            <p>Drag-and-drop scheduling with 15-minute snap increments, smart conflict auto-resolution, reusable <strong>Schedule Templates</strong>, and 5 automated <strong>Channel Profiles</strong>.</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon accent">🎞️</div>
+            <h3>Smart Media Library</h3>
+            <p>Live folder watching, automatic TV show season/episode grouping, multi-facet filtering, bulk actions, and enrichment from <strong>TMDb</strong>, <strong>OMDb</strong>, <strong>TVmaze</strong>, <strong>AniList</strong>, and <strong>OpenSubtitles</strong>.</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon emerald">📊</div>
+            <h3>VQS &amp; Station Telemetry</h3>
+            <p>Background <strong>EBU R128 loudness</strong> &amp; 10-keyframe blur/block analysis, 7-dimension Video Quality Score, duplicate audit, play leaderboards, and a 7-day <strong>Genre Affinity Heatmap</strong>.</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon purple">💡</div>
+            <h3>Offline Discovery &amp; Watchlist</h3>
+            <p>100,000-title offline reference catalog with a Genre Affinity engine weighted by your actual play counts, plus one-click <strong>Watchlist → Schedule</strong> booking.</p>
+          </article>
+
+          <article class="card reveal">
+            <div class="card-icon onair">🔄</div>
+            <h3>Signed Auto-Updater</h3>
+            <p>Built-in Tauri v2 cryptographic auto-updater for <strong>macOS</strong> (Apple Silicon &amp; Intel) and <strong>Windows</strong> (x64) with background checks, progress bars, and one-click relaunch.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Three Simultaneous Outputs -->
+    <section id="outputs" class="section section-alt">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">MULTI-SCREEN OUTPUT</span>
+          <h2>One broadcast feed. Three ways to watch.</h2>
+          <p>Switching tabs in the studio app or pausing the control-room monitor never interrupts your live TV output.</p>
+        </div>
+
+        <div class="outputs-grid">
+          <div class="output-card reveal">
+            <span class="output-num">01</span>
+            <h3>Control Room Monitor</h3>
+            <p>Muted-by-default preview feed inside <strong>On Air</strong> with live telemetry, audio/subtitle selectors, ±250ms sync offset, and today's lineup inspector.</p>
+          </div>
+          <div class="output-card reveal">
+            <span class="output-num">02</span>
+            <h3>Dedicated TV Window</h3>
+            <p>Standalone distraction-free <code>TvClient</code> window designed for a secondary display or living-room TV, with cinematic hover overlays and instant audio cleanup on close.</p>
+          </div>
+          <div class="output-card reveal">
+            <span class="output-num">03</span>
+            <h3>Browser Player (:8098/player)</h3>
+            <p>Built-in local HTTP/HLS server powered by <code>hls.js</code> + live <code>/api/now-playing</code> metadata. Open in Chrome, Safari, Firefox, or Edge with one click.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download Section -->
+    <section id="download" class="section">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">GET SZKLANA SKRYZNKA</span>
+          <h2>Download for macOS &amp; Windows</h2>
+          <p>Prebuilt installers with bundled FFmpeg and automatic signed updates via GitHub Releases.</p>
+        </div>
+
+        <div class="download-grid">
+          <div class="download-card reveal">
+            <div class="dl-os">macOS · Apple Silicon</div>
+            <h3>arm64 (M1 / M2 / M3 / M4)</h3>
+            <p>Native ARM64 Tauri 2 bundle with Apple Silicon FFmpeg sidecar and menu bar tray.</p>
+            <a id="dl-mac-arm" href="https://github.com/kjam268/Szklana-Skryznka/releases/latest" target="_blank" rel="noreferrer" class="btn btn-primary btn-full">Download .dmg (arm64)</a>
+          </div>
+
+          <div class="download-card reveal">
+            <div class="dl-os">macOS · Intel</div>
+            <h3>x86_64</h3>
+            <p>Native Intel macOS bundle with full HLS transcoding, tray controls, and signed auto-updates.</p>
+            <a id="dl-mac-x64" href="https://github.com/kjam268/Szklana-Skryznka/releases/latest" target="_blank" rel="noreferrer" class="btn btn-secondary btn-full">Download .dmg (x64)</a>
+          </div>
+
+          <div class="download-card reveal">
+            <div class="dl-os">Windows · 10 / 11</div>
+            <h3>x64 Installer</h3>
+            <p>Native WebView2 + Rust binary with NSIS/MSI installer, system tray, and passive auto-updater.</p>
+            <a id="dl-win-x64" href="https://github.com/kjam268/Szklana-Skryznka/releases/latest" target="_blank" rel="noreferrer" class="btn btn-primary btn-full">Download .exe (Windows)</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Documentation Portal -->
+    <section id="docs" class="section section-alt">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="section-kicker">EXHAUSTIVE DOCUMENTATION</span>
+          <h2>Built for operators and engineers alike.</h2>
+          <p>Read the complete manuals directly on GitHub.</p>
+        </div>
+
+        <div class="docs-grid">
+          <a href="https://github.com/kjam268/Szklana-Skryznka/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noreferrer" class="doc-card reveal">
+            <span class="doc-tag">FOR OPERATORS</span>
+            <h3>Exhaustive User Guide →</h3>
+            <p>Step-by-step installation, API key setup, On Air, The Grid, Templates, Library filters, Database CSV editor, Statistics, Auto-Updates, Shortcuts, and FAQ.</p>
+          </a>
+
+          <a href="https://github.com/kjam268/Szklana-Skryznka/blob/main/docs/TECHNICAL_GUIDE.md" target="_blank" rel="noreferrer" class="doc-card reveal">
+            <span class="doc-tag">FOR DEVELOPERS</span>
+            <h3>Exhaustive Technical Guide →</h3>
+            <p>Full Rust + React architecture, SQLite schema &amp; migrations, all 60+ Tauri IPC commands, HLS server internals, VQS math, signing keys, and GitHub Actions CI/CD.</p>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/app-icon.png" alt="" width="22" height="22" />
+        <span>SZKLANA SKRYZNKA</span>
+        <span class="muted">· MIT License © 2026</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/kjam268/Szklana-Skryznka" target="_blank" rel="noreferrer">Repository</a>
+        <a href="https://github.com/kjam268/Szklana-Skryznka/releases" target="_blank" rel="noreferrer">Releases</a>
+        <a href="https://github.com/kjam268/Szklana-Skryznka/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noreferrer">User Guide</a>
+        <a href="https://github.com/kjam268/Szklana-Skryznka/blob/main/docs/TECHNICAL_GUIDE.md" target="_blank" rel="noreferrer">Technical Guide</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="script.js"></script>
+</body>
+</html>
