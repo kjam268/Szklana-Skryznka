@@ -1554,20 +1554,9 @@ pub async fn scan_directory(
         warn!("Database de-duplication failed: {}", e);
     }
 
-    // 1. Check if TMDb and OMDb API keys are set in Settings
-    let api_key: Option<String> = sqlx::query_scalar(
-        "SELECT value FROM settings WHERE key = 'tmdb_api_key'"
-    )
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(None);
-
-    let omdb_key: Option<String> = sqlx::query_scalar(
-        "SELECT value FROM settings WHERE key = 'omdb_api_key'"
-    )
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(None);
+    // 1. Check if TMDb and OMDb API keys are set (OS Keychain with SQLite fallback)
+    let api_key = crate::secrets::get_secret(pool, "tmdb_api_key").await;
+    let omdb_key = crate::secrets::get_secret(pool, "omdb_api_key").await;
 
     // 2. Gather all video files
     let video_extensions = ["mp4", "mkv", "avi", "mov", "webm"];

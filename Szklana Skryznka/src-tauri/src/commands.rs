@@ -1247,6 +1247,9 @@ pub async fn get_schedule_entries(
 
 #[tauri::command]
 pub async fn get_setting(pool: DbState<'_>, key: String) -> Result<Option<String>, String> {
+    if crate::secrets::is_secret_key(&key) {
+        return Ok(crate::secrets::get_secret(&pool, &key).await);
+    }
     let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
         .bind(key)
         .fetch_optional(&*pool)
@@ -1257,6 +1260,10 @@ pub async fn get_setting(pool: DbState<'_>, key: String) -> Result<Option<String
 
 #[tauri::command]
 pub async fn set_setting(pool: DbState<'_>, key: String, value: String) -> Result<String, String> {
+    if crate::secrets::is_secret_key(&key) {
+        crate::secrets::set_secret(&pool, &key, &value).await?;
+        return Ok("Secret setting saved securely".to_string());
+    }
     sqlx::query("INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         .bind(key)
         .bind(value)
@@ -1432,20 +1439,9 @@ pub async fn refresh_item_metadata(app: tauri::AppHandle, pool: DbState<'_>, ite
     .await
     .map_err(|e| format!("Failed to find media item: {}", e))?;
 
-    // 2. Fetch TMDb and OMDb API Keys from settings
-    let api_key: Option<String> = sqlx::query_scalar(
-        "SELECT value FROM settings WHERE key = 'tmdb_api_key'"
-    )
-    .fetch_optional(&*pool)
-    .await
-    .unwrap_or(None);
-
-    let omdb_key: Option<String> = sqlx::query_scalar(
-        "SELECT value FROM settings WHERE key = 'omdb_api_key'"
-    )
-    .fetch_optional(&*pool)
-    .await
-    .unwrap_or(None);
+    // 2. Fetch TMDb and OMDb API Keys (OS Keychain with SQLite fallback)
+    let api_key = crate::secrets::get_secret(&pool, "tmdb_api_key").await;
+    let omdb_key = crate::secrets::get_secret(&pool, "omdb_api_key").await;
 
     // 3. Fetch online metadata
     let query_title = match &search_override {
@@ -1706,13 +1702,8 @@ pub async fn search_opensubtitles(pool: DbState<'_>, item_id: String) -> Result<
     .await
     .map_err(|e| format!("Database error: {}", e))?;
 
-    // 2. Fetch OpenSubtitles API Key from settings
-    let api_key: Option<String> = sqlx::query_scalar(
-        "SELECT value FROM settings WHERE key = 'opensubtitles_api_key'"
-    )
-    .fetch_optional(&*pool)
-    .await
-    .unwrap_or(None);
+    // 2. Fetch OpenSubtitles API Key (OS Keychain with SQLite fallback)
+    let api_key = crate::secrets::get_secret(&pool, "opensubtitles_api_key").await;
 
     let key_val = api_key.unwrap_or_default().trim().to_string();
     
@@ -1865,13 +1856,8 @@ pub async fn download_opensubtitles(
     let subtitle_file_path = parent_dir.join(&subtitle_filename);
     let subtitle_path_str = subtitle_file_path.to_string_lossy().to_string();
 
-    // 2. Fetch OpenSubtitles API Key from settings
-    let api_key: Option<String> = sqlx::query_scalar(
-        "SELECT value FROM settings WHERE key = 'opensubtitles_api_key'"
-    )
-    .fetch_optional(&*pool)
-    .await
-    .unwrap_or(None);
+    // 2. Fetch OpenSubtitles API Key (OS Keychain with SQLite fallback)
+    let api_key = crate::secrets::get_secret(&pool, "opensubtitles_api_key").await;
 
     let key_val = api_key.unwrap_or_default().trim().to_string();
 

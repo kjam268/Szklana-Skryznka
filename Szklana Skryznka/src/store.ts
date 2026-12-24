@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 // --- TYPES ---
 export interface MediaItem {
@@ -222,7 +223,6 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   scanLibrary: async (path: string) => {
     set({ isScanning: true, scanProgress: 0, scanLogs: `Initializing scan for directory: ${path}...` });
     try {
-      const { listen } = await import("@tauri-apps/api/event");
       const unlistenProgress = listen<number>("scan-progress", (event) => {
         set({ scanProgress: event.payload });
       });

@@ -397,7 +397,7 @@ export const Library: React.FC = () => {
   const handleImportSubtitle = async () => {
     if (!selectedItem) return;
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
+      
       // 1. Open native Finder file selector
       const pickedPath = await invoke<string | null>("select_subtitle_file");
       if (!pickedPath) return; // User cancelled
@@ -422,7 +422,7 @@ export const Library: React.FC = () => {
     setIsSearchingOs(true);
     setOsResults([]);
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
+      
       const results = await invoke<any[]>("search_opensubtitles", { itemId: selectedItem.item.id });
       setOsResults(results);
       if (results.length === 0) {
@@ -440,7 +440,7 @@ export const Library: React.FC = () => {
     if (!selectedItem) return;
     setDownloadingOsId(fileId);
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
+      
       await invoke("download_opensubtitles", {
         mediaItemId: selectedItem.item.id,
         fileId,
@@ -1032,7 +1032,7 @@ export const Library: React.FC = () => {
                                       ...details,
                                       tags: newTags,
                                     };
-                                    const { invoke } = await import("@tauri-apps/api/core");
+                                    
                                     await invoke("save_media", { details: updatedDetails });
                                     await fetchItems(true);
                                     showToast(isClassic ? "Removed from Classics" : "Added to Classics", "success");
@@ -1066,7 +1066,7 @@ export const Library: React.FC = () => {
                                       ...details,
                                       tags: newTags,
                                     };
-                                    const { invoke } = await import("@tauri-apps/api/core");
+                                    
                                     await invoke("save_media", { details: updatedDetails });
                                     await fetchItems(true);
                                     showToast(isFav ? "Removed from Favorites" : "Added to Favorites", "success");
@@ -1237,7 +1237,7 @@ export const Library: React.FC = () => {
                                  e.stopPropagation();
                                  const isClassic = seasonGroup.some(details => details.tags.includes("Classic"));
                                  try {
-                                   const { invoke } = await import("@tauri-apps/api/core");
+                                   
                                    for (const details of seasonGroup) {
                                      const alreadyClassic = details.tags.includes("Classic");
                                      let newTags;
@@ -1272,7 +1272,7 @@ export const Library: React.FC = () => {
                                  e.stopPropagation();
                                  const isFav = seasonGroup.some(details => details.tags.includes("Favorites"));
                                  try {
-                                   const { invoke } = await import("@tauri-apps/api/core");
+                                   
                                    for (const details of seasonGroup) {
                                      const alreadyFav = details.tags.includes("Favorites");
                                      let newTags;
@@ -1389,7 +1389,7 @@ export const Library: React.FC = () => {
                               e.stopPropagation();
                               const isClassic = group.some(details => details.tags.includes("Classic"));
                               try {
-                                const { invoke } = await import("@tauri-apps/api/core");
+                                
                                 for (const details of group) {
                                   const alreadyClassic = details.tags.includes("Classic");
                                   let newTags;
@@ -1424,7 +1424,7 @@ export const Library: React.FC = () => {
                               e.stopPropagation();
                               const isFav = group.some(details => details.tags.includes("Favorites"));
                               try {
-                                const { invoke } = await import("@tauri-apps/api/core");
+                                
                                 for (const details of group) {
                                   const alreadyFav = details.tags.includes("Favorites");
                                   let newTags;
@@ -1603,7 +1603,7 @@ export const Library: React.FC = () => {
                                 e.stopPropagation();
                                 const isClassic = group.some(details => details.tags.includes("Classic"));
                                 try {
-                                  const { invoke } = await import("@tauri-apps/api/core");
+                                  
                                   for (const details of group) {
                                     const alreadyClassic = details.tags.includes("Classic");
                                     let newTags;
@@ -1638,7 +1638,7 @@ export const Library: React.FC = () => {
                                 e.stopPropagation();
                                 const isFav = group.some(details => details.tags.includes("Favorites"));
                                 try {
-                                  const { invoke } = await import("@tauri-apps/api/core");
+                                  
                                   for (const details of group) {
                                     const alreadyFav = details.tags.includes("Favorites");
                                     let newTags;
@@ -1735,7 +1735,7 @@ export const Library: React.FC = () => {
                                   ...details,
                                   tags: newTags,
                                 };
-                                const { invoke } = await import("@tauri-apps/api/core");
+                                
                                 await invoke("save_media", { details: updatedDetails });
                                 await fetchItems(true);
                                 showToast(isClassic ? "Removed from Classics" : "Added to Classics", "success");
@@ -1769,7 +1769,7 @@ export const Library: React.FC = () => {
                                   ...details,
                                   tags: newTags,
                                 };
-                                const { invoke } = await import("@tauri-apps/api/core");
+                                
                                 await invoke("save_media", { details: updatedDetails });
                                 await fetchItems(true);
                                 showToast(isFav ? "Removed from Favorites" : "Added to Favorites", "success");
@@ -1952,7 +1952,7 @@ export const Library: React.FC = () => {
                 <button
                   onClick={async () => {
                     try {
-                      const { invoke } = await import("@tauri-apps/api/core");
+                      
                       const customPosterPath = await invoke<string | null>("select_custom_poster");
                       if (customPosterPath) {
                         setEditPoster(customPosterPath);
@@ -2338,7 +2338,7 @@ export const Library: React.FC = () => {
                 onClick={async () => {
                   setIsRefreshing(true);
                   try {
-                    const { invoke } = await import("@tauri-apps/api/core");
+                    
                     await invoke("refresh_item_metadata", { itemId: selectedItem.item.id, searchOverride: manualSearchQuery || null });
                     showToast("Metadata successfully refreshed from online API!", "success");
                     await fetchItems();

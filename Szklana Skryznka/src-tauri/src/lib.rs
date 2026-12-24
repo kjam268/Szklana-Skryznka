@@ -5,6 +5,7 @@ pub mod scanner;
 pub mod scheduler;
 pub mod commands;
 pub mod media_engine;
+pub mod secrets;
 
 use tauri::Manager;
 use tauri::Emitter;
@@ -424,19 +425,10 @@ pub fn run() {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-                        // Check Connection Statuses
-                        let tmdb_key: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'tmdb_api_key'")
-                            .fetch_optional(&worker_pool)
-                            .await
-                            .unwrap_or(None);
-                        let anilist_key: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'anilist_api_key'")
-                            .fetch_optional(&worker_pool)
-                            .await
-                            .unwrap_or(None);
-                        let omdb_key: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'omdb_api_key'")
-                            .fetch_optional(&worker_pool)
-                            .await
-                            .unwrap_or(None);
+                        // Check Connection Statuses (via OS Keychain with SQLite migration fallback)
+                        let tmdb_key = secrets::get_secret(&worker_pool, "tmdb_api_key").await;
+                        let anilist_key = secrets::get_secret(&worker_pool, "anilist_api_key").await;
+                        let omdb_key = secrets::get_secret(&worker_pool, "omdb_api_key").await;
 
                         let tmdb_status = if tmdb_key.is_some() && !tmdb_key.unwrap().trim().is_empty() {
                             "TMDb: Connected ✓"

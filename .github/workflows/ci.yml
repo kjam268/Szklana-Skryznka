@@ -59,3 +59,9 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy --all-targets
+
+      - name: RustSec Advisory Audit (cargo-audit)
+        uses: rustsec/audit-check@97d1955e43a04be52696c4c63c9a49257825a79c # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: "Szklana Skryznka/src-tauri"

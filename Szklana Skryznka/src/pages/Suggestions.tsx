@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { Lightbulb, RotateCw, Star, Film, CheckCircle, Database, Bookmark, BookmarkCheck } from "lucide-react";
 import { useWatchlistStore } from "../store";
 
@@ -25,7 +26,6 @@ export const Suggestions: React.FC = () => {
   const fetchSuggestions = async () => {
     setIsLoading(true);
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
       const res = await invoke<RecommendedItem[]>("get_smart_suggestions", { minRating });
       setSuggestions(res);
     } catch (e) {
