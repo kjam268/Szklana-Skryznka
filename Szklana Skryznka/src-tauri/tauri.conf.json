@@ -50,7 +50,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "REDACTED_ROTATED_KEY",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg1MjJBRjEzQjQyQTcyMEQKUldRTmNpcTBFNjhpaFZ2ZTV5T2dKZE5pajZhdnU1K0VrMllqRjR4a1JTVFVFU2dlb1pVa3M0RkgK",
       "endpoints": [
         "https://github.com/kjam268/Szklana-Skryznka/releases/latest/download/latest.json"
       ],
