@@ -5,6 +5,7 @@ import {
   Tv, Film, CalendarDays, Database, BarChart3, Lightbulb,
   ChevronLeft, Settings, Bookmark
 } from "lucide-react";
+import { SEASONAL_THEMES, type SeasonalTheme } from "../themes/seasonalThemes";
 
 interface SidebarProps {
   activeTab: string;
@@ -15,6 +16,19 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
   const [isCollapsed, setIsCollapsed] = useState(true);
   const [tmdbStatus, setTmdbStatus] = useState<"checking" | "connected" | "disconnected" | "none">("checking");
   const [omdbStatus, setOmdbStatus] = useState<"checking" | "connected" | "disconnected" | "none">("checking");
+  const [activeSeasonalTheme, setActiveSeasonalTheme] = useState<SeasonalTheme | null>(() => {
+    const id = document.documentElement.dataset.seasonalTheme;
+    return id ? SEASONAL_THEMES.find((t) => t.id === id) || null : null;
+  });
+
+  useEffect(() => {
+    const onThemeChange = (e: Event) => {
+      const custom = e as CustomEvent<SeasonalTheme | null>;
+      setActiveSeasonalTheme(custom.detail ?? null);
+    };
+    window.addEventListener("seasonal-theme-changed", onThemeChange);
+    return () => window.removeEventListener("seasonal-theme-changed", onThemeChange);
+  }, []);
 
   useEffect(() => {
     let unlistenPurge: (() => void) | null = null;
@@ -186,6 +200,24 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
 
       {/* Footer / System status */}
       <div className="p-4 border-t border-gray-800 text-[10px] font-mono text-gray-500 space-y-3">
+        {activeSeasonalTheme && (
+          <button
+            type="button"
+            onClick={() => setActiveTab("settings")}
+            title={`${activeSeasonalTheme.name} (${activeSeasonalTheme.region}) — ${activeSeasonalTheme.shortBlurb}`}
+            className={`w-full flex items-center rounded-md border border-accent/30 bg-accent/10 hover:bg-accent/20 text-accent transition-all ${
+              isCollapsed ? "justify-center p-1.5" : "px-2.5 py-1.5 space-x-2 text-left"
+            }`}
+          >
+            <span className="text-sm leading-none flex-shrink-0">{activeSeasonalTheme.emoji}</span>
+            {!isCollapsed && (
+              <div className="min-w-0 flex-1">
+                <div className="text-[9px] font-bold truncate leading-tight">{activeSeasonalTheme.name}</div>
+                <div className="text-[8px] text-gray-400 truncate leading-tight">{activeSeasonalTheme.region}</div>
+              </div>
+            )}
+          </button>
+        )}
         <div className={`transition-all duration-300 overflow-hidden ${isCollapsed ? "opacity-0 max-h-0 pointer-events-none" : "opacity-100 max-h-20"}`}>
           <div className="space-y-1">
             <div className="flex justify-between">

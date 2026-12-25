@@ -1,4 +1,5 @@
 import { useEffect, useState, lazy, Suspense } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { Sidebar } from "./components/Sidebar";
 import { SplashScreen } from "./pages/SplashScreen";
 import { OnAir } from "./pages/OnAir";
@@ -12,6 +13,7 @@ import { TvClient } from "./pages/TvClient";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useNotificationStore } from "./store";
 import { useKeyboardShortcut } from "./hooks/useKeyboardShortcuts";
+import { applySeasonalTheme, resolveActiveSeasonalTheme } from "./themes/seasonalThemes";
 import { Keyboard, X } from "lucide-react";
 
 // Lazy-load AG Grid heavy spreadsheet bundle (~650 KB) only when Database tab is opened
@@ -48,6 +50,23 @@ function App() {
   // Global ? shortcut — show cheatsheet
   useKeyboardShortcut("?", () => setShowShortcuts(s => !s));
   useKeyboardShortcut("Escape", () => setShowShortcuts(false));
+
+  // Apply seasonal celebration theme on startup and re-check periodically across midnight
+  useEffect(() => {
+    const syncSeasonalTheme = async () => {
+      try {
+        const mode = await invoke<string | null>("get_setting", { key: "seasonal_theme_mode" });
+        const { theme } = resolveActiveSeasonalTheme(mode || "auto");
+        applySeasonalTheme(theme);
+      } catch {
+        const { theme } = resolveActiveSeasonalTheme("auto");
+        applySeasonalTheme(theme);
+      }
+    };
+    syncSeasonalTheme();
+    const timer = setInterval(syncSeasonalTheme, 30 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   // Listen for switch-tab events from subcomponents
   useEffect(() => {

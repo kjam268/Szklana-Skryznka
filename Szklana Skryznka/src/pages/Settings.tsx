@@ -6,14 +6,21 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import {
   Settings2, Key, Radio, BookOpen, Info, Check, X,
-  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle
+  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle, Palette, EyeOff, Sparkles
 } from "lucide-react";
 import { useNotificationStore, useLibraryStore, useChannelStore } from "../store";
+import {
+  SEASONAL_THEMES,
+  DEFAULT_STUDIO_PALETTE,
+  resolveActiveSeasonalTheme,
+  applySeasonalTheme,
+} from "../themes/seasonalThemes";
 
-type SettingsTab = "apis" | "broadcast" | "library" | "about";
+type SettingsTab = "apis" | "broadcast" | "appearance" | "library" | "about";
 interface AppSettings {
   tmdb_api_key: string; omdb_api_key: string; anilist_api_key: string; opensubtitles_api_key: string;
   hls_quality: string; default_subtitle_lang: string; default_audio_lang: string;
+  seasonal_theme_mode: string;
 }
 const QUALITY_PRESETS = [
   { id: "low",          label: "Low",         desc: "720p · 1.5 Mbps — best for weak hardware" },
@@ -29,6 +36,7 @@ export const Settings: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>({
     tmdb_api_key: "", omdb_api_key: "", anilist_api_key: "", opensubtitles_api_key: "",
     hls_quality: "standard", default_subtitle_lang: "en", default_audio_lang: "en",
+    seasonal_theme_mode: "auto",
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState<Record<string, boolean>>({});
@@ -113,6 +121,7 @@ export const Settings: React.FC = () => {
         hls_quality: all["hls_quality"] ?? "standard",
         default_subtitle_lang: all["default_subtitle_lang"] ?? "en",
         default_audio_lang: all["default_audio_lang"] ?? "en",
+        seasonal_theme_mode: all["seasonal_theme_mode"] ?? "auto",
       });
       setWatchedPaths(paths);
     } catch (e) { console.error("Settings load failed:", e); }
@@ -183,11 +192,19 @@ export const Settings: React.FC = () => {
     finally { setIsPurging(false); }
   };
 
+  const handleSeasonalThemeModeChange = async (mode: string) => {
+    setSettings(s => ({ ...s, seasonal_theme_mode: mode }));
+    const { theme } = resolveActiveSeasonalTheme(mode);
+    applySeasonalTheme(theme);
+    await saveSetting("seasonal_theme_mode", mode);
+  };
+
   const tabs = [
-    { id: "apis" as SettingsTab,      label: "METADATA APIS", icon: <Key size={12} /> },
-    { id: "broadcast" as SettingsTab, label: "BROADCAST",     icon: <Radio size={12} /> },
-    { id: "library" as SettingsTab,   label: "LIBRARY",       icon: <BookOpen size={12} /> },
-    { id: "about" as SettingsTab,     label: "ABOUT",         icon: <Info size={12} /> },
+    { id: "apis" as SettingsTab,       label: "METADATA APIS", icon: <Key size={12} /> },
+    { id: "broadcast" as SettingsTab,  label: "BROADCAST",     icon: <Radio size={12} /> },
+    { id: "appearance" as SettingsTab, label: "APPEARANCE",    icon: <Palette size={12} /> },
+    { id: "library" as SettingsTab,    label: "LIBRARY",       icon: <BookOpen size={12} /> },
+    { id: "about" as SettingsTab,      label: "ABOUT",         icon: <Info size={12} /> },
   ];
 
   return (
@@ -296,6 +313,127 @@ export const Settings: React.FC = () => {
               </div>
             )}
 
+            {activeTab === "appearance" && (() => {
+              const mode = settings.seasonal_theme_mode || "auto";
+              const isHidden = mode === "off";
+              const { theme: resolvedToday, matchingToday } = resolveActiveSeasonalTheme(mode);
+              return (
+                <div className="space-y-6 max-w-3xl">
+                  {/* Hide / Auto Toggle Card */}
+                  <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-4">
+                    <div className="flex items-start justify-between gap-4">
+                      <div>
+                        <p className="text-xs font-bold text-gray-200 uppercase tracking-wider flex items-center space-x-2">
+                          <Sparkles size={13} className="text-accent" />
+                          <span>Global Cultural Celebration Themes</span>
+                        </p>
+                        <p className="text-[10px] text-gray-500 mt-1 leading-relaxed">
+                          Automatically adapts the studio palette on 21 celebrations from around the world. When multiple celebrations overlap on the same date, one is chosen randomly.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleSeasonalThemeModeChange(isHidden ? "auto" : "off")}
+                        className={`shrink-0 flex items-center space-x-1.5 px-3 py-2 rounded-lg border text-[10px] font-bold transition-all ${
+                          isHidden
+                            ? "bg-accent/15 border-accent/50 text-accent"
+                            : "bg-gray-900 border-gray-700 text-gray-400 hover:text-gray-200 hover:border-gray-500"
+                        }`}
+                      >
+                        <EyeOff size={12} />
+                        <span>{isHidden ? "THEMES HIDDEN (NORMAL)" : "HIDE SEASONAL THEMES"}</span>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-800/80 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => handleSeasonalThemeModeChange("auto")}
+                        className={`px-3 py-1.5 rounded border font-bold transition-all ${
+                          mode === "auto"
+                            ? "bg-accent text-background border-accent"
+                            : "bg-gray-900 border-gray-800 text-gray-400 hover:text-gray-200"
+                        }`}
+                      >
+                        AUTO (CALENDAR)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSeasonalThemeModeChange("off")}
+                        className={`px-3 py-1.5 rounded border font-bold transition-all flex items-center space-x-1.5 ${
+                          mode === "off"
+                            ? "bg-accent text-background border-accent"
+                            : "bg-gray-900 border-gray-800 text-gray-400 hover:text-gray-200"
+                        }`}
+                      >
+                        <span className="flex space-x-0.5">
+                          {DEFAULT_STUDIO_PALETTE.swatches.map((hex, i) => (
+                            <span key={i} className="w-2 h-2 rounded-full border border-white/20" style={{ backgroundColor: hex }} />
+                          ))}
+                        </span>
+                        <span>NORMAL STUDIO ONLY</span>
+                      </button>
+                      <span className="text-gray-500 ml-auto">
+                        {isHidden
+                          ? "Seasonal themes hidden — using Default Studio Theme."
+                          : resolvedToday
+                          ? `Active: ${resolvedToday.emoji} ${resolvedToday.name}${matchingToday.length > 1 && mode === "auto" ? ` (random from ${matchingToday.length} today)` : ""}`
+                          : "Today: Default Studio Theme (no celebration today)"}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Preview / Pin Any Celebration */}
+                  <div>
+                    <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-3">
+                      ALL 21 CELEBRATIONS — CLICK ANY TO PREVIEW OR PIN
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {SEASONAL_THEMES.map((t) => {
+                        const isSelected = mode === t.id;
+                        const isToday = matchingToday.some((m) => m.id === t.id);
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => handleSeasonalThemeModeChange(isSelected ? "auto" : t.id)}
+                            className={`p-3 rounded-lg border text-left transition-all ${
+                              isSelected
+                                ? "bg-accent/15 border-accent/60 text-gray-100"
+                                : "bg-panel/60 border-gray-800 text-gray-300 hover:border-gray-600"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center space-x-2 min-w-0">
+                                <span className="text-base leading-none">{t.emoji}</span>
+                                <span className="text-[11px] font-bold truncate">{t.name}</span>
+                                {isToday && (
+                                  <span className="text-[8px] font-extrabold px-1.5 py-0.5 rounded bg-accent/20 text-accent border border-accent/40 uppercase">
+                                    TODAY
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center space-x-1 shrink-0">
+                                {t.palette.swatches.map((hex, i) => (
+                                  <span key={i} className="w-3 h-3 rounded-full border border-white/20" style={{ backgroundColor: hex }} />
+                                ))}
+                              </div>
+                            </div>
+                            <div className="text-[9px] text-accent/80 mt-1">
+                              {t.region} · {t.dateLabel}
+                            </div>
+                            <div className="text-[9px] text-gray-500 mt-0.5 leading-relaxed">
+                              {t.shortBlurb}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             {activeTab === "library" && (
               <div className="space-y-6 max-w-2xl">
                 <div>
@@ -403,8 +541,47 @@ export const Settings: React.FC = () => {
               </div>
             )}
 
-            {activeTab === "about" && (
+            {activeTab === "about" && (() => {
+              const { theme: activeCelebration } = resolveActiveSeasonalTheme(settings.seasonal_theme_mode || "auto");
+              return (
               <div className="max-w-xl space-y-4">
+                {activeCelebration && (
+                  <div className="bg-panel border border-accent/40 rounded-lg p-4 space-y-2.5 shadow-[0_0_20px_-8px_rgb(var(--color-accent)/0.4)]">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center space-x-2.5">
+                        <span className="text-xl leading-none">{activeCelebration.emoji}</span>
+                        <div>
+                          <div className="text-[9px] font-bold uppercase tracking-widest text-accent">
+                            ONGOING CELEBRATION THEME
+                          </div>
+                          <div className="text-xs font-extrabold text-gray-100 mt-0.5">
+                            {activeCelebration.name}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center space-x-1 shrink-0 pt-1">
+                        {activeCelebration.palette.swatches.map((hex, i) => (
+                          <span key={i} className="w-2.5 h-2.5 rounded-full border border-white/25" style={{ backgroundColor: hex }} />
+                        ))}
+                      </div>
+                    </div>
+                    <div className="text-[9px] text-accent/80 font-bold">
+                      {activeCelebration.region} · {activeCelebration.dateLabel}
+                    </div>
+                    <p className="text-[10px] text-gray-300 leading-relaxed font-sans">
+                      {activeCelebration.details}
+                    </p>
+                    <div className="pt-1 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("appearance")}
+                        className="text-[9px] font-bold text-accent/80 hover:text-accent transition-colors"
+                      >
+                        MANAGE OR HIDE IN APPEARANCE →
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
                   {[["Application","Szklana Skryznka"],["Version",`v${appVersion} (${__GIT_SHA__})`],["Framework","Tauri 2 · Rust · React"],
                     ["Database","SQLite (sqlx)"],["Streaming","FFmpeg HLS + WebKit Playout"],
@@ -478,7 +655,8 @@ export const Settings: React.FC = () => {
                 </div>
                 <p className="text-[9px] text-gray-600 text-center">Personal broadcast station — local-first, self-hosted, always-on.</p>
               </div>
-            )}
+              );
+            })()}
           </>
         )}
       </div>

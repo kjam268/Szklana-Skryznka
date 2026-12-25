@@ -7,11 +7,11 @@ export default {
   theme: {
     extend: {
       colors: {
-        background: "#111827",
-        panel: "#1F2937",
-        accent: "#06B6D4",
-        onair: "#F97316",
-        border: "#374151",
+        background: "rgb(var(--color-background) / <alpha-value>)",
+        panel: "rgb(var(--color-panel) / <alpha-value>)",
+        accent: "rgb(var(--color-accent) / <alpha-value>)",
+        onair: "rgb(var(--color-onair) / <alpha-value>)",
+        border: "rgb(var(--color-border) / <alpha-value>)",
       },
       fontFamily: {
         sans: ["Inter", "sans-serif"],
