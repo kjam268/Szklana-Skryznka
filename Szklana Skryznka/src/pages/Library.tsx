@@ -106,6 +106,11 @@ export const Library: React.FC = () => {
   const [isSelecting, setIsSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkProgress, setBulkProgress] = useState<{done: number; total: number; label: string} | null>(null);
+  const [confirmBulkRemove, setConfirmBulkRemove] = useState(false);
+
+  useEffect(() => {
+    setConfirmBulkRemove(false);
+  }, [selectedIds, isSelecting]);
 
   // ── Advanced filter panel state ───────────────────────────────────────────
   const [showFilters, setShowFilters] = useState(false);
@@ -866,10 +871,23 @@ export const Library: React.FC = () => {
                     className="flex items-center space-x-1.5 bg-purple-500/10 border border-purple-500/30 text-purple-400 hover:bg-purple-500/20 text-[10px] font-bold px-3 py-1.5 rounded transition-all">
                     <Zap size={11} /><span>QUALITY SCORE</span>
                   </button>
-                  <button onClick={() => { if (window.confirm(`Remove ${selectedIds.size} items from library?`)) handleBulkAction("remove"); }}
-                    className="flex items-center space-x-1.5 bg-rose-500/10 border border-rose-500/30 text-rose-400 hover:bg-rose-500/20 text-[10px] font-bold px-3 py-1.5 rounded transition-all">
-                    <Trash2 size={11} /><span>REMOVE ({selectedIds.size})</span>
-                  </button>
+                  {confirmBulkRemove ? (
+                    <div className="flex items-center space-x-1.5">
+                      <button onClick={() => { setConfirmBulkRemove(false); handleBulkAction("remove"); }}
+                        className="flex items-center space-x-1.5 bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold px-3 py-1.5 rounded transition-all">
+                        <Trash2 size={11} /><span>CONFIRM REMOVE ({selectedIds.size})</span>
+                      </button>
+                      <button onClick={() => setConfirmBulkRemove(false)}
+                        className="bg-gray-800 hover:bg-gray-700 text-gray-300 text-[10px] font-bold px-2.5 py-1.5 rounded transition-all">
+                        CANCEL
+                      </button>
+                    </div>
+                  ) : (
+                    <button onClick={() => setConfirmBulkRemove(true)}
+                      className="flex items-center space-x-1.5 bg-rose-500/10 border border-rose-500/30 text-rose-400 hover:bg-rose-500/20 text-[10px] font-bold px-3 py-1.5 rounded transition-all">
+                      <Trash2 size={11} /><span>REMOVE ({selectedIds.size})</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>

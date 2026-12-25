@@ -36,6 +36,5 @@ reqwest = { version = "0.12", features = ["json"] }
 regex = "1"
 notify = "6.1.1"
 libc = "0.2"
-keyring = { version = "3", features = ["apple-native", "windows-native"] }
 
 

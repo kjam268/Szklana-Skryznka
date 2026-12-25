@@ -49,6 +49,7 @@ export const TemplatesPanel: React.FC<Props> = ({ channelId, selectedDayIso, onA
   const [loading, setLoading] = useState(true);
   const [applying, setApplying] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [showNew, setShowNew] = useState(false);
   const [newName, setNewName] = useState("");
@@ -82,7 +83,11 @@ export const TemplatesPanel: React.FC<Props> = ({ channelId, selectedDayIso, onA
   };
 
   const deleteTemplate = async (id: string) => {
-    if (!window.confirm("Delete this template?")) return;
+    if (confirmDeleteId !== id) {
+      setConfirmDeleteId(id);
+      return;
+    }
+    setConfirmDeleteId(null);
     setDeleting(id);
     try {
       await invoke("delete_schedule_template", { templateId: id });
@@ -239,8 +244,13 @@ export const TemplatesPanel: React.FC<Props> = ({ channelId, selectedDayIso, onA
                   <span>APPLY</span>
                 </button>
                 <button onClick={() => deleteTemplate(tmpl.id)} disabled={deleting === tmpl.id}
-                  className="text-rose-500/50 hover:text-rose-400 transition-colors p-1">
-                  <Trash2 size={11} />
+                  className={`transition-colors p-1 text-[9px] font-bold rounded ${
+                    confirmDeleteId === tmpl.id
+                      ? "bg-rose-600 text-white px-2"
+                      : "text-rose-500/50 hover:text-rose-400"
+                  }`}
+                  title={confirmDeleteId === tmpl.id ? "Click again to confirm delete" : "Delete template"}>
+                  {confirmDeleteId === tmpl.id ? "CONFIRM?" : <Trash2 size={11} />}
                 </button>
               </div>
             </div>

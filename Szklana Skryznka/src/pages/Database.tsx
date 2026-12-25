@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef } from "react";
 import { AgGridReact } from "ag-grid-react";
 import { AllCommunityModule, ModuleRegistry } from 'ag-grid-community';
-import { useLibraryStore, MediaItemDetails } from "../store";
+import { useLibraryStore, useNotificationStore, MediaItemDetails } from "../store";
 import { Database, Download, Upload } from "lucide-react";
 
 // Register all community modules for AG Grid
@@ -137,7 +137,7 @@ export const DatabaseViewer: React.FC = () => {
       console.log(`Auto-saved metadata change for item ID: ${data.id}`);
     } catch (err) {
       console.error("Auto-save failed: ", err);
-      alert(`Auto-save failed: ${err}`);
+      useNotificationStore.getState().showToast(`Auto-save failed: ${err}`, "error");
       fetchItems(); // revert view
     }
   };
@@ -245,7 +245,7 @@ export const DatabaseViewer: React.FC = () => {
           }
         }
       }
-      alert(`Bulk Import completed! Imported ${importedCount} items.`);
+      useNotificationStore.getState().showToast(`Bulk Import completed! Imported ${importedCount} items.`, "success");
       fetchItems();
     };
     reader.readAsText(file);

@@ -34,6 +34,7 @@ export const Settings: React.FC = () => {
   const [tmdbTest, setTmdbTest] = useState<"idle"|"testing"|"ok"|"fail">("idle");
   const [watchedPaths, setWatchedPaths] = useState<string[]>([]);
   const [isPurging, setIsPurging] = useState(false);
+  const [confirmPurgeTarget, setConfirmPurgeTarget] = useState<"library" | "schedule" | "all_keep_settings" | "all" | null>(null);
   const [updateState, setUpdateState] = useState<"idle" | "checking" | "available" | "up-to-date" | "downloading" | "error">("idle");
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
   const [updateProgress, setUpdateProgress] = useState(0);
@@ -142,16 +143,18 @@ export const Settings: React.FC = () => {
     } catch (e) { showToast(`Failed: ${e}`, "error"); }
   };
 
-  const purgeDatabase = async () => {
-    if (!window.confirm("Delete ALL library data, schedules, and settings? This cannot be undone.")) return;
+  const purgeDatabase = async (target: "library" | "schedule" | "all_keep_settings" | "all") => {
     setIsPurging(true);
     try {
-      await invoke("purge_database", { target: "all" });
-      setWatchedPaths([]);
+      const msg = await invoke<string>("purge_database", { target });
+      if (target === "all") {
+        setWatchedPaths([]);
+      }
       await useLibraryStore.getState().fetchItems();
       const chId = useChannelStore.getState().activeChannelId || "chan_default";
       await useChannelStore.getState().fetchPlayoutState(chId, new Date().toISOString());
-      showToast("Database purged successfully", "success");
+      setConfirmPurgeTarget(null);
+      showToast(msg || "Database purged successfully", "success");
     } catch (e) { showToast(`Purge failed: ${e}`, "error"); }
     finally { setIsPurging(false); }
   };
@@ -281,19 +284,89 @@ export const Settings: React.FC = () => {
                     </div>
                   ))}
                 </div>
-                <div className="bg-rose-950/20 border border-rose-900/40 rounded-lg p-4">
-                  <div className="flex items-start space-x-2 mb-3">
+                <div className="bg-rose-950/20 border border-rose-900/40 rounded-lg p-4 space-y-3">
+                  <div className="flex items-start space-x-2">
                     <AlertTriangle size={14} className="text-rose-400 shrink-0 mt-0.5" />
                     <div>
                       <div className="text-[10px] font-bold text-rose-400">DANGER ZONE</div>
-                      <div className="text-[10px] text-gray-500 mt-0.5 leading-relaxed">Permanently deletes all library entries, schedules, and history. Cannot be undone.</div>
+                      <div className="text-[10px] text-gray-500 mt-0.5 leading-relaxed">
+                        Permanently removes records from SQLite (your physical media files on disk are never deleted).
+                      </div>
                     </div>
                   </div>
-                  <button onClick={purgeDatabase} disabled={isPurging}
-                    className="flex items-center space-x-2 bg-rose-700 hover:bg-rose-600 disabled:opacity-50 text-white text-[10px] font-bold px-4 py-2 rounded-lg transition-colors">
-                    {isPurging ? <RefreshCw size={11} className="animate-spin" /> : <Trash2 size={11} />}
-                    <span>{isPurging ? "PURGING…" : "PURGE DATABASE"}</span>
-                  </button>
+
+                  {!confirmPurgeTarget ? (
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmPurgeTarget("library")}
+                        disabled={isPurging}
+                        className="flex items-center justify-center space-x-1.5 bg-rose-950/50 hover:bg-rose-900/60 border border-rose-800/60 text-rose-300 text-[10px] font-bold px-3 py-2 rounded-lg transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 size={11} />
+                        <span>PURGE LIBRARY</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmPurgeTarget("schedule")}
+                        disabled={isPurging}
+                        className="flex items-center justify-center space-x-1.5 bg-rose-950/50 hover:bg-rose-900/60 border border-rose-800/60 text-rose-300 text-[10px] font-bold px-3 py-2 rounded-lg transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 size={11} />
+                        <span>PURGE SCHEDULES</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmPurgeTarget("all_keep_settings")}
+                        disabled={isPurging}
+                        className="flex items-center justify-center space-x-1.5 bg-rose-950/50 hover:bg-rose-900/60 border border-rose-800/60 text-rose-300 text-[10px] font-bold px-3 py-2 rounded-lg transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 size={11} />
+                        <span>PURGE ALL (KEEP SETTINGS)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmPurgeTarget("all")}
+                        disabled={isPurging}
+                        className="flex items-center justify-center space-x-1.5 bg-rose-700 hover:bg-rose-600 text-white text-[10px] font-bold px-3 py-2 rounded-lg transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 size={11} />
+                        <span>FULL DATABASE RESET</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="bg-black/40 border border-rose-500/40 rounded-lg p-3 space-y-2.5">
+                      <p className="text-[10px] text-rose-200 leading-relaxed">
+                        Confirm permanently deleting{" "}
+                        <strong className="text-rose-400">
+                          {confirmPurgeTarget === "library" && "all library media items & files"}
+                          {confirmPurgeTarget === "schedule" && "all scheduled EPG entries"}
+                          {confirmPurgeTarget === "all_keep_settings" && "all library items, schedules & history (keeping settings)"}
+                          {confirmPurgeTarget === "all" && "ALL library data, schedules, history, and watched folder paths"}
+                        </strong>
+                        ? This cannot be undone.
+                      </p>
+                      <div className="flex items-center space-x-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmPurgeTarget(null)}
+                          disabled={isPurging}
+                          className="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 border border-gray-700 text-gray-300 text-[10px] font-bold rounded transition-colors"
+                        >
+                          CANCEL
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => purgeDatabase(confirmPurgeTarget)}
+                          disabled={isPurging}
+                          className="flex items-center space-x-1.5 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-[10px] font-extrabold px-4 py-1.5 rounded transition-colors"
+                        >
+                          {isPurging ? <RefreshCw size={11} className="animate-spin" /> : <Trash2 size={11} />}
+                          <span>{isPurging ? "PURGING…" : "YES, CONFIRM PURGE"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

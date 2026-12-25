@@ -1303,6 +1303,8 @@ pub async fn purge_database(app: tauri::AppHandle, pool: DbState<'_>, target: St
             sqlx::query("DELETE FROM schedules").execute(&*pool).await.map_err(|e| e.to_string())?;
             sqlx::query("DELETE FROM playback_history").execute(&*pool).await.map_err(|e| e.to_string())?;
             sqlx::query("DELETE FROM watchlists").execute(&*pool).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM suggestion_watchlists").execute(&*pool).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM analysis_jobs").execute(&*pool).await.map_err(|e| e.to_string())?;
             Ok("Library and schedule records successfully purged.".to_string())
         }
         "all" => {
@@ -1317,6 +1319,8 @@ pub async fn purge_database(app: tauri::AppHandle, pool: DbState<'_>, target: St
             sqlx::query("DELETE FROM schedules").execute(&*pool).await.map_err(|e| e.to_string())?;
             sqlx::query("DELETE FROM playback_history").execute(&*pool).await.map_err(|e| e.to_string())?;
             sqlx::query("DELETE FROM watchlists").execute(&*pool).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM suggestion_watchlists").execute(&*pool).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM analysis_jobs").execute(&*pool).await.map_err(|e| e.to_string())?;
             sqlx::query("DELETE FROM settings").execute(&*pool).await.map_err(|e| e.to_string())?;
             Ok("Complete database & watched folder paths successfully purged.".to_string())
         }
