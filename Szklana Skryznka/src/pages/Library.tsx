@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useMemo, useCallback } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useLibraryStore, MediaItemDetails, useNotificationStore, useAnalysisStore } from "../store";
+import { useLibraryStore, MediaItemDetails, MediaFile, useNotificationStore, useAnalysisStore } from "../store";
 import { Search, Film, Star, CheckCircle, XCircle, Upload, Trash2, FolderOpen, RefreshCw, Crown, ArrowUp, ArrowDown, SlidersHorizontal, CheckSquare, Square, Zap, X, ChevronDown, ChevronUp } from "lucide-react";
 import { useKeyboardShortcut } from "../hooks/useKeyboardShortcuts";
 
@@ -31,26 +31,43 @@ export const Library: React.FC = () => {
     return `${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
   };
 
-  // 7-tier color scale for the Quality Percentage badge (Pass 1 preliminary vs Pass 2 verified)
+  // 7-tier color scale for the Quality Percentage badge:
+  // Pass 1 (preliminary): transparent background with tier-colored text & dashed border.
+  // Pass 2 (verified): full solid color-scaled background.
   const getQualityBadgeClass = (score: number, isDone: boolean, hasCodec: boolean): string => {
     if (!hasCodec) {
-      return "bg-blue-600/85 text-white border-blue-400/30 border-dashed";
+      return "bg-transparent text-blue-300 border-blue-400/70 border-dashed drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]";
     }
-    const base =
-      score >= 95
-        ? "bg-cyan-400/95 text-slate-950 border-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.65)]"
-        : score >= 85
-        ? "bg-emerald-500/95 text-slate-950 border-emerald-300/70"
-        : score >= 75
-        ? "bg-lime-400/95 text-slate-950 border-lime-200/70"
-        : score >= 62
-        ? "bg-yellow-400/95 text-slate-950 border-yellow-200/70"
-        : score >= 48
-        ? "bg-orange-500/95 text-white border-orange-300/70"
-        : score >= 30
-        ? "bg-rose-500/95 text-white border-rose-300/70"
-        : "bg-red-700/95 text-white border-red-400/70";
-    return isDone ? base : `${base} border-dashed opacity-90`;
+    if (!isDone) {
+      const outline =
+        score >= 95
+          ? "text-cyan-300 border-cyan-300/90"
+          : score >= 85
+          ? "text-emerald-300 border-emerald-400/90"
+          : score >= 75
+          ? "text-lime-300 border-lime-400/90"
+          : score >= 62
+          ? "text-yellow-300 border-yellow-400/90"
+          : score >= 48
+          ? "text-orange-300 border-orange-400/90"
+          : score >= 30
+          ? "text-rose-300 border-rose-400/90"
+          : "text-red-400 border-red-500/90";
+      return `bg-transparent border-dashed drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${outline}`;
+    }
+    return score >= 95
+      ? "bg-cyan-400/95 text-slate-950 border-cyan-200 shadow-[0_0_10px_rgba(34,211,238,0.65)]"
+      : score >= 85
+      ? "bg-emerald-500/95 text-slate-950 border-emerald-300/70"
+      : score >= 75
+      ? "bg-lime-400/95 text-slate-950 border-lime-200/70"
+      : score >= 62
+      ? "bg-yellow-400/95 text-slate-950 border-yellow-200/70"
+      : score >= 48
+      ? "bg-orange-500/95 text-white border-orange-300/70"
+      : score >= 30
+      ? "bg-rose-500/95 text-white border-rose-300/70"
+      : "bg-red-700/95 text-white border-red-400/70";
   };
 
   const getQualityTierLabel = (score: number): string => {
@@ -62,6 +79,86 @@ export const Library: React.FC = () => {
     if (r >= 48) return "Fair";
     if (r >= 30) return "Poor";
     return "Critically Deficient";
+  };
+
+  const computeVideoAudioScores = (f: MediaFile): { video: number; audio: number } => {
+    const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+    const vCodec = (f.video_codec || "").toLowerCase();
+    const aCodec = (f.audio_codec || "").toLowerCase();
+    const profile = (f.video_profile || "").toLowerCase();
+
+    // Parse height from resolution string (e.g. "1920x1080", "2160p", "4K")
+    let height = 0;
+    const res = (f.resolution || "").toLowerCase();
+    const dimMatch = res.match(/(\d+)\s*x\s*(\d+)/);
+    if (dimMatch) {
+      height = parseInt(dimMatch[2], 10) || 0;
+    } else if (res.includes("4k") || res.includes("2160")) {
+      height = 2160;
+    } else if (res.includes("1080")) {
+      height = 1080;
+    } else if (res.includes("720")) {
+      height = 720;
+    } else if (res.includes("480") || res.includes("sd")) {
+      height = 480;
+    }
+
+    const isModernV = vCodec.includes("av1") || vCodec.includes("hevc") || vCodec.includes("h265") || vCodec.includes("h.265");
+    const isVp9 = vCodec.includes("vp9");
+    const isH264 = vCodec.includes("h264") || vCodec.includes("h.264") || vCodec.includes("avc");
+    const codecEff = isModernV ? 0.60 : isVp9 ? 0.70 : isH264 ? 1.00 : 1.35;
+
+    const resPts = height >= 2160 ? 45 : height >= 1080 ? 34 : height >= 720 ? 22 : height > 0 ? 10 : 0;
+    const refMbps = height >= 2160 ? 40 : height >= 1080 ? 16 : height >= 720 ? 8 : 4;
+    const targetMbps = refMbps * codecEff;
+    const mbps = (f.video_bitrate || 0) / 1_000_000;
+    const bitrateRatio = mbps > 0 && targetMbps > 0 ? clamp(mbps / targetMbps, 0, 1) : 0.55;
+    const bitratePts = bitrateRatio * 35;
+
+    const transfer = (f.color_transfer || "").toLowerCase();
+    const primaries = (f.color_primaries || "").toLowerCase();
+    const isHdr = transfer.includes("smpte2084") || transfer.includes("arib-std-b67") || transfer.includes("pq") || transfer.includes("hlg") || primaries.includes("bt2020");
+    const is10Bit = profile.includes("10") || profile.includes("rext") || isHdr;
+    const colorPts = isHdr && is10Bit ? 15 : (is10Bit || isHdr) ? 10 : 5;
+
+    const fps = f.frame_rate ?? 24;
+    const fpsPts = fps >= 23.9 ? 5 : fps >= 15 ? 3 : 1;
+
+    const techVisual = clamp(resPts + bitratePts + colorPts + fpsPts, 0, 100);
+    const video = Math.round(
+      f.vmaf_score !== undefined && f.vmaf_score !== null
+        ? clamp(techVisual * 0.75 + clamp(f.vmaf_score, 0, 100) * 0.25, 0, 100)
+        : techVisual
+    );
+
+    let audio = 0;
+    if (aCodec && aCodec !== "none" && aCodec !== "unknown") {
+      const isLossless = ["truehd", "dts-hd", "dtshd", "flac", "pcm", "alac", "mlp", "atmos"].some(k => aCodec.includes(k));
+      const isHigh = aCodec.includes("eac3") || aCodec.includes("dts") || aCodec.includes("opus");
+      const isStd = aCodec.includes("aac") || aCodec.includes("ac3");
+      const aCodecPts = isLossless ? 45 : isHigh ? 34 : isStd ? 25 : 12;
+
+      const ch = f.audio_channels || 2;
+      const chPts = ch >= 8 ? 30 : ch >= 6 ? 24 : ch >= 2 ? 14 : 6;
+
+      const srNum = parseInt((f.audio_sample_rate || "48000").replace(/[^\d]/g, ""), 10) || 48000;
+      const srPts = srNum >= 96000 ? 15 : srNum >= 48000 ? 12 : srNum >= 44100 ? 9 : 4;
+
+      let healthPts = 8;
+      if (f.ebur128_loudness !== undefined && f.ebur128_loudness !== null) {
+        const lufs = f.ebur128_loudness;
+        healthPts = lufs >= -26 && lufs <= -14 ? 10 : lufs >= -32 && lufs <= -10 ? 7 : 3;
+      }
+      audio = Math.round(clamp(aCodecPts + chPts + srPts + healthPts, 0, 100));
+    }
+
+    return { video, audio };
+  };
+
+  const getQualityTooltip = (f: MediaFile, hasCodec: boolean): string => {
+    if (!hasCodec) return "Pending Analysis";
+    const { video, audio } = computeVideoAudioScores(f);
+    return `Video Score: ${video}% | Audio Score: ${audio}%`;
   };
 
   const capitalizeTitle = (title: string): string => {
@@ -1142,8 +1239,8 @@ export const Library: React.FC = () => {
                                   const pct = Math.round(f.quality_score!);
                                   return (
                                     <div
-                                      title={hasCodec ? `${pct}% — ${getQualityTierLabel(pct)} (${isDone ? "Pass 2 Verified" : "Pass 1 Quick Estimate"})` : "Pending Analysis"}
-                                      className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 shadow border ${getQualityBadgeClass(pct, isDone, hasCodec)}`}
+                                      title={getQualityTooltip(f, hasCodec)}
+                                      className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 border ${isDone ? "shadow" : ""} ${getQualityBadgeClass(pct, isDone, hasCodec)}`}
                                     >
                                       <Crown size={8} className="fill-current" />
                                       <span>{hasCodec ? `${isDone ? "" : "~"}${pct}%` : "-"}</span>
@@ -1854,8 +1951,8 @@ export const Library: React.FC = () => {
                               const pct = Math.round(f.quality_score!);
                               return (
                                 <div
-                                  title={hasCodec ? `${pct}% — ${getQualityTierLabel(pct)} (${isDone ? "Pass 2 Verified" : "Pass 1 Quick Estimate"})` : "Pending Analysis"}
-                                  className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 shadow border ${getQualityBadgeClass(pct, isDone, hasCodec)}`}
+                                  title={getQualityTooltip(f, hasCodec)}
+                                  className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 border ${isDone ? "shadow" : ""} ${getQualityBadgeClass(pct, isDone, hasCodec)}`}
                                 >
                                   <Crown size={8} className="fill-current" />
                                   <span>{hasCodec ? `${isDone ? "" : "~"}${pct}%` : "-"}</span>
@@ -2202,12 +2299,30 @@ export const Library: React.FC = () => {
                           const hasCodec = Boolean(f.video_codec && f.video_codec !== "Unknown");
                           const isDone = f.quality_score_done === 1;
                           const pct = Math.round(f.quality_score!);
+                          const { video: videoScore, audio: audioScore } = computeVideoAudioScores(f);
                           return (
-                            <span className={`text-[10px] px-2 py-0.5 rounded font-extrabold border ${getQualityBadgeClass(pct, isDone, hasCodec)}`}>
-                              {hasCodec
-                                ? `${isDone ? "" : "~"}${pct}% · ${getQualityTierLabel(pct)} (${isDone ? "Verified" : "Quick Pass"})`
-                                : "Pending Analysis"}
-                            </span>
+                            <div className="relative group inline-flex items-center">
+                              <span
+                                title={getQualityTooltip(f, hasCodec)}
+                                className={`text-[10px] px-2 py-0.5 rounded font-extrabold border cursor-help ${getQualityBadgeClass(pct, isDone, hasCodec)}`}
+                              >
+                                {hasCodec
+                                  ? `${isDone ? "" : "~"}${pct}% · ${getQualityTierLabel(pct)} (${isDone ? "Verified" : "Quick Pass"})`
+                                  : "Pending Analysis"}
+                              </span>
+                              {hasCodec && (
+                                <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute right-0 top-full mt-1.5 z-50 w-44 p-2 rounded-lg bg-gray-950 border border-accent/30 shadow-2xl text-[10px] text-gray-300 font-mono space-y-1">
+                                  <div className="flex justify-between">
+                                    <span className="text-gray-400">Video Score:</span>
+                                    <span className="text-accent font-bold">{videoScore}%</span>
+                                  </div>
+                                  <div className="flex justify-between">
+                                    <span className="text-gray-400">Audio Score:</span>
+                                    <span className="text-accent font-bold">{audioScore}%</span>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
                           );
                         })() : (
                           <span className="text-gray-500 font-bold">N/A</span>

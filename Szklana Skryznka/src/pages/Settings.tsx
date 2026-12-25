@@ -5,7 +5,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import {
   Settings2, Key, Radio, BookOpen, Info, Check, X,
-  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download
+  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle
 } from "lucide-react";
 import { useNotificationStore, useLibraryStore, useChannelStore } from "../store";
 
@@ -31,7 +31,12 @@ export const Settings: React.FC = () => {
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState<Record<string, boolean>>({});
-  const [tmdbTest, setTmdbTest] = useState<"idle"|"testing"|"ok"|"fail">("idle");
+  const [apiTest, setApiTest] = useState<Record<"tmdb" | "omdb" | "anilist" | "opensubtitles", "idle" | "testing" | "ok" | "fail">>({
+    tmdb: "idle",
+    omdb: "idle",
+    anilist: "idle",
+    opensubtitles: "idle",
+  });
   const [watchedPaths, setWatchedPaths] = useState<string[]>([]);
   const [isPurging, setIsPurging] = useState(false);
   const [confirmPurgeTarget, setConfirmPurgeTarget] = useState<"library" | "schedule" | "all_keep_settings" | "all" | null>(null);
@@ -120,19 +125,32 @@ export const Settings: React.FC = () => {
     finally { setIsSaving(s => ({ ...s, [key]: false })); }
   };
 
-  const testTmdb = async () => {
-    const keyTrimmed = settings.tmdb_api_key.trim();
-    if (!keyTrimmed) return;
-    setTmdbTest("testing");
+  const testProvider = async (provider: "tmdb" | "omdb" | "anilist" | "opensubtitles", apiKey: string) => {
+    setApiTest(prev => ({ ...prev, [provider]: "testing" }));
     try {
-      const isV4 = keyTrimmed.length > 45;
-      const url = isV4
-        ? `https://api.themoviedb.org/3/configuration`
-        : `https://api.themoviedb.org/3/configuration?api_key=${encodeURIComponent(keyTrimmed)}`;
-      const headers: HeadersInit = isV4 ? { Authorization: `Bearer ${keyTrimmed}` } : {};
-      const r = await fetch(url, { headers });
-      setTmdbTest(r.ok ? "ok" : "fail");
-    } catch { setTmdbTest("fail"); }
+      const msg = await invoke<string>("test_api_key", { provider, apiKey });
+      setApiTest(prev => ({ ...prev, [provider]: "ok" }));
+      showToast(msg, "success");
+    } catch (e) {
+      setApiTest(prev => ({ ...prev, [provider]: "fail" }));
+      showToast(String(e), "error");
+    }
+  };
+
+  const renderTestButton = (provider: "tmdb" | "omdb" | "anilist" | "opensubtitles", apiKey: string, allowEmpty = false) => {
+    const state = apiTest[provider];
+    return (
+      <button
+        type="button"
+        onClick={() => testProvider(provider, apiKey)}
+        disabled={state === "testing" || (!allowEmpty && !apiKey.trim())}
+        className="shrink-0 px-3 py-2 text-[10px] font-bold bg-gray-900 border border-gray-700 hover:border-gray-500 rounded transition-all disabled:opacity-40"
+      >
+        {state === "testing" ? <RefreshCw size={10} className="animate-spin" />
+         : state === "ok" ? <Check size={10} className="text-emerald-400" />
+         : state === "fail" ? <X size={10} className="text-rose-400" /> : "TEST"}
+      </button>
+    );
   };
 
   const removePath = async (path: string) => {
@@ -205,28 +223,36 @@ export const Settings: React.FC = () => {
               <div className="space-y-8 max-w-2xl">
                 <ApiKeyRow label="TMDb API Key" desc="The Movie Database — poster art, synopsis, director & cast"
                   docsUrl="https://www.themoviedb.org/settings/api"
-                  value={settings.tmdb_api_key} onChange={v => setSettings(s => ({ ...s, tmdb_api_key: v }))}
+                  placeholder="Paste API Read Access Token (eyJ…) or 32-char API Key…"
+                  tooltip="Both formats are auto-detected: paste either the long 'API Read Access Token' (v4 JWT starting with eyJ…, recommended) or the short 32-character 'API Key' (v3) from TMDb → Settings → API."
+                  value={settings.tmdb_api_key}
+                  onChange={v => { setSettings(s => ({ ...s, tmdb_api_key: v })); setApiTest(t => ({ ...t, tmdb: "idle" })); }}
                   onSave={() => saveSetting("tmdb_api_key", settings.tmdb_api_key)} saving={!!isSaving["tmdb_api_key"]}
-                  extra={
-                    <button onClick={testTmdb} disabled={tmdbTest === "testing" || !settings.tmdb_api_key}
-                      className="shrink-0 px-3 py-2 text-[10px] font-bold bg-gray-900 border border-gray-700 hover:border-gray-500 rounded transition-all disabled:opacity-40">
-                      {tmdbTest === "testing" ? <RefreshCw size={10} className="animate-spin" />
-                       : tmdbTest === "ok" ? <Check size={10} className="text-emerald-400" />
-                       : tmdbTest === "fail" ? <X size={10} className="text-rose-400" /> : "TEST"}
-                    </button>
-                  } />
+                  extra={renderTestButton("tmdb", settings.tmdb_api_key)} />
                 <ApiKeyRow label="OMDb API Key" desc="Open Movie Database — IMDB ratings & additional metadata"
                   docsUrl="https://www.omdbapi.com/apikey.aspx"
-                  value={settings.omdb_api_key} onChange={v => setSettings(s => ({ ...s, omdb_api_key: v }))}
-                  onSave={() => saveSetting("omdb_api_key", settings.omdb_api_key)} saving={!!isSaving["omdb_api_key"]} />
-                <ApiKeyRow label="AniList API Key" desc="Anime metadata, season/episode data, artwork"
+                  placeholder="Paste 8-character OMDb API Key…"
+                  tooltip="Use the standard OMDb 'API Key' (short ~8-character key emailed to you after requesting a free key at omdbapi.com/apikey.aspx). Make sure to click the activation link in the email first."
+                  value={settings.omdb_api_key}
+                  onChange={v => { setSettings(s => ({ ...s, omdb_api_key: v })); setApiTest(t => ({ ...t, omdb: "idle" })); }}
+                  onSave={() => saveSetting("omdb_api_key", settings.omdb_api_key)} saving={!!isSaving["omdb_api_key"]}
+                  extra={renderTestButton("omdb", settings.omdb_api_key)} />
+                <ApiKeyRow label="AniList API Key" desc="Anime metadata, season/episode data, artwork (optional)"
                   docsUrl="https://anilist.co/settings/developer"
-                  value={settings.anilist_api_key} onChange={v => setSettings(s => ({ ...s, anilist_api_key: v }))}
-                  onSave={() => saveSetting("anilist_api_key", settings.anilist_api_key)} saving={!!isSaving["anilist_api_key"]} />
+                  placeholder="Optional — leave blank for public anime lookups…"
+                  tooltip="Optional: AniList public metadata queries work without a key. Only needed if you want to link a personal AniList OAuth Access Token from anilist.co/settings/developer."
+                  value={settings.anilist_api_key}
+                  onChange={v => { setSettings(s => ({ ...s, anilist_api_key: v })); setApiTest(t => ({ ...t, anilist: "idle" })); }}
+                  onSave={() => saveSetting("anilist_api_key", settings.anilist_api_key)} saving={!!isSaving["anilist_api_key"]}
+                  extra={renderTestButton("anilist", settings.anilist_api_key, true)} />
                 <ApiKeyRow label="OpenSubtitles API Key" desc="OpenSubtitles.com — automatic subtitle search & download"
                   docsUrl="https://www.opensubtitles.com/consumers"
-                  value={settings.opensubtitles_api_key} onChange={v => setSettings(s => ({ ...s, opensubtitles_api_key: v }))}
-                  onSave={() => saveSetting("opensubtitles_api_key", settings.opensubtitles_api_key)} saving={!!isSaving["opensubtitles_api_key"]} />
+                  placeholder="Paste OpenSubtitles Consumer API Key…"
+                  tooltip="Use the 'API Key' (not your account password or token) generated after creating a Consumer App at opensubtitles.com/consumers. Sent via the Api-Key header."
+                  value={settings.opensubtitles_api_key}
+                  onChange={v => { setSettings(s => ({ ...s, opensubtitles_api_key: v })); setApiTest(t => ({ ...t, opensubtitles: "idle" })); }}
+                  onSave={() => saveSetting("opensubtitles_api_key", settings.opensubtitles_api_key)} saving={!!isSaving["opensubtitles_api_key"]}
+                  extra={renderTestButton("opensubtitles", settings.opensubtitles_api_key)} />
               </div>
             )}
 
@@ -456,14 +482,28 @@ export const Settings: React.FC = () => {
 };
 
 interface ApiKeyRowProps {
-  label: string; desc: string; docsUrl: string;
+  label: string; desc: string; docsUrl: string; tooltip: string; placeholder: string;
   value: string; onChange: (v: string) => void;
   onSave: () => void; saving: boolean; extra?: React.ReactNode;
 }
-const ApiKeyRow: React.FC<ApiKeyRowProps> = ({ label, desc, docsUrl, value, onChange, onSave, saving, extra }) => (
+const ApiKeyRow: React.FC<ApiKeyRowProps> = ({ label, desc, docsUrl, tooltip, placeholder, value, onChange, onSave, saving, extra }) => (
   <div className="space-y-1.5">
     <div className="flex items-center justify-between">
-      <p className="text-[10px] font-bold text-gray-300 uppercase tracking-wider">{label}</p>
+      <div className="flex items-center space-x-1.5">
+        <p className="text-[10px] font-bold text-gray-300 uppercase tracking-wider">{label}</p>
+        <div className="relative group inline-flex items-center">
+          <button
+            type="button"
+            aria-label={`Help for ${label}`}
+            className="text-gray-500 hover:text-accent focus:text-accent focus:outline-none transition-colors"
+          >
+            <HelpCircle size={12} />
+          </button>
+          <div className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-1.5 z-50 w-72 p-2.5 rounded-lg bg-gray-900 border border-accent/30 shadow-xl text-[10px] text-gray-300 leading-relaxed font-normal normal-case tracking-normal">
+            {tooltip}
+          </div>
+        </div>
+      </div>
       <button
         type="button"
         onClick={() => openUrl(docsUrl).catch(() => window.open(docsUrl, "_blank"))}
@@ -474,7 +514,7 @@ const ApiKeyRow: React.FC<ApiKeyRowProps> = ({ label, desc, docsUrl, value, onCh
     </div>
     <p className="text-[9px] text-gray-600 leading-relaxed">{desc}</p>
     <div className="flex items-center space-x-2">
-      <input type="password" value={value} onChange={e => onChange(e.target.value)} placeholder="Paste API key here…"
+      <input type="password" value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder}
         className="flex-1 bg-gray-950 border border-gray-800 rounded px-3 py-2 text-[11px] font-mono text-gray-300 focus:outline-none focus:border-accent/50 transition-colors" />
       {extra}
       <button onClick={onSave} disabled={saving}

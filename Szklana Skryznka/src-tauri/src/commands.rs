@@ -1274,6 +1274,122 @@ pub async fn set_setting(pool: DbState<'_>, key: String, value: String) -> Resul
 }
 
 #[tauri::command]
+pub async fn test_api_key(provider: String, api_key: String) -> Result<String, String> {
+    let key = api_key.trim();
+    let client = reqwest::Client::builder()
+        .user_agent("SzklanaSkryznka v0.8.0")
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    match provider.as_str() {
+        "tmdb" => {
+            if key.is_empty() {
+                return Err("TMDb API key is empty".to_string());
+            }
+            let is_v4 = key.len() > 45;
+            let req = if is_v4 {
+                client
+                    .get("https://api.themoviedb.org/3/configuration")
+                    .header("Authorization", format!("Bearer {}", key))
+            } else {
+                client
+                    .get("https://api.themoviedb.org/3/configuration")
+                    .query(&[("api_key", key)])
+            };
+            let res = req.send().await.map_err(|e| format!("Network error: {}", e))?;
+            if res.status().is_success() {
+                Ok(if is_v4 {
+                    "TMDb connected (v4 Read Access Token)".to_string()
+                } else {
+                    "TMDb connected (v3 API Key)".to_string()
+                })
+            } else {
+                Err(format!("TMDb rejected key (HTTP {})", res.status().as_u16()))
+            }
+        }
+        "omdb" => {
+            if key.is_empty() {
+                return Err("OMDb API key is empty".to_string());
+            }
+            let res = client
+                .get("https://www.omdbapi.com/")
+                .query(&[("apikey", key), ("i", "tt0111161")])
+                .send()
+                .await
+                .map_err(|e| format!("Network error: {}", e))?;
+            let status = res.status();
+            let body: serde_json::Value = res.json().await.unwrap_or_default();
+            if status.is_success() && body["Response"].as_str() == Some("True") {
+                Ok("OMDb API key valid".to_string())
+            } else {
+                let msg = body["Error"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                Err(format!("OMDb failed: {}", msg))
+            }
+        }
+        "anilist" => {
+            let (query, use_auth) = if key.is_empty() {
+                ("{ Media(id: 1, type: ANIME) { id } }", false)
+            } else {
+                ("{ Viewer { name } }", true)
+            };
+            let mut req = client
+                .post("https://graphql.anilist.co")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .json(&serde_json::json!({ "query": query }));
+            if use_auth {
+                req = req.header("Authorization", format!("Bearer {}", key));
+            }
+            let res = req.send().await.map_err(|e| format!("Network error: {}", e))?;
+            let status = res.status();
+            let body: serde_json::Value = res.json().await.unwrap_or_default();
+            if !status.is_success() || body.get("errors").is_some() {
+                let err_msg = body["errors"][0]["message"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                return Err(format!("AniList failed: {}", err_msg));
+            }
+            if use_auth {
+                if let Some(name) = body["data"]["Viewer"]["name"].as_str() {
+                    Ok(format!("AniList authenticated as {}", name))
+                } else {
+                    Err("AniList token invalid (no viewer returned)".to_string())
+                }
+            } else {
+                Ok("AniList public API reachable (no key required)".to_string())
+            }
+        }
+        "opensubtitles" => {
+            if key.is_empty() {
+                return Err("OpenSubtitles API key is empty".to_string());
+            }
+            let res = client
+                .get("https://api.opensubtitles.com/api/v1/subtitles")
+                .query(&[("query", "matrix"), ("languages", "en")])
+                .header("Api-Key", key)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("Network error: {}", e))?;
+            if res.status().is_success() {
+                Ok("OpenSubtitles API key valid".to_string())
+            } else {
+                Err(format!(
+                    "OpenSubtitles rejected key (HTTP {})",
+                    res.status().as_u16()
+                ))
+            }
+        }
+        _ => Err(format!("Unknown API provider: {}", provider)),
+    }
+}
+
+#[tauri::command]
 pub async fn purge_database(app: tauri::AppHandle, pool: DbState<'_>, target: String) -> Result<String, String> {
     let result = match target.as_str() {
         "library" => {

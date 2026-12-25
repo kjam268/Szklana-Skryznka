@@ -422,25 +422,38 @@ pub fn run() {
                 let recent_3_clone = recent_3.clone();
 
                 tauri::async_runtime::spawn(async move {
+                    let mut last_poster_sweep: Option<std::time::Instant> = None;
+                    let mut poster_cooldowns: std::collections::HashMap<String, std::time::Instant> = std::collections::HashMap::new();
+                    let mut last_api_fingerprint: (Option<String>, Option<String>) = (None, None);
+                    let mut failed_av1_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-                        // Check Connection Statuses (via OS Keychain with SQLite migration fallback)
+                        // Check Connection Statuses
                         let tmdb_key = secrets::get_secret(&worker_pool, "tmdb_api_key").await;
                         let anilist_key = secrets::get_secret(&worker_pool, "anilist_api_key").await;
                         let omdb_key = secrets::get_secret(&worker_pool, "omdb_api_key").await;
 
-                        let tmdb_status = if tmdb_key.is_some() && !tmdb_key.unwrap().trim().is_empty() {
+                        // If API keys changed (e.g. user just configured TMDb/OMDb), reset poster retry cooldowns
+                        let current_api_fingerprint = (tmdb_key.clone(), omdb_key.clone());
+                        if current_api_fingerprint != last_api_fingerprint {
+                            last_api_fingerprint = current_api_fingerprint;
+                            poster_cooldowns.clear();
+                            last_poster_sweep = None;
+                        }
+
+                        let tmdb_status = if tmdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
                             "TMDb: Connected ✓"
                         } else {
                             "TMDb: Not Configured ✗"
                         };
-                        let anilist_status = if anilist_key.is_some() && !anilist_key.unwrap().trim().is_empty() {
+                        let anilist_status = if anilist_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
                             "AniList: Connected ✓"
                         } else {
                             "AniList: Not Configured ✗"
                         };
-                        let omdb_status = if omdb_key.is_some() && !omdb_key.unwrap().trim().is_empty() {
+                        let omdb_status = if omdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
                             "OMDb: Connected ✓"
                         } else {
                             "OMDb: Not Configured ✗"
@@ -515,6 +528,320 @@ pub fn run() {
                             if val == "true" {
                                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                                 continue;
+                            }
+                        }
+
+                        // --- Stage 0 (Highest Priority): Fast concurrent online metadata re-check ---
+                        // Runs BEFORE Pass 1 & Pass 2 quality analysis so posters, synopses, ratings,
+                        // genres, and credits are populated first.
+                        let sweep_due = match last_poster_sweep {
+                            None => true,
+                            Some(last) => last.elapsed() >= std::time::Duration::from_secs(300),
+                        };
+
+                        if sweep_due {
+                            let cooldown_window = std::time::Duration::from_secs(6 * 3600);
+                            poster_cooldowns.retain(|_, ts| ts.elapsed() < cooldown_window);
+                            let has_omdb_key = omdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false);
+
+                            if let Ok(all_items) = sqlx::query(
+                                "SELECT mi.id, mi.title, mi.media_type, mi.year, mi.runtime, mi.rating, \
+                                        mi.synopsis, mi.poster_path, mi.backdrop_path, mi.rt_score, mi.imdb_score, mi.imdb_id, \
+                                        (SELECT COUNT(*) FROM media_genres mg WHERE mg.media_item_id = mi.id) AS genre_cnt, \
+                                        (SELECT COUNT(*) FROM media_directors md WHERE md.media_item_id = mi.id) AS dir_cnt, \
+                                        (SELECT COUNT(*) FROM media_actors ma WHERE ma.media_item_id = mi.id) AS act_cnt \
+                                 FROM media_items mi"
+                            )
+                            .fetch_all(&worker_pool)
+                            .await {
+                                use sqlx::Row;
+                                let all_candidates: Vec<_> = all_items
+                                    .into_iter()
+                                    .filter_map(|row| {
+                                        let id: String = row.get("id");
+                                        if poster_cooldowns.contains_key(&id) {
+                                            return None;
+                                        }
+                                        let poster_path: Option<String> = row.get("poster_path");
+                                        let synopsis: Option<String> = row.get("synopsis");
+                                        let imdb_score: Option<String> = row.get("imdb_score");
+                                        let genre_cnt: i64 = row.get("genre_cnt");
+                                        let dir_cnt: i64 = row.get("dir_cnt");
+                                        let act_cnt: i64 = row.get("act_cnt");
+
+                                        if !needs_metadata_backfill(
+                                            poster_path.as_deref(),
+                                            synopsis.as_deref(),
+                                            imdb_score.as_deref(),
+                                            genre_cnt,
+                                            dir_cnt,
+                                            act_cnt,
+                                            has_omdb_key,
+                                        ) {
+                                            return None;
+                                        }
+
+                                        let title: String = row.get("title");
+                                        let media_type: String = row.get("media_type");
+                                        let year: Option<i32> = row.get("year");
+                                        let runtime: Option<i32> = row.get("runtime");
+                                        let rating: Option<f64> = row.get("rating");
+                                        let backdrop_path: Option<String> = row.get("backdrop_path");
+                                        let rt_score: Option<String> = row.get("rt_score");
+                                        let imdb_id: Option<String> = row.get("imdb_id");
+                                        Some((
+                                            id, title, media_type, year, runtime, rating,
+                                            synopsis, poster_path, backdrop_path, rt_score, imdb_score, imdb_id,
+                                            genre_cnt, dir_cnt, act_cnt,
+                                        ))
+                                    })
+                                    .collect();
+
+                                let total_remaining = all_candidates.len();
+                                let batch_size = 40;
+                                let batch: Vec<_> = all_candidates.into_iter().take(batch_size).collect();
+
+                                if batch.is_empty() {
+                                    // Backlog completely cleared — proceed to quality analysis and wait 5 min before next routine check
+                                    last_poster_sweep = Some(std::time::Instant::now());
+                                } else {
+                                    let _ = status_item_clone.set_text(&format!("Refreshing metadata ({} remaining)...", total_remaining));
+
+                                    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+                                    let mut join_set = tokio::task::JoinSet::new();
+
+                                    for (
+                                        item_id, title, media_type, year, existing_runtime, existing_rating,
+                                        existing_synopsis, existing_poster, existing_backdrop, existing_rt, existing_imdb, existing_imdb_id,
+                                        genre_cnt, dir_cnt, act_cnt,
+                                    ) in batch {
+                                        let sem_clone = sem.clone();
+                                        let pool_clone = worker_pool.clone();
+                                        let handle_clone = worker_handle.clone();
+                                        let tmdb_clone = tmdb_key.clone();
+                                        let omdb_clone = omdb_key.clone();
+
+                                        join_set.spawn(async move {
+                                            let _permit = sem_clone.acquire_owned().await;
+                                            let mut online = scanner::fetch_online_metadata(
+                                                &title,
+                                                year,
+                                                &media_type,
+                                                tmdb_clone,
+                                                omdb_clone,
+                                            )
+                                            .await;
+
+                                            // Local reference catalog fallback for movies when online poster is missing
+                                            if online.poster_path.is_none() && media_type == "Movie" {
+                                                if let Ok(Some(ref_row)) = sqlx::query(
+                                                    "SELECT synopsis, rating, poster_path, director, cast_actors FROM all_movies WHERE title = $1 LIMIT 1"
+                                                )
+                                                .bind(&title)
+                                                .fetch_optional(&pool_clone)
+                                                .await {
+                                                    use sqlx::Row;
+                                                    let syn: String = ref_row.get("synopsis");
+                                                    let rat: f64 = ref_row.get("rating");
+                                                    let pp: Option<String> = ref_row.get("poster_path");
+                                                    let dir: String = ref_row.get("director");
+                                                    let cast: String = ref_row.get("cast_actors");
+                                                    if online.synopsis.trim().is_empty() { online.synopsis = syn; }
+                                                    if online.rating <= 0.0 { online.rating = rat; }
+                                                    online.poster_path = pp;
+                                                    if online.directors.is_empty() && !dir.is_empty() {
+                                                        online.directors = vec![dir];
+                                                    }
+                                                    if online.cast.is_empty() && !cast.is_empty() {
+                                                        online.cast = cast.split(", ").map(|s| s.to_string()).collect();
+                                                    }
+                                                }
+                                            }
+
+                                            let mut updated = false;
+
+                                            // Resolve poster only if currently missing/default/broken
+                                            let final_poster = if needs_poster_backfill(existing_poster.as_deref()) {
+                                                if let Some(ref remote_poster) = online.poster_path {
+                                                    let trimmed = remote_poster.trim();
+                                                    if !trimmed.is_empty() && trimmed != "N/A" && !trimmed.contains("no_poster") {
+                                                        let local = scanner::download_poster_locally(&handle_clone, trimmed).await;
+                                                        updated = true;
+                                                        Some(local.unwrap_or_else(|| trimmed.to_string()))
+                                                    } else {
+                                                        existing_poster.clone()
+                                                    }
+                                                } else {
+                                                    existing_poster.clone()
+                                                }
+                                            } else {
+                                                existing_poster.clone()
+                                            };
+
+                                            // Resolve backdrop if missing/empty
+                                            let final_backdrop = if existing_backdrop.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                                                if let Some(ref bd) = online.backdrop_path {
+                                                    if !bd.trim().is_empty() {
+                                                        updated = true;
+                                                        Some(bd.clone())
+                                                    } else { None }
+                                                } else { None }
+                                            } else {
+                                                existing_backdrop.clone()
+                                            };
+
+                                            // Resolve synopsis if missing/placeholder
+                                            let syn_missing = is_missing_synopsis(existing_synopsis.as_deref());
+                                            let final_synopsis = if syn_missing && !is_missing_synopsis(Some(&online.synopsis)) {
+                                                updated = true;
+                                                Some(online.synopsis.clone())
+                                            } else {
+                                                existing_synopsis.clone()
+                                            };
+
+                                            // Resolve rating if currently missing/zero
+                                            let final_rating = if existing_rating.unwrap_or(0.0) <= 0.0 && online.rating > 0.0 {
+                                                updated = true;
+                                                online.rating
+                                            } else {
+                                                existing_rating.unwrap_or(online.rating)
+                                            };
+
+                                            // Resolve runtime if currently 0/missing
+                                            let final_runtime = if existing_runtime.unwrap_or(0) <= 0 {
+                                                if let Some(rt) = online.runtime {
+                                                    if rt > 0 { updated = true; Some(rt) } else { existing_runtime }
+                                                } else { existing_runtime }
+                                            } else {
+                                                existing_runtime
+                                            };
+
+                                            // Resolve OMDb/IMDb/RT fields if currently missing/empty
+                                            let final_rt = if existing_rt.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                                                if online.rt_score.as_deref().map(str::trim).map(|s| !s.is_empty()).unwrap_or(false) {
+                                                    updated = true;
+                                                    online.rt_score.clone()
+                                                } else { existing_rt.clone() }
+                                            } else { existing_rt.clone() };
+
+                                            let final_imdb = if existing_imdb.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                                                if online.imdb_score.as_deref().map(str::trim).map(|s| !s.is_empty()).unwrap_or(false) {
+                                                    updated = true;
+                                                    online.imdb_score.clone()
+                                                } else { existing_imdb.clone() }
+                                            } else { existing_imdb.clone() };
+
+                                            let final_imdb_id = if existing_imdb_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                                                if online.imdb_id.as_deref().map(str::trim).map(|s| !s.is_empty()).unwrap_or(false) {
+                                                    updated = true;
+                                                    online.imdb_id.clone()
+                                                } else { existing_imdb_id.clone() }
+                                            } else { existing_imdb_id.clone() };
+
+                                            if updated {
+                                                let _ = sqlx::query(
+                                                    "UPDATE media_items SET poster_path = $1, backdrop_path = $2, synopsis = $3, \
+                                                     rating = $4, runtime = COALESCE($5, runtime), rt_score = $6, imdb_score = $7, \
+                                                     imdb_id = $8, updated_at = CURRENT_TIMESTAMP WHERE id = $9"
+                                                )
+                                                .bind(&final_poster)
+                                                .bind(&final_backdrop)
+                                                .bind(&final_synopsis)
+                                                .bind(final_rating)
+                                                .bind(final_runtime)
+                                                .bind(&final_rt)
+                                                .bind(&final_imdb)
+                                                .bind(&final_imdb_id)
+                                                .bind(&item_id)
+                                                .execute(&pool_clone)
+                                                .await;
+                                            }
+
+                                            // Backfill genres if missing
+                                            if genre_cnt == 0 && !online.genres.is_empty() {
+                                                for genre_name in &online.genres {
+                                                    let mut genre_id: Option<String> = sqlx::query_scalar("SELECT id FROM genres WHERE name = $1")
+                                                        .bind(genre_name).fetch_optional(&pool_clone).await.unwrap_or(None);
+                                                    if genre_id.is_none() {
+                                                        let new_id = format!("gen_{}", uuid::Uuid::new_v4());
+                                                        if sqlx::query("INSERT INTO genres (id, name) VALUES ($1, $2)")
+                                                            .bind(&new_id).bind(genre_name).execute(&pool_clone).await.is_ok() {
+                                                            genre_id = Some(new_id);
+                                                        }
+                                                    }
+                                                    if let Some(gid) = genre_id {
+                                                        let _ = sqlx::query("INSERT OR IGNORE INTO media_genres (media_item_id, genre_id) VALUES ($1, $2)")
+                                                            .bind(&item_id).bind(&gid).execute(&pool_clone).await;
+                                                        updated = true;
+                                                    }
+                                                }
+                                            }
+
+                                            // Backfill directors if missing
+                                            if dir_cnt == 0 && !online.directors.is_empty() {
+                                                for dir_name in &online.directors {
+                                                    let mut dir_id: Option<String> = sqlx::query_scalar("SELECT id FROM directors WHERE name = $1")
+                                                        .bind(dir_name).fetch_optional(&pool_clone).await.unwrap_or(None);
+                                                    if dir_id.is_none() {
+                                                        let new_id = format!("dir_{}", uuid::Uuid::new_v4());
+                                                        if sqlx::query("INSERT INTO directors (id, name) VALUES ($1, $2)")
+                                                            .bind(&new_id).bind(dir_name).execute(&pool_clone).await.is_ok() {
+                                                            dir_id = Some(new_id);
+                                                        }
+                                                    }
+                                                    if let Some(did) = dir_id {
+                                                        let _ = sqlx::query("INSERT OR IGNORE INTO media_directors (media_item_id, director_id) VALUES ($1, $2)")
+                                                            .bind(&item_id).bind(&did).execute(&pool_clone).await;
+                                                        updated = true;
+                                                    }
+                                                }
+                                            }
+
+                                            // Backfill actors if missing
+                                            if act_cnt == 0 && !online.cast.is_empty() {
+                                                for act_name in &online.cast {
+                                                    let mut act_id: Option<String> = sqlx::query_scalar("SELECT id FROM actors WHERE name = $1")
+                                                        .bind(act_name).fetch_optional(&pool_clone).await.unwrap_or(None);
+                                                    if act_id.is_none() {
+                                                        let new_id = format!("act_{}", uuid::Uuid::new_v4());
+                                                        if sqlx::query("INSERT INTO actors (id, name) VALUES ($1, $2)")
+                                                            .bind(&new_id).bind(act_name).execute(&pool_clone).await.is_ok() {
+                                                            act_id = Some(new_id);
+                                                        }
+                                                    }
+                                                    if let Some(aid) = act_id {
+                                                        let _ = sqlx::query("INSERT OR IGNORE INTO media_actors (media_item_id, actor_id) VALUES ($1, $2)")
+                                                            .bind(&item_id).bind(&aid).execute(&pool_clone).await;
+                                                        updated = true;
+                                                    }
+                                                }
+                                            }
+
+                                            (item_id, updated)
+                                        });
+                                    }
+
+                                    let mut updated_any = false;
+                                    while let Some(res) = join_set.join_next().await {
+                                        if let Ok((item_id, updated)) = res {
+                                            poster_cooldowns.insert(item_id, std::time::Instant::now());
+                                            if updated {
+                                                updated_any = true;
+                                            }
+                                        }
+                                    }
+
+                                    if updated_any {
+                                        let _ = worker_handle.emit("library-updated", ());
+                                    }
+
+                                    // If more items remain, immediately loop for the next metadata batch before any quality analysis
+                                    if total_remaining <= batch_size {
+                                        last_poster_sweep = Some(std::time::Instant::now());
+                                    } else {
+                                        continue;
+                                    }
+                                }
                             }
                         }
 
@@ -775,11 +1102,88 @@ pub fn run() {
                             let _ = status_item_clone.set_text("Szklana Skryznka: Idle");
                             let _ = progress_item_clone.set_text("");
                         } else {
-                            if let Some(tray) = worker_handle.tray_by_id("main-tray") {
-                                let _ = tray.set_tooltip(Some("Szklana Skryznka: Idle".to_string()));
+                            // --- Stage 3 (Idle): Automated legacy codec -> 10-bit AV1 conversion (tray-only) ---
+                            let live_hls_active = if let Some(transcoder) = worker_handle.try_state::<commands::TranscoderState>() {
+                                let mut proc_lock = transcoder.process.lock().await;
+                                if let Some(ref mut child) = *proc_lock {
+                                    child.try_wait().ok().flatten().is_none()
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+
+                            let mut converted_one = false;
+                            if !live_hls_active {
+                                if let Ok(legacy_rows) = sqlx::query(
+                                    "SELECT id, file_path, video_codec, audio_codec, duration FROM media_files \
+                                     WHERE video_codec IS NOT NULL AND video_codec != '' AND video_codec != 'Unknown' \
+                                     AND duration > 0"
+                                )
+                                .fetch_all(&worker_pool)
+                                .await {
+                                    use sqlx::Row;
+                                    let target_legacy = legacy_rows.into_iter().find_map(|row| {
+                                        let id: String = row.get("id");
+                                        if failed_av1_files.contains(&id) {
+                                            return None;
+                                        }
+                                        let vcodec: String = row.get("video_codec");
+                                        if !is_legacy_video_codec(&vcodec) {
+                                            return None;
+                                        }
+                                        let file_path: String = row.get("file_path");
+                                        if !std::path::Path::new(&file_path).exists() {
+                                            return None;
+                                        }
+                                        let acodec: String = row.try_get("audio_codec").unwrap_or_default();
+                                        let duration: i32 = row.get("duration");
+                                        Some((id, file_path, acodec, duration))
+                                    });
+
+                                    if let Some((file_id, file_path, audio_codec, duration_sec)) = target_legacy {
+                                        converted_one = true;
+                                        match convert_legacy_file_to_av1(
+                                            &worker_handle,
+                                            &worker_pool,
+                                            &file_id,
+                                            &file_path,
+                                            &audio_codec,
+                                            duration_sec,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(new_path)) => {
+                                                tracing::info!("Idle AV1 conversion succeeded: {} -> {}", file_path, new_path);
+                                                let _ = worker_handle.emit("library-updated", ());
+                                            }
+                                            Ok(None) => {
+                                                tracing::info!("Idle AV1 conversion yielded to higher-priority activity: {}", file_path);
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!("Idle AV1 conversion failed for {}: {}", file_path, err);
+                                                failed_av1_files.insert(file_id);
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            let _ = status_item_clone.set_text("Szklana Skryznka: Idle");
-                            let _ = progress_item_clone.set_text("");
+
+                            if !converted_one {
+                                if let Some(tray) = worker_handle.tray_by_id("main-tray") {
+                                    let _ = tray.set_tooltip(Some("Szklana Skryznka: Idle".to_string()));
+                                }
+                                let _ = status_item_clone.set_text("Szklana Skryznka: Idle");
+                                let _ = progress_item_clone.set_text("");
+                            } else {
+                                if let Some(tray) = worker_handle.tray_by_id("main-tray") {
+                                    let _ = tray.set_tooltip(Some("Szklana Skryznka: Idle".to_string()));
+                                }
+                                let _ = status_item_clone.set_text("Szklana Skryznka: Idle");
+                                let _ = progress_item_clone.set_text("");
+                                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            }
                         }
                     }
                 });
@@ -883,6 +1287,7 @@ pub fn run() {
             commands::get_schedule_entries,
             commands::get_setting,
             commands::set_setting,
+            commands::test_api_key,
             commands::purge_database,
             commands::get_smart_suggestions,
             commands::refresh_item_metadata,
@@ -1025,4 +1430,431 @@ async fn evaluate_visual_quality<R: tauri::Runtime>(
 
     let visual_score = (sharpness_score * 0.6) + (blockiness_score * 0.4);
     Some(visual_score)
+}
+
+/// Returns true when a media item has no poster, uses the default placeholder,
+/// or points to a local poster file that no longer exists on disk.
+fn needs_poster_backfill(poster_path: Option<&str>) -> bool {
+    match poster_path.map(str::trim) {
+        None | Some("") | Some("N/A") => true,
+        Some(p) if p.contains("no_poster") => true,
+        Some(p) if p.starts_with("http://") || p.starts_with("https://") => false,
+        Some(p) => !std::path::Path::new(p).exists(),
+    }
+}
+
+fn is_missing_synopsis(synopsis: Option<&str>) -> bool {
+    match synopsis.map(str::trim) {
+        None | Some("") | Some("N/A") => true,
+        Some(s) if s.to_lowercase().contains("no synopsis available") => true,
+        _ => false,
+    }
+}
+
+/// Returns true when an item is missing any key online metadata (poster, synopsis,
+/// genres, credits, or IMDb score when OMDb is configured).
+fn needs_metadata_backfill(
+    poster_path: Option<&str>,
+    synopsis: Option<&str>,
+    imdb_score: Option<&str>,
+    genre_cnt: i64,
+    dir_cnt: i64,
+    act_cnt: i64,
+    has_omdb_key: bool,
+) -> bool {
+    if needs_poster_backfill(poster_path) || is_missing_synopsis(synopsis) {
+        return true;
+    }
+    if genre_cnt == 0 || (dir_cnt == 0 && act_cnt == 0) {
+        return true;
+    }
+    if has_omdb_key && imdb_score.map(str::trim).unwrap_or("").is_empty() {
+        return true;
+    }
+    false
+}
+
+/// Returns true only for obsolete/legacy video codecs that benefit from
+/// automated idle conversion to 10-bit AV1. Never touches AV1, HEVC, H.264, or VP9.
+fn is_legacy_video_codec(video_codec: &str) -> bool {
+    let c = video_codec.trim().to_lowercase();
+    if c.is_empty()
+        || c == "unknown"
+        || c.contains("av1")
+        || c.contains("hevc")
+        || c.contains("h265")
+        || c.contains("h.265")
+        || c.contains("h264")
+        || c.contains("h.264")
+        || c.contains("avc")
+        || c.contains("vp9")
+    {
+        return false;
+    }
+    const LEGACY_TOKENS: &[&str] = &[
+        "mpeg1", "mpeg2", "mpeg4", "msmpeg", "xvid", "divx", "wmv", "vc1",
+        "flv", "vp6", "vp7", "theora", "h263", "cinepak", "mjpeg", "rv40",
+    ];
+    LEGACY_TOKENS.iter().any(|tok| c.contains(tok))
+}
+
+fn should_copy_audio_for_av1(audio_codec: &str) -> bool {
+    let a = audio_codec.trim().to_lowercase();
+    const KEEP_AUDIO: &[&str] = &["aac", "opus", "flac", "eac3", "ac3", "dts", "truehd", "alac"];
+    KEEP_AUDIO.iter().any(|tok| a.contains(tok))
+}
+
+fn format_eta(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}s", seconds)
+    }
+}
+
+/// Converts a single legacy-codec media file to 10-bit SVT-AV1 (MKV) during idle time,
+/// emitting `"av1-progress"` events for the menu bar tray only.
+/// Returns:
+/// - `Ok(Some(new_path))` when conversion + ffprobe verification + DB swap succeeded.
+/// - `Ok(None)` when conversion yielded early (live playback started, scans paused, or scan active).
+/// - `Err(msg)` when encoding or verification failed.
+async fn convert_legacy_file_to_av1(
+    app: &tauri::AppHandle,
+    pool: &sqlx::SqlitePool,
+    file_id: &str,
+    src_path_str: &str,
+    audio_codec: &str,
+    duration_sec: i32,
+) -> Result<Option<String>, String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let src_path = std::path::Path::new(src_path_str);
+    let parent = src_path
+        .parent()
+        .ok_or_else(|| "Source file has no parent directory".to_string())?;
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Invalid source filename".to_string())?;
+
+    let tmp_path = parent.join(format!("{}.av1.tmp.mkv", stem));
+    let mut final_path = parent.join(format!("{}.mkv", stem));
+    // If another distinct file already exists at `<stem>.mkv` (not the source itself), avoid clobbering it
+    if final_path != src_path && final_path.exists() {
+        final_path = parent.join(format!("{}.av1.mkv", stem));
+    }
+
+    let ffmpeg = crate::media_engine::find_ffmpeg();
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        src_path_str,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-map",
+        "0:s?",
+        "-c:v",
+        "libsvtav1",
+        "-pix_fmt",
+        "yuv420p10le",
+        "-crf",
+        "28",
+        "-preset",
+        "6",
+        "-svtav1-params",
+        "lp=2",
+        "-threads",
+        "2",
+    ]);
+
+    if should_copy_audio_for_av1(audio_codec) {
+        cmd.args(["-c:a", "copy"]);
+    } else {
+        cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+
+    cmd.args([
+        "-c:s",
+        "copy",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        tmp_path.to_str().ok_or_else(|| "Non-UTF8 temp path".to_string())?,
+    ]);
+
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ffmpeg for AV1 conversion: {}", e))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture ffmpeg progress stdout".to_string())?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    let total_us = (duration_sec.max(1) as f64) * 1_000_000.0;
+    let started_at = std::time::Instant::now();
+    let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let mut last_yield_check = std::time::Instant::now();
+
+    let _ = app.emit(
+        "av1-progress",
+        serde_json::json!({
+            "file_path": src_path_str,
+            "status": "encoding",
+            "progress": 0u32,
+            "eta_str": "Calculating..."
+        }),
+    );
+
+    let mut yielded = false;
+    while let Ok(Some(line)) = reader.next_line().await {
+        if let Some(raw_us) = line.strip_prefix("out_time_us=") {
+            if let Ok(out_us) = raw_us.trim().parse::<f64>() {
+                if out_us >= 0.0 && last_emit.elapsed() >= std::time::Duration::from_secs(1) {
+                    last_emit = std::time::Instant::now();
+                    let frac = (out_us / total_us).clamp(0.0, 0.99);
+                    let pct = (frac * 100.0).round() as u32;
+                    let elapsed = started_at.elapsed().as_secs_f64();
+                    let eta_str = if frac > 0.01 && elapsed > 2.0 {
+                        let rem = ((elapsed / frac) - elapsed).max(0.0) as u64;
+                        format_eta(rem)
+                    } else {
+                        "Calculating...".to_string()
+                    };
+
+                    let _ = app.emit(
+                        "av1-progress",
+                        serde_json::json!({
+                            "file_path": src_path_str,
+                            "status": "encoding",
+                            "progress": pct,
+                            "eta_str": eta_str
+                        }),
+                    );
+                }
+            }
+        }
+
+        // Periodically check if higher-priority work (live broadcast, pause, or library scan) started
+        if last_yield_check.elapsed() >= std::time::Duration::from_secs(2) {
+            last_yield_check = std::time::Instant::now();
+            let paused = sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = 'pause_background_scans'")
+                .fetch_optional(pool)
+                .await
+                .unwrap_or(None)
+                .unwrap_or_default()
+                == "true";
+            let scanning = sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = 'scan_in_progress'")
+                .fetch_optional(pool)
+                .await
+                .unwrap_or(None)
+                .unwrap_or_default()
+                == "true";
+            let live_hls = if let Some(transcoder) = app.try_state::<commands::TranscoderState>() {
+                let mut proc_lock = transcoder.process.lock().await;
+                if let Some(ref mut c) = *proc_lock {
+                    c.try_wait().ok().flatten().is_none()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if paused || scanning || live_hls {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                yielded = true;
+                break;
+            }
+        }
+    }
+
+    if yielded {
+        return Ok(None);
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("ffmpeg wait error: {}", e))?;
+
+    if !status.success() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!("ffmpeg exited with status {}", status));
+    }
+
+    // Verify output file exists, is non-empty, and probes cleanly as AV1 with valid duration
+    let tmp_meta = tokio::fs::metadata(&tmp_path)
+        .await
+        .map_err(|e| format!("Output file missing: {}", e))?;
+    if tmp_meta.len() < 10_000 {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err("Converted AV1 file is unexpectedly tiny".to_string());
+    }
+
+    let probed = scanner::extract_metadata(&tmp_path).await;
+    if !probed.video_codec.to_lowercase().contains("av1") || probed.duration <= 0 {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!(
+            "Verification failed (codec={}, duration={})",
+            probed.video_codec, probed.duration
+        ));
+    }
+
+    // Atomic replacement: if replacing same path (<stem>.mkv), rename overwrites cleanly on Unix
+    if final_path == src_path {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = tokio::fs::remove_file(src_path).await;
+        }
+        tokio::fs::rename(&tmp_path, &final_path)
+            .await
+            .map_err(|e| format!("Failed to replace original file: {}", e))?;
+    } else {
+        tokio::fs::rename(&tmp_path, &final_path)
+            .await
+            .map_err(|e| format!("Failed to finalize AV1 file: {}", e))?;
+        let _ = tokio::fs::remove_file(src_path).await;
+    }
+
+    let final_path_str = final_path.to_string_lossy().to_string();
+    let new_size = tmp_meta.len() as i64;
+    let new_score = scanner::calculate_quality_score_from_meta(&final_path_str, &probed, None, None);
+
+    let _ = sqlx::query(
+        "UPDATE media_files SET file_path = $1, file_size = $2, duration = $3, resolution = $4, \
+         video_codec = $5, audio_codec = $6, video_bitrate = $7, frame_rate = $8, audio_channels = $9, \
+         audio_language = $10, audio_tracks = $11, embedded_subtitles = $12, color_space = $13, \
+         color_transfer = $14, color_primaries = $15, video_profile = $16, video_level = $17, \
+         audio_sample_rate = $18, quality_score = $19, quality_score_done = 0, vmaf_score = NULL, \
+         ebur128_loudness = NULL WHERE id = $20"
+    )
+    .bind(&final_path_str)
+    .bind(new_size)
+    .bind(probed.duration)
+    .bind(&probed.resolution)
+    .bind(&probed.video_codec)
+    .bind(&probed.audio_codec)
+    .bind(probed.video_bitrate)
+    .bind(probed.frame_rate)
+    .bind(probed.audio_channels)
+    .bind(&probed.audio_language)
+    .bind(&probed.audio_tracks)
+    .bind(&probed.embedded_subtitles)
+    .bind(&probed.color_space)
+    .bind(&probed.color_transfer)
+    .bind(&probed.color_primaries)
+    .bind(&probed.video_profile)
+    .bind(probed.video_level)
+    .bind(&probed.audio_sample_rate)
+    .bind(new_score)
+    .bind(file_id)
+    .execute(pool)
+    .await;
+
+    // Clear old analysis job so Pass 2 re-verifies the new AV1 file
+    let _ = sqlx::query("DELETE FROM analysis_jobs WHERE media_file_id = $1")
+        .bind(file_id)
+        .execute(pool)
+        .await;
+
+    let _ = app.emit(
+        "av1-progress",
+        serde_json::json!({
+            "file_path": final_path_str,
+            "status": "completed",
+            "progress": 100u32,
+            "eta_str": "Done"
+        }),
+    );
+
+    Ok(Some(final_path_str))
+}
+
+#[cfg(test)]
+mod poster_backfill_tests {
+    use super::{
+        format_eta, is_legacy_video_codec, needs_metadata_backfill, needs_poster_backfill,
+        should_copy_audio_for_av1,
+    };
+
+    #[test]
+    fn detects_missing_default_and_broken_posters() {
+        assert!(needs_poster_backfill(None));
+        assert!(needs_poster_backfill(Some("")));
+        assert!(needs_poster_backfill(Some("   ")));
+        assert!(needs_poster_backfill(Some("N/A")));
+        assert!(needs_poster_backfill(Some("/no_poster42.png")));
+        assert!(needs_poster_backfill(Some("/nonexistent/path/to/poster_99999.jpg")));
+        assert!(!needs_poster_backfill(Some("https://image.tmdb.org/t/p/w500/abc.jpg")));
+    }
+
+    #[test]
+    fn detects_missing_online_metadata_fields() {
+        let valid_poster = Some("https://image.tmdb.org/t/p/w500/abc.jpg");
+        let valid_syn = Some("A gripping sci-fi thriller.");
+        // Fully populated item needs no backfill
+        assert!(!needs_metadata_backfill(valid_poster, valid_syn, Some("8.5"), 2, 1, 5, true));
+        // Missing synopsis triggers backfill even with a valid poster
+        assert!(needs_metadata_backfill(valid_poster, None, Some("8.5"), 2, 1, 5, true));
+        assert!(needs_metadata_backfill(valid_poster, Some("No synopsis available."), Some("8.5"), 2, 1, 5, true));
+        // Missing genres or credits triggers backfill
+        assert!(needs_metadata_backfill(valid_poster, valid_syn, Some("8.5"), 0, 1, 5, true));
+        assert!(needs_metadata_backfill(valid_poster, valid_syn, Some("8.5"), 2, 0, 0, true));
+        // Missing IMDb score triggers backfill only when OMDb is configured
+        assert!(needs_metadata_backfill(valid_poster, valid_syn, None, 2, 1, 5, true));
+        assert!(!needs_metadata_backfill(valid_poster, valid_syn, None, 2, 1, 5, false));
+    }
+
+    #[test]
+    fn identifies_only_legacy_video_codecs_for_av1_conversion() {
+        assert!(is_legacy_video_codec("mpeg4"));
+        assert!(is_legacy_video_codec("mpeg2video"));
+        assert!(is_legacy_video_codec("msmpeg4v3"));
+        assert!(is_legacy_video_codec("xvid"));
+        assert!(is_legacy_video_codec("divx"));
+        assert!(is_legacy_video_codec("wmv3"));
+        assert!(is_legacy_video_codec("flv1"));
+
+        assert!(!is_legacy_video_codec("av1"));
+        assert!(!is_legacy_video_codec("hevc"));
+        assert!(!is_legacy_video_codec("h265"));
+        assert!(!is_legacy_video_codec("h264"));
+        assert!(!is_legacy_video_codec("vp9"));
+        assert!(!is_legacy_video_codec("Unknown"));
+        assert!(!is_legacy_video_codec(""));
+    }
+
+    #[test]
+    fn audio_copy_and_eta_formatting_behave_correctly() {
+        assert!(should_copy_audio_for_av1("aac"));
+        assert!(should_copy_audio_for_av1("eac3"));
+        assert!(should_copy_audio_for_av1("flac"));
+        assert!(!should_copy_audio_for_av1("mp2"));
+        assert!(!should_copy_audio_for_av1("wmav2"));
+        assert_eq!(format_eta(42), "42s");
+        assert_eq!(format_eta(125), "2m 05s");
+        assert_eq!(format_eta(3725), "1h 02m");
+    }
 }
