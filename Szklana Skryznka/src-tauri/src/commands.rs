@@ -1277,7 +1277,7 @@ pub async fn set_setting(pool: DbState<'_>, key: String, value: String) -> Resul
 pub async fn test_api_key(provider: String, api_key: String) -> Result<String, String> {
     let key = api_key.trim();
     let client = reqwest::Client::builder()
-        .user_agent("SzklanaSkryznka v0.8.0")
+        .user_agent(concat!("SzklanaSkryznka v", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;

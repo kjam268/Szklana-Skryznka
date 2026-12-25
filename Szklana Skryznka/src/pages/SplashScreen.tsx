@@ -48,7 +48,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete }) => {
             SZKLANA SKRYZNKA
           </div>
           <div className="text-xs uppercase tracking-widest text-gray-500">
-            TV Station Playout OS v0.8.0
+            TV Station Playout OS v{__APP_VERSION__}
           </div>
         </div>
 

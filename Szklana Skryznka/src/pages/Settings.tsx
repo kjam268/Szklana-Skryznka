@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -44,6 +45,11 @@ export const Settings: React.FC = () => {
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
   const [updateProgress, setUpdateProgress] = useState(0);
   const [updateError, setUpdateError] = useState("");
+  const [appVersion, setAppVersion] = useState<string>(__APP_VERSION__);
+
+  useEffect(() => {
+    getVersion().then(setAppVersion).catch(() => {});
+  }, []);
 
   const handleCheckForUpdates = async () => {
     setUpdateState("checking");
@@ -400,7 +406,7 @@ export const Settings: React.FC = () => {
             {activeTab === "about" && (
               <div className="max-w-xl space-y-4">
                 <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
-                  {[["Application","Szklana Skryznka"],["Version","v0.8.0"],["Framework","Tauri 2 · Rust · React"],
+                  {[["Application","Szklana Skryznka"],["Version",`v${appVersion} (${__GIT_SHA__})`],["Framework","Tauri 2 · Rust · React"],
                     ["Database","SQLite (sqlx)"],["Streaming","FFmpeg HLS + WebKit Playout"],
                     ["Subtitles","OpenSubtitles.org API"],["Metadata","TMDb · OMDb · AniList"]].map(([label, value]) => (
                     <div key={label} className="flex items-center justify-between text-[10px]">
@@ -429,7 +435,7 @@ export const Settings: React.FC = () => {
                   {updateState === "up-to-date" && (
                     <div className="text-[10px] text-emerald-400 flex items-center space-x-1.5 pt-1">
                       <Check size={11} />
-                      <span>You are running the latest version (v0.8.0).</span>
+                      <span>You are running the latest version (v{appVersion}).</span>
                     </div>
                   )}
 
