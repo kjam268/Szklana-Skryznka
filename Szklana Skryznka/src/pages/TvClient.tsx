@@ -325,11 +325,12 @@ export const TvClient: React.FC = () => {
       try {
         const status = await invoke<HlsStatus>("get_hls_status");
         if (status.is_streaming && status.current_file) {
-          // Stream already running (by OnAir or a previous auto-start) — just attach
-          if (status.current_file !== hlsFileRef.current) {
-            hlsFileRef.current = status.current_file;
+          // Stream already running (by OnAir or a previous auto-start) — detect file OR restart changes
+          const streamSig = `${status.current_file}|${status.playout_start_sec.toFixed(1)}`;
+          if (streamSig !== hlsFileRef.current) {
+            hlsFileRef.current = streamSig;
             hlsPlayoutStartRef.current = status.playout_start_sec;
-            setHlsSrc(status.hls_url);
+            setHlsSrc(`${status.hls_url}?t=${Date.now()}`);
           }
         } else {
           // No stream running — auto-start if we have an active non-audio file
@@ -347,7 +348,7 @@ export const TvClient: React.FC = () => {
               });
               // Fetch updated status to get the real hls_url
               const newStatus = await invoke<HlsStatus>("get_hls_status");
-              hlsFileRef.current = newStatus.current_file;
+              hlsFileRef.current = `${newStatus.current_file}|${newStatus.playout_start_sec.toFixed(1)}`;
               hlsPlayoutStartRef.current = newStatus.playout_start_sec;
               setHlsSrc(`${newStatus.hls_url}?t=${Date.now()}`);
             } catch (err) {
@@ -469,7 +470,11 @@ export const TvClient: React.FC = () => {
                 v.play().catch(err => console.warn("TV Client HLS canplay error:", err));
               }}
               onError={(e) => {
-                console.warn("TV Client HLS video error:", (e.target as HTMLVideoElement).error);
+                console.warn("TV Client HLS video error — reattaching:", (e.target as HTMLVideoElement).error);
+                setTimeout(() => {
+                  hlsFileRef.current = null;
+                  setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}`);
+                }, 1500);
               }}
             />
           ) : (

@@ -2168,43 +2168,33 @@ pub async fn start_transcode(
     }
     std::fs::create_dir_all(&hls_dir).map_err(|e| e.to_string())?;
 
-    // 4. Resolve bundled ffmpeg binary (inherits our app's TCC grants — can access ~/Movies)
+    // 4. Resolve bundled ffmpeg binary (cross-platform: macOS arm64/x64, Windows, Homebrew/PATH)
     let ffmpeg_bin: std::path::PathBuf = {
-        // Build a list of candidate paths to check in order
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        let bundled_name = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "binaries/ffmpeg-aarch64-apple-darwin"
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            "binaries/ffmpeg-x86_64-apple-darwin"
+        } else if cfg!(target_os = "windows") {
+            "binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
+        } else {
+            "binaries/ffmpeg"
+        };
 
-        // Candidate 1: Tauri resource dir (production .app bundle)
         if let Ok(res_dir) = app_handle.path().resource_dir() {
-            candidates.push(res_dir.join("binaries/ffmpeg-aarch64-apple-darwin"));
+            candidates.push(res_dir.join(bundled_name));
         }
-
-        // Candidate 2: src-tauri/binaries/ relative to the running executable (dev mode)
-        // Dev binary lives at: src-tauri/target/debug/szklana-skryznka
-        // So binaries/ is at:  src-tauri/binaries/ffmpeg-aarch64-apple-darwin
         if let Ok(exe) = std::env::current_exe() {
-            // Go up: debug/ -> target/ -> src-tauri/ -> binaries/
             if let Some(src_tauri) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-                candidates.push(src_tauri.join("binaries/ffmpeg-aarch64-apple-darwin"));
+                candidates.push(src_tauri.join(bundled_name));
             }
         }
+        candidates.push(std::path::PathBuf::from(crate::media_engine::find_ffmpeg()));
 
-        // Candidate 3: Homebrew & system locations
-        for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
-            candidates.push(std::path::PathBuf::from(p));
-        }
-
-        let found = candidates.iter().find(|p| p.exists()).cloned();
-        match found {
-            Some(p) => {
-                info!("start_transcode: using ffmpeg at: {}", p.display());
-                p
-            }
-            None => {
-                // Last resort: let the shell find it
-                info!("start_transcode: ffmpeg not found in any candidate path, trying PATH");
-                std::path::PathBuf::from("ffmpeg")
-            }
-        }
+        candidates
+            .into_iter()
+            .find(|p| p.exists())
+            .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"))
     };
 
     info!("start_transcode: ffmpeg binary path: {} (exists={})", ffmpeg_bin.display(), ffmpeg_bin.exists());
@@ -2227,12 +2217,14 @@ pub async fn start_transcode(
     let segment_path_pattern = hls_dir.join("stream-%05d.ts").to_string_lossy().to_string();
     let m3u8_path_str = m3u8_path.to_string_lossy().to_string();
 
-    // 6. Build ffmpeg args — -ss BEFORE -i for fast keyframe seek
-    //    Global -threads applies to demuxer/decoder; libx264 is separately capped via -x264-params
+    // 6. Build ffmpeg args — -re paces encoding to 1.0x real-time broadcast speed so all 3
+    //    clients (OnAir, TV Client, Web/LAN Player) stay locked to the live EPG clock and ffmpeg
+    //    does not race to EOF and exit early. -ss BEFORE -i gives instant keyframe seeking.
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-nostdin".into(),
-        "-threads".into(), "4".into(),   // demuxer/decoder thread cap
+        "-threads".into(), "4".into(),
+        "-re".into(),
         "-ss".into(), format!("{:.3}", start_time_sec),
         "-i".into(), file_path.clone(),
     ];
@@ -2252,6 +2244,9 @@ pub async fn start_transcode(
                 "-c:v".into(), "libx264".into(),
                 "-preset".into(), "veryfast".into(),
                 "-b:v".into(), "1500k".into(),
+                "-g".into(), "48".into(),
+                "-keyint_min".into(), "48".into(),
+                "-sc_threshold".into(), "0".into(),
                 "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
                 "-vf".into(), "scale=-2:720".into(),
             ]);
@@ -2261,6 +2256,9 @@ pub async fn start_transcode(
                 "-c:v".into(), "libx264".into(),
                 "-preset".into(), "veryfast".into(),
                 "-b:v".into(), "6000k".into(),
+                "-g".into(), "48".into(),
+                "-keyint_min".into(), "48".into(),
+                "-sc_threshold".into(), "0".into(),
                 "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
             ]);
             if is_4k {
@@ -2273,6 +2271,9 @@ pub async fn start_transcode(
                 "-c:v".into(), "libx264".into(),
                 "-preset".into(), "veryfast".into(),
                 "-b:v".into(), if is_4k { "4000k".into() } else { "3000k".into() },
+                "-g".into(), "48".into(),
+                "-keyint_min".into(), "48".into(),
+                "-sc_threshold".into(), "0".into(),
                 "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
             ]);
             if is_4k {
@@ -2286,12 +2287,12 @@ pub async fn start_transcode(
         "-ac".into(), "2".into(),
         "-ar".into(), "44100".into(),
         "-f".into(), "hls".into(),
-        "-hls_time".into(), "4".into(),
-        "-hls_list_size".into(), "20".into(),
-        // independent_segments: allows hls.js to start decoding from any segment
-        // No delete_segments: keeps segments on disk so the browser player can fetch them
-        // without a race condition between FFmpeg deleting and Chrome downloading.
-        "-hls_flags".into(), "split_by_time+independent_segments".into(),
+        "-hls_time".into(), "2".into(),
+        "-hls_list_size".into(), "15".into(),
+        "-hls_delete_threshold".into(), "10".into(),
+        // temp_file: atomic stream.m3u8 rename prevents partial reads across concurrent clients
+        // delete_segments + delete_threshold: bounds disk usage while keeping 10 extra segments for slow LAN clients
+        "-hls_flags".into(), "split_by_time+independent_segments+delete_segments+temp_file".into(),
         "-hls_segment_filename".into(), segment_path_pattern,
         m3u8_path_str,
     ]);
@@ -2384,11 +2385,9 @@ pub async fn start_transcode(
         let now_info: Option<NowPlayingInfo> = match get_playout_state(&pool, &active_ch, Utc::now()).await {
             Ok(ps) => {
                 if let Some(active) = &ps.active_entry {
-                    // Build a poster URL: if the poster_path is an absolute filesystem path,
-                    // map it via convertFileSrc equivalent — the browser can't access it directly.
-                    // We serve it as /api/poster?path=... from the HLS server.
+                    // Relative poster URL so LAN devices (phones/tablets/TVs) resolve it against the host IP
                     let poster_url = active.poster_path.as_ref().map(|p| {
-                        format!("http://127.0.0.1:8098/api/poster?path={}", urlencoding_simple(p))
+                        format!("/api/poster?path={}", urlencoding_simple(p))
                     });
                     let next_title = ps.next_entry.as_ref().map(|n| n.item_title.clone());
                     let next_year  = ps.next_entry.as_ref().and_then(|n| n.year);
@@ -3031,16 +3030,15 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
       setDebug(d.type + ' / ' + d.details);
 
       if (d.type === Hls.ErrorTypes.NETWORK_ERROR) {
-        // Stream not ready yet — keep retrying with backoff
+        // Stream not ready yet or restarting for next program — reset playing flag and reconnect
+        playing = false;
         retryCount++;
-        const delay = Math.min(1500 * retryCount, 8000);
+        const delay = Math.min(1200 * retryCount, 5000);
         const secs  = (delay / 1000).toFixed(1);
-        setState('waiting', `Stream not detected — retrying in ${secs}s (attempt ${retryCount}).`);
+        setState('waiting', `Reconnecting to live stream in ${secs}s (attempt ${retryCount})...`);
+        clearTimeout(retryTimer);
         retryTimer = setTimeout(() => {
-          if (!playing) {
-            // Reinitialise fully so hls.js reloads the manifest from scratch
-            initPlayer();
-          }
+          initPlayer();
         }, delay);
       } else if (d.type === Hls.ErrorTypes.MEDIA_ERROR && retryCount < 4) {
         // Try built-in media recovery first
@@ -3049,6 +3047,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
         hls.recoverMediaError();
       } else {
         // Fatal non-recoverable: bad codec, DRM, etc.
+        playing = false;
         setState('error', 'A fatal media error occurred. If you are using the Passthrough quality preset, try switching to Standard — some codecs (H.265, AV1) are not supported in all browsers.');
       }
     });
@@ -3109,7 +3108,13 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
       const r = await fetch(API, { cache: 'no-store' });
       if (!r.ok) return;
       const d = await r.json();
+      const streamChanged = nowPlaying && d.started_at && nowPlaying.started_at && d.started_at !== nowPlaying.started_at;
       nowPlaying = d;
+      if (streamChanged) {
+        // Program or audio track restarted on backend — seamlessly reattach player to new stream
+        retryCount = 0;
+        initPlayer();
+      }
 
       // Title
       document.getElementById('ov-title').textContent = d.title || '—';

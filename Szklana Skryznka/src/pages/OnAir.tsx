@@ -141,17 +141,6 @@ export const OnAir: React.FC = () => {
     return "/no_poster42.png";
   };
 
-  // Check if file is natively playable without transcode on macOS WebKit
-  const isWebCompatible = activeEntry?.file_path
-    ? (activeEntry.file_path.toLowerCase().endsWith(".mp4") ||
-       activeEntry.file_path.toLowerCase().endsWith(".m4v") ||
-       activeEntry.file_path.toLowerCase().endsWith(".mov") ||
-       activeEntry.file_path.toLowerCase().endsWith(".mp3") ||
-       activeEntry.file_path.toLowerCase().endsWith(".aac") ||
-       activeEntry.file_path.toLowerCase().endsWith(".wav") ||
-       activeEntry.file_path.toLowerCase().endsWith(".m4a"))
-    : false;
-
   const isAudioOnly = activeEntry?.file_path
     ? (activeEntry.file_path.toLowerCase().endsWith(".mp3") ||
        activeEntry.file_path.toLowerCase().endsWith(".aac") ||
@@ -159,6 +148,10 @@ export const OnAir: React.FC = () => {
        activeEntry.file_path.toLowerCase().endsWith(".flac") ||
        activeEntry.file_path.toLowerCase().endsWith(".m4a"))
     : false;
+
+  // All video files share the single synchronized real-time HLS broadcast bus so OnAir Monitor,
+  // TV Client Window, and Web/LAN Player stay locked together without fighting over stop_transcode.
+  const isWebCompatible = isAudioOnly;
 
   // Load channels on mount
   useEffect(() => {
@@ -518,32 +511,36 @@ export const OnAir: React.FC = () => {
   // continue running from the same HLS stream.
   useEffect(() => {
     const activeFilePath = playoutState?.active_entry?.file_path;
+    const activeEntryId = playoutState?.active_entry?.id;
+    const currentChId = activeChannelId || channels[0]?.id || "chan_default";
+    const streamKey = activeFilePath ? `${currentChId}|${activeEntryId || ""}|${activeFilePath}` : null;
     const shouldUseHls = (!isWebCompatible || directVideoFailed) && !isAudioOnly;
 
     if (activeFilePath && shouldUseHls) {
-      // Same file still running — don't restart
-      if (currentPlayingFileRef.current === activeFilePath && hlsSrc) {
+      // Same channel + schedule entry + file still running — don't restart
+      if (currentPlayingFileRef.current === streamKey && hlsSrc) {
         return;
       }
-      currentPlayingFileRef.current = activeFilePath;
+      currentPlayingFileRef.current = streamKey;
       const targetSec = playoutState?.playout_position_ms ? playoutState.playout_position_ms / 1000 : 0;
-      const currentChId = activeChannelId || channels[0]?.id || "chan_default";
       hlsPlayoutStartRef.current = targetSec;
       invoke<string>("start_transcode", {
         filePath: activeFilePath,
         startTimeSec: targetSec,
         audioTrackIndex: null,
         channelId: currentChId,
+        forceRestart: true,
       })
       .then(() => {
         setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}`);
       })
       .catch((err) => {
         console.warn("Transcoder launch failed:", err);
+        currentPlayingFileRef.current = null;
         setHlsSrc("");
       });
     } else if (activeFilePath && !shouldUseHls) {
-      // Direct playout for web-compatible files — stop any running transcode
+      // Audio-only direct playout — stop any running video transcode
       currentPlayingFileRef.current = null;
       invoke("stop_transcode").catch(() => {});
       setHlsSrc("");
@@ -555,7 +552,7 @@ export const OnAir: React.FC = () => {
     }
     // NOTE: monitorActive is intentionally NOT in the dep array here.
     // Pausing the monitor does not affect the shared transcode.
-  }, [playoutState?.active_entry?.file_path, isWebCompatible, directVideoFailed, isAudioOnly]);
+  }, [playoutState?.active_entry?.id, playoutState?.active_entry?.file_path, activeChannelId, isWebCompatible, directVideoFailed, isAudioOnly]);
 
   // Keep monitorActiveRef in sync so event handlers always see the current value
   useEffect(() => { monitorActiveRef.current = monitorActive; }, [monitorActive]);
@@ -820,12 +817,25 @@ export const OnAir: React.FC = () => {
                         playsInline
                         crossOrigin="anonymous"
                         onCanPlay={(e) => {
+                          const v = e.target as HTMLVideoElement;
+                          // Jump to live edge when connecting or resuming from standby
+                          if (v.seekable.length > 0 && Math.abs(v.seekable.end(0) - v.currentTime) > 6) {
+                            v.currentTime = v.seekable.end(0);
+                          }
                           // Only auto-play if the monitor is active — prevents
                           // audio restarting when a new EPG item loads while
                           // the monitor is paused.
                           if (monitorActiveRef.current) {
-                            (e.target as HTMLVideoElement).play().catch((err) => console.warn("HLS play error:", err));
+                            v.play().catch((err) => console.warn("HLS play error:", err));
                           }
+                        }}
+                        onError={() => {
+                          // Stream may have restarted on backend — seamlessly reattach after brief backoff
+                          setTimeout(() => {
+                            if (currentPlayingFileRef.current) {
+                              setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}`);
+                            }
+                          }, 1500);
                         }}
                       />
                     ) : (
