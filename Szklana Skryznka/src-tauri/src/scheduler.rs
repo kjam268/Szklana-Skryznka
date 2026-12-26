@@ -357,7 +357,7 @@ pub async fn generate_auto_schedule(
             } else {
                 // No candidate fit, step forward 1 minute to avoid infinite loops if database lacks matching contents
                 warn!("No scheduling candidate found for gap at {}. Advancing 1 minute.", t);
-                t = t + Duration::minutes(1);
+                t += Duration::minutes(1);
             }
         }
     }

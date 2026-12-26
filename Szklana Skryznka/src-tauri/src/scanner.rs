@@ -636,16 +636,14 @@ pub struct ScannedSubtitle {
 /// Recursively find files in a directory matching specific extensions
 pub fn walk_dir(dir: &Path, extensions: &[&str], files: &mut Vec<PathBuf>) {
     if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries {
-            if let Ok(entry) = entry {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk_dir(&path, extensions, files);
-                } else if path.is_file() {
-                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                        if extensions.contains(&ext.to_lowercase().as_str()) {
-                            files.push(path);
-                        }
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk_dir(&path, extensions, files);
+            } else if path.is_file() {
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    if extensions.contains(&ext.to_lowercase().as_str()) {
+                        files.push(path);
                     }
                 }
             }
@@ -929,7 +927,7 @@ fn clean_filename(filename: &str) -> (String, Option<i32>) {
     }
     
     let mut title = filename[..split_index].to_string();
-    title = title.replace('.', " ").replace('_', " ");
+    title = title.replace(['.', '_'], " ");
     
     let mut cleaned_title = String::new();
     let chars: Vec<char> = title.chars().collect();
@@ -960,7 +958,7 @@ fn clean_tv_filename(filename: &str) -> Option<(String, String, String)> {
         let idx_end = mat.end();
 
         let mut show_name = filename[..idx_start].to_string();
-        show_name = show_name.replace('.', " ").replace('_', " ");
+        show_name = show_name.replace(['.', '_'], " ");
         show_name = regex::Regex::new(r"\s+").unwrap().replace_all(&show_name, " ").trim().to_string();
 
         let mut ep_raw = filename[idx_end..].to_string();
@@ -973,7 +971,7 @@ fn clean_tv_filename(filename: &str) -> Option<(String, String, String)> {
         
         let re_brackets = regex::Regex::new(r"\[[^\]]*\]|\([^\)]*\)").unwrap();
         ep_raw = re_brackets.replace_all(&ep_raw, "").into_owned();
-        ep_raw = ep_raw.replace('.', " ").replace('_', " ");
+        ep_raw = ep_raw.replace(['.', '_'], " ");
 
         let tags_to_remove = [
             "1080p", "720p", "4k", "2160p", "bluray", "h264", "h265", "x264", "x265",
@@ -985,9 +983,7 @@ fn clean_tv_filename(filename: &str) -> Option<(String, String, String)> {
         }
 
         let mut cleaned_ep = String::new();
-        let chars: Vec<char> = ep_raw.chars().collect();
-        for i in 0..chars.len() {
-            let c = chars[i];
+        for c in ep_raw.chars() {
             if c.is_alphanumeric() || c.is_whitespace() || c == '\'' || c == '-' {
                 cleaned_ep.push(c);
             }
@@ -1414,11 +1410,10 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
             continue;
         }
 
-        let clean_a = title_a.to_lowercase().replace('\'', "").replace(':', "").replace('.', "").replace('-', " ");
+        let clean_a = title_a.to_lowercase().replace(['\'', ':', '.'], "").replace('-', " ");
         let words_a: Vec<&str> = clean_a.split_whitespace().collect();
 
-        for j in (i + 1)..all_items.len() {
-            let (id_b, title_b, year_b) = &all_items[j];
+        for (id_b, title_b, year_b) in all_items.iter().skip(i + 1) {
             if merged_ids.contains(id_b) {
                 continue;
             }
@@ -1429,7 +1424,7 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
                 _ => continue,
             }
 
-            let clean_b = title_b.to_lowercase().replace('\'', "").replace(':', "").replace('.', "").replace('-', " ");
+            let clean_b = title_b.to_lowercase().replace(['\'', ':', '.'], "").replace('-', " ");
             let words_b: Vec<&str> = clean_b.split_whitespace().collect();
 
             // Only merge if normalized titles are identical or share at least 2 words and one is a full word-subset
@@ -1448,7 +1443,7 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
 
             if is_match {
                 info!("Title Similarity Deduplication: Merging {} and {}", title_a, title_b);
-                if let Ok(_) = merge_duplicate_item_ids(pool, vec![id_a.clone(), id_b.clone()]).await {
+                if merge_duplicate_item_ids(pool, vec![id_a.clone(), id_b.clone()]).await.is_ok() {
                     merged_ids.insert(id_b.clone());
                 }
             }
@@ -1456,10 +1451,10 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
     }
 
     // 5. Run standard deduplicate pass
-    let _ = deduplicate_database(pool).await?;
+    deduplicate_database(pool).await?;
 
     // 6. Run content checksum-based deduplicate pass
-    let _ = run_checksum_deduplication(pool).await?;
+    run_checksum_deduplication(pool).await?;
 
     Ok(())
 }
@@ -1868,9 +1863,9 @@ pub async fn scan_directory(
 
                     if sub_exists.is_none() {
                         let sub_id = format!("sub_{}", uuid::Uuid::new_v4());
-                        let language = if sub_stem.ends_with(".en") || name_lower_has_lang(&sub_stem, "english") {
+                        let language = if sub_stem.ends_with(".en") || name_lower_has_lang(sub_stem, "english") {
                             "en".to_string()
-                        } else if sub_stem.ends_with(".fr") || name_lower_has_lang(&sub_stem, "french") {
+                        } else if sub_stem.ends_with(".fr") || name_lower_has_lang(sub_stem, "french") {
                             "fr".to_string()
                         } else {
                             "en".to_string()
@@ -1929,18 +1924,16 @@ pub async fn check_and_clean_tags(pool: &sqlx::SqlitePool, media_item_id: &str) 
     let mut tags_to_remove = Vec::new();
 
     // Rule: Add "Shorts" if duration is between 1 second and 30 minutes (1800 seconds)
-    if duration > 0 && duration < 1800 {
-        if !current_tags.contains(&"Shorts".to_string()) {
+    if duration > 0 && duration < 1800
+        && !current_tags.contains(&"Shorts".to_string()) {
             tags_to_add.push("Shorts".to_string());
         }
-    }
 
     // Rule: If shorter than 30 minutes (1800s) (is a "Short"), it CANNOT be a "Movie". Always remove the "Movie" tag.
-    if duration > 0 && duration < 1800 {
-        if current_tags.contains(&"Movie".to_string()) {
+    if duration > 0 && duration < 1800
+        && current_tags.contains(&"Movie".to_string()) {
             tags_to_remove.push("Movie".to_string());
         }
-    }
 
     // Apply removals
     for tag_name in &tags_to_remove {

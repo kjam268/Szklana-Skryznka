@@ -309,12 +309,11 @@ pub fn run() {
                             for path in &current_paths {
                                 if !watched_paths.contains(path) {
                                     let std_path = std::path::Path::new(path);
-                                    if std_path.exists() {
-                                        if let Ok(_) = watcher.watch(std_path, RecursiveMode::Recursive) {
+                                    if std_path.exists()
+                                        && watcher.watch(std_path, RecursiveMode::Recursive).is_ok() {
                                             watched_paths.insert(path.clone());
                                             println!("FS Watcher: Watching new path: {}", path);
                                         }
-                                    }
                                 }
                             }
 
@@ -605,7 +604,7 @@ pub fn run() {
                                     // Backlog completely cleared — proceed to quality analysis and wait 5 min before next routine check
                                     last_poster_sweep = Some(std::time::Instant::now());
                                 } else {
-                                    let _ = status_item_clone.set_text(&format!("Refreshing metadata ({} remaining)...", total_remaining));
+                                    let _ = status_item_clone.set_text(format!("Refreshing metadata ({} remaining)...", total_remaining));
 
                                     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
                                     let mut join_set = tokio::task::JoinSet::new();
@@ -889,7 +888,7 @@ pub fn run() {
                                         .unwrap_or(&file_path);
 
                                     tracing::info!("Background worker processing Phase 1 (ffprobe metadata) for: {}", file_path);
-                                    let _ = status_item_clone.set_text(&format!("Phase 1: Analyzing {}", filename));
+                                    let _ = status_item_clone.set_text(format!("Phase 1: Analyzing {}", filename));
 
                                     // Extract metadata
                                     let path = std::path::Path::new(&file_path);
@@ -1041,7 +1040,7 @@ pub fn run() {
 
                             // Calculate real content checksum in the background
                             let path_buf = std::path::Path::new(&file_path);
-                            let real_checksum = scanner::calculate_real_checksum(&path_buf).unwrap_or_else(|_| "".to_string());
+                            let real_checksum = scanner::calculate_real_checksum(path_buf).unwrap_or_else(|_| "".to_string());
 
                             // Write final score, set quality_score_done = 1, and update all database fields to align with the new telemetry
                             let _ = sqlx::query(
@@ -1352,6 +1351,7 @@ pub struct AnalysisProgressPayload {
     pub stage: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_visual_quality<R: tauri::Runtime>(
     job_id: &str,
     media_file_id: &str,

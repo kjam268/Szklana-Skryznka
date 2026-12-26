@@ -457,10 +457,10 @@ pub async fn save_media(pool: DbState<'_>, details: MediaItemDetails) -> Result<
     }
 
     // Run automated tag cleaning rules (Shorts / Movie / Animation duration validations)
-    let _ = crate::scanner::check_and_clean_tags(&*pool, &details.item.id).await;
+    let _ = crate::scanner::check_and_clean_tags(&pool, &details.item.id).await;
  
     // Run second-layer database deduplication after saving to instantly merge any matching IMDb IDs!
-    if let Err(e) = crate::scanner::run_second_layer_deduplication(&*pool).await {
+    if let Err(e) = crate::scanner::run_second_layer_deduplication(&pool).await {
         tracing::warn!("Post-save second-layer deduplication failed: {}", e);
     }
 
@@ -1737,7 +1737,7 @@ pub async fn refresh_item_metadata(app: tauri::AppHandle, pool: DbState<'_>, ite
     }
 
     // Run automated tag cleaning rules (Shorts / Movie / Animation duration validations)
-    let _ = crate::scanner::check_and_clean_tags(&*pool, &item_id).await;
+    let _ = crate::scanner::check_and_clean_tags(&pool, &item_id).await;
 
     Ok("Metadata successfully refreshed from online API".to_string())
 }
@@ -1829,7 +1829,7 @@ pub async fn search_opensubtitles(pool: DbState<'_>, item_id: String) -> Result<
     
     // If no API Key is configured, return realistic mocks based on the film title!
     if key_val.is_empty() {
-        let clean_title = item.title.replace(':', " ").replace('.', " ");
+        let clean_title = item.title.replace([':', '.'], " ");
         return Ok(vec![
             OpenSubtitlesResult {
                 id: "mock_sub_1".to_string(),
@@ -3218,7 +3218,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                         qs.split('&').find_map(|kv| {
                             let mut parts = kv.splitn(2, '=');
                             if parts.next() == Some("path") {
-                                parts.next().map(|v| percent_decode_simple(v))
+                                parts.next().map(percent_decode_simple)
                             } else {
                                 None
                             }
@@ -3343,8 +3343,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                 }
 
                 // Endpoint 1: Direct Local Media File Proxy with safe HTTP Byte-Range support
-                if raw_path.starts_with("/media_file?path=") {
-                    let target_encoded = &raw_path["/media_file?path=".len()..];
+                if let Some(target_encoded) = raw_path.strip_prefix("/media_file?path=") {
                     let target_path = url_decode(target_encoded);
                     let ext = target_path.rsplit('.').next().unwrap_or("").to_lowercase();
                     let allowed_media_ext = matches!(
@@ -3530,6 +3529,7 @@ pub async fn extract_media_thumbnail(path: String, timestamp: f64) -> Result<Str
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn add_to_suggestion_watchlist(
     pool: DbState<'_>,
     all_movie_id: String,
@@ -3893,7 +3893,7 @@ pub async fn add_watchlist_item_to_schedule(
     Ok(format!(
         "Scheduled '{}' at {}",
         title,
-        slot_start.format("%a %d %b at %H:%M").to_string()
+        slot_start.format("%a %d %b at %H:%M")
     ))
 }
 
