@@ -345,6 +345,56 @@ export const Settings: React.FC = () => {
                       </button>
                     </div>
 
+                    <div className="pt-3 border-t border-gray-800/80 space-y-2">
+                      <label htmlFor="theme-selector-dropdown" className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider">
+                        ACTIVE THEME SELECTOR (PREVIEW &amp; TUNE)
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <select
+                          id="theme-selector-dropdown"
+                          value={mode}
+                          onChange={(e) => handleSeasonalThemeModeChange(e.target.value)}
+                          className="flex-1 bg-gray-950 border border-gray-700 hover:border-accent/50 focus:border-accent rounded px-3 py-2 text-[11px] font-mono text-gray-200 focus:outline-none transition-colors"
+                        >
+                          <optgroup label="Mode">
+                            <option value="auto">🗓️ Auto (Calendar — Random on Overlaps)</option>
+                            <option value="off">🖥️ Normal Studio Theme (Hide Seasonal Themes)</option>
+                          </optgroup>
+                          <optgroup label="All 21 Celebrations">
+                            {SEASONAL_THEMES.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.emoji} {t.name} — {t.region} ({t.dateLabel})
+                              </option>
+                            ))}
+                          </optgroup>
+                        </select>
+                        <button
+                          type="button"
+                          title="Previous celebration theme"
+                          onClick={() => {
+                            const idx = SEASONAL_THEMES.findIndex((t) => t.id === mode);
+                            const nextIdx = idx <= 0 ? SEASONAL_THEMES.length - 1 : idx - 1;
+                            handleSeasonalThemeModeChange(SEASONAL_THEMES[nextIdx].id);
+                          }}
+                          className="px-2.5 py-2 rounded bg-gray-900 border border-gray-700 hover:border-accent/50 text-[10px] font-bold text-gray-300 hover:text-accent transition-colors"
+                        >
+                          ◀
+                        </button>
+                        <button
+                          type="button"
+                          title="Next celebration theme"
+                          onClick={() => {
+                            const idx = SEASONAL_THEMES.findIndex((t) => t.id === mode);
+                            const nextIdx = idx < 0 || idx >= SEASONAL_THEMES.length - 1 ? 0 : idx + 1;
+                            handleSeasonalThemeModeChange(SEASONAL_THEMES[nextIdx].id);
+                          }}
+                          className="px-2.5 py-2 rounded bg-gray-900 border border-gray-700 hover:border-accent/50 text-[10px] font-bold text-gray-300 hover:text-accent transition-colors"
+                        >
+                          ▶
+                        </button>
+                      </div>
+                    </div>
+
                     <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-800/80 text-[10px]">
                       <button
                         type="button"
