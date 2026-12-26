@@ -45,10 +45,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Install Tauri Linux system libraries
+      - name: Install Tauri Linux system libraries & FFmpeg sidecar
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev pkg-config ffmpeg
+          mkdir -p binaries
+          cp "$(which ffmpeg)" binaries/ffmpeg-x86_64-unknown-linux-gnu
+          chmod +x binaries/ffmpeg-x86_64-unknown-linux-gnu
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
