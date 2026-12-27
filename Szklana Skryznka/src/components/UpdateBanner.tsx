@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { Download, RefreshCw, Sparkles, X, CheckCircle2 } from "lucide-react";
@@ -14,6 +15,8 @@ export const UpdateBanner: React.FC = () => {
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
+        const offline = await invoke<string | null>("get_setting", { key: "offline_mode" }).catch(() => null);
+        if (cancelled || offline === "true") return;
         const result = await check();
         if (!cancelled && result) {
           setUpdate(result);

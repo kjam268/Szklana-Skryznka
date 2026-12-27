@@ -101,10 +101,27 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
     }
   };
 
-  // Check API connectivity once on mount (instead of burning OMDb daily quota on every tab switch)
+  // Check API connectivity once on mount (skipped completely in Offline / Air-Gapped Mode)
   useEffect(() => {
-    checkConnection();
-    checkOmdbConnection();
+    let cancelled = false;
+    const syncConnectivity = async () => {
+      const offline = await invoke<string | null>("get_setting", { key: "offline_mode" }).catch(() => null);
+      if (cancelled) return;
+      if (offline === "true") {
+        setTmdbStatus("none");
+        setOmdbStatus("none");
+        return;
+      }
+      checkConnection();
+      checkOmdbConnection();
+    };
+    syncConnectivity();
+    const onOfflineChange = () => { syncConnectivity(); };
+    window.addEventListener("offline-mode-changed", onOfflineChange);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("offline-mode-changed", onOfflineChange);
+    };
   }, []);
 
   const menuItems = [

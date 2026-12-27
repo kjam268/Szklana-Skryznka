@@ -1649,9 +1649,15 @@ pub async fn scan_directory(
         warn!("Database de-duplication failed: {}", e);
     }
 
-    // 1. Check if TMDb and OMDb API keys are set (OS Keychain with SQLite fallback)
-    let api_key = crate::secrets::get_secret(pool, "tmdb_api_key").await;
-    let omdb_key = crate::secrets::get_secret(pool, "omdb_api_key").await;
+    // 1. Check offline_mode and API keys (OS Keychain with SQLite fallback)
+    let offline_mode = sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = 'offline_mode'")
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None)
+        .unwrap_or_default()
+        == "true";
+    let api_key = if offline_mode { None } else { crate::secrets::get_secret(pool, "tmdb_api_key").await };
+    let omdb_key = if offline_mode { None } else { crate::secrets::get_secret(pool, "omdb_api_key").await };
 
     // 2. Single-pass directory walk collecting both videos and subtitles keyed by parent directory (O(V + S))
     let video_extensions = ["mp4", "mkv", "avi", "mov", "webm"];
@@ -1760,8 +1766,24 @@ pub async fn scan_directory(
         let item_id_val = if let Some(existing_item_id) = item_id {
             existing_item_id
         } else {
-            // Fetch metadata online (TMDb / Fallback maps)
-            let mut online = fetch_online_metadata(&title, year, &media_type, api_key.clone(), omdb_key.clone()).await;
+            // Fetch metadata online unless Offline / Air-Gapped Mode is enabled
+            let mut online = if offline_mode {
+                OnlineMetadata {
+                    synopsis: String::new(),
+                    rating: 0.0,
+                    poster_path: None,
+                    backdrop_path: None,
+                    directors: Vec::new(),
+                    cast: Vec::new(),
+                    genres: Vec::new(),
+                    runtime: None,
+                    rt_score: None,
+                    imdb_score: None,
+                    imdb_id: None,
+                }
+            } else {
+                fetch_online_metadata(&title, year, &media_type, api_key.clone(), omdb_key.clone()).await
+            };
 
             // Local reference database fallback if TMDb did not return a poster
             if online.poster_path.is_none() && media_type == "Movie" {

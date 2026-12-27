@@ -575,10 +575,20 @@ pub fn run() {
                             }
                         }
 
+                        // Check if Offline / Air-Gapped Mode is enabled (disables all outbound internet traffic)
+                        let offline_mode = sqlx::query_scalar::<_, String>(
+                            "SELECT value FROM settings WHERE key = 'offline_mode'"
+                        )
+                        .fetch_optional(&worker_pool)
+                        .await
+                        .unwrap_or(None)
+                        .unwrap_or_default()
+                            == "true";
+
                         // --- Stage 0 (Highest Priority): Fast concurrent online metadata re-check ---
                         // Runs BEFORE Pass 1 & Pass 2 quality analysis so posters, synopses, ratings,
-                        // genres, and credits are populated first.
-                        let sweep_due = match last_poster_sweep {
+                        // genres, and credits are populated first. Skipped completely in Offline Mode.
+                        let sweep_due = !offline_mode && match last_poster_sweep {
                             None => true,
                             Some(last) => last.elapsed() >= std::time::Duration::from_secs(300),
                         };
@@ -1232,7 +1242,7 @@ pub fn run() {
                             let quota_paused = sub_quota_backoff_until
                                 .map(|until| std::time::Instant::now() < until)
                                 .unwrap_or(false);
-                            if !converted_one && !live_hls_active && !quota_paused {
+                            if !offline_mode && !converted_one && !live_hls_active && !quota_paused {
                                 let os_key = crate::secrets::get_secret(&worker_pool, "opensubtitles_api_key")
                                     .await
                                     .unwrap_or_default();
@@ -1486,7 +1496,9 @@ pub fn run() {
             // Phase 3: Genre Heatmap
             commands::get_genre_heatmap,
             // Seasonal Theme Native Icons (Tray + Alt-Tab + macOS Dock/Cmd+Tab)
-            commands::set_app_theme_icon
+            commands::set_app_theme_icon,
+            // Offline / Air-Gapped Mode artwork cacher
+            commands::cache_all_remote_artwork
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

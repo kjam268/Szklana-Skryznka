@@ -7,7 +7,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import {
   Settings2, Key, Radio, BookOpen, Info, Check, X,
   RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle, Palette, EyeOff, Sparkles, Film, Tv,
-  Keyboard, FolderPlus, RotateCcw
+  Keyboard, FolderPlus, RotateCcw, WifiOff, HardDriveDownload
 } from "lucide-react";
 import { useNotificationStore, useLibraryStore, useChannelStore } from "../store";
 import {
@@ -51,6 +51,7 @@ interface AppSettings {
   sub_color: SubtitleColor;
   sub_bg_enabled: string;
   app_language: AppLanguage;
+  offline_mode: string;
 }
 const QUALITY_PRESETS = [
   { id: "low",          label: "Low",         desc: "720p · 1.5 Mbps — best for weak hardware" },
@@ -72,6 +73,7 @@ export const Settings: React.FC = () => {
     sub_color: DEFAULT_SUBTITLE_STYLE.color,
     sub_bg_enabled: "true",
     app_language: "en",
+    offline_mode: "false",
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState<Record<string, boolean>>({});
@@ -83,6 +85,7 @@ export const Settings: React.FC = () => {
   });
   const [watchedPaths, setWatchedPaths] = useState<string[]>([]);
   const [isScanningPaths, setIsScanningPaths] = useState(false);
+  const [isCachingArtwork, setIsCachingArtwork] = useState(false);
   const keyBindings = useKeyBindings();
   const [capturingAction, setCapturingAction] = useState<KeyBindingAction | null>(null);
   const [isPurging, setIsPurging] = useState(false);
@@ -198,6 +201,7 @@ export const Settings: React.FC = () => {
         sub_color: parsedSub.color,
         sub_bg_enabled: parsedSub.bgEnabled ? "true" : "false",
         app_language: normalizeAppLanguage(all["app_language"]),
+        offline_mode: all["offline_mode"] === "true" ? "true" : "false",
       });
       setWatchedPaths(paths);
     } catch (e) { console.error("Settings load failed:", e); }
@@ -242,6 +246,34 @@ export const Settings: React.FC = () => {
          : state === "fail" ? <X size={10} className="text-rose-400" /> : "TEST"}
       </button>
     );
+  };
+
+  const handleToggleOfflineMode = async () => {
+    const next = settings.offline_mode === "true" ? "false" : "true";
+    await saveSetting("offline_mode", next);
+    window.dispatchEvent(new CustomEvent("offline-mode-changed", { detail: next === "true" }));
+  };
+
+  const handleCacheAllArtwork = async () => {
+    if (isCachingArtwork) return;
+    setIsCachingArtwork(true);
+    try {
+      const res = await invoke<{ cached_posters: number; cached_backdrops: number; failed: number }>("cache_all_remote_artwork");
+      const total = (res.cached_posters || 0) + (res.cached_backdrops || 0);
+      if (total > 0) {
+        showToast(
+          `Cached ${res.cached_posters} poster(s) & ${res.cached_backdrops} backdrop(s) locally${res.failed > 0 ? ` (${res.failed} unavailable)` : ""}`,
+          "success"
+        );
+        useLibraryStore.getState().fetchItems(true);
+      } else {
+        showToast("All library posters & backdrops are already cached locally!", "info");
+      }
+    } catch (e) {
+      showToast(`Artwork caching failed: ${e}`, "error");
+    } finally {
+      setIsCachingArtwork(false);
+    }
   };
 
   const removePath = async (path: string) => {
@@ -765,6 +797,53 @@ export const Settings: React.FC = () => {
 
             {activeTab === "library" && (
               <div className="space-y-6 max-w-2xl">
+                {/* Offline / Air-Gapped Mode + Local Artwork Cacher */}
+                <div className={`rounded-lg border p-4 space-y-3 transition-colors ${
+                  settings.offline_mode === "true"
+                    ? "bg-emerald-950/25 border-emerald-700/50"
+                    : "bg-gray-900/60 border-gray-800"
+                }`}>
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-start space-x-2.5">
+                      <WifiOff size={15} className={settings.offline_mode === "true" ? "text-emerald-400 shrink-0 mt-0.5" : "text-gray-400 shrink-0 mt-0.5"} />
+                      <div>
+                        <div className="text-[10px] font-bold tracking-wider uppercase text-gray-200">
+                          OFFLINE / AIR-GAPPED MODE
+                        </div>
+                        <p className="text-[10px] text-gray-400 mt-0.5 leading-relaxed">
+                          Stops all outbound internet traffic (auto-updater, TMDb/OMDb/AniList/OpenSubtitles pings &amp; background backfills) once your library is established.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleToggleOfflineMode}
+                      className={`shrink-0 px-3 py-1.5 rounded border text-[10px] font-bold transition-all ${
+                        settings.offline_mode === "true"
+                          ? "bg-emerald-500/20 border-emerald-500/60 text-emerald-300"
+                          : "bg-gray-950 border-gray-700 text-gray-400 hover:text-gray-200"
+                      }`}
+                    >
+                      {settings.offline_mode === "true" ? "● OFFLINE ENABLED" : "ONLINE (NORMAL)"}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between pt-2 border-t border-gray-800/80 gap-3">
+                    <span className="text-[9px] text-gray-500">
+                      Before going offline, cache any remaining remote posters &amp; backdrops to local disk.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCacheAllArtwork}
+                      disabled={isCachingArtwork || settings.offline_mode === "true"}
+                      title={settings.offline_mode === "true" ? "Disable Offline Mode temporarily to download remote artwork" : "Download all remote poster & backdrop URLs to local disk"}
+                      className="shrink-0 flex items-center space-x-1.5 px-3 py-1.5 rounded border border-accent/40 bg-accent/10 hover:bg-accent/20 text-accent text-[10px] font-bold transition-colors disabled:opacity-40"
+                    >
+                      <HardDriveDownload size={12} className={isCachingArtwork ? "animate-bounce" : ""} />
+                      <span>{isCachingArtwork ? "CACHING ARTWORK…" : "CACHE ALL ARTWORK LOCALLY"}</span>
+                    </button>
+                  </div>
+                </div>
+
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <div>

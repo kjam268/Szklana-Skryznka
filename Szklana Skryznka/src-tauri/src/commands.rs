@@ -5681,6 +5681,79 @@ pub async fn set_app_theme_icon(
     Ok(())
 }
 
+/// Downloads all remaining remote (`http://` / `https://` / TMDb `/...`) posters and backdrops
+/// in `media_items` into `app_data_dir/posters/` so the library is 100% self-contained for Offline Mode.
+#[tauri::command]
+pub async fn cache_all_remote_artwork(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    pool: DbState<'_>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let rows = sqlx::query(
+        "SELECT id, poster_path, backdrop_path FROM media_items \
+         WHERE (poster_path IS NOT NULL AND poster_path != '' AND (poster_path LIKE 'http%' OR poster_path LIKE '/%')) \
+            OR (backdrop_path IS NOT NULL AND backdrop_path != '' AND (backdrop_path LIKE 'http%' OR backdrop_path LIKE '/%'))"
+    )
+    .fetch_all(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut cached_posters: usize = 0;
+    let mut cached_backdrops: usize = 0;
+    let mut failed: usize = 0;
+
+    for row in rows {
+        let id: String = row.try_get("id").unwrap_or_default();
+        let poster: Option<String> = row.try_get("poster_path").unwrap_or(None);
+        let backdrop: Option<String> = row.try_get("backdrop_path").unwrap_or(None);
+
+        if let Some(ref p) = poster {
+            let needs_download = (p.starts_with("http://") || p.starts_with("https://"))
+                || (p.starts_with('/') && !std::path::Path::new(p).exists());
+            if needs_download {
+                if let Some(local) = crate::scanner::download_poster_locally(&app, p).await {
+                    let _ = sqlx::query("UPDATE media_items SET poster_path = $1 WHERE id = $2")
+                        .bind(&local)
+                        .bind(&id)
+                        .execute(&*pool)
+                        .await;
+                    cached_posters += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+        }
+
+        if let Some(ref b) = backdrop {
+            let needs_download = (b.starts_with("http://") || b.starts_with("https://"))
+                || (b.starts_with('/') && !std::path::Path::new(b).exists());
+            if needs_download {
+                if let Some(local) = crate::scanner::download_poster_locally(&app, b).await {
+                    let _ = sqlx::query("UPDATE media_items SET backdrop_path = $1 WHERE id = $2")
+                        .bind(&local)
+                        .bind(&id)
+                        .execute(&*pool)
+                        .await;
+                    cached_backdrops += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+        }
+    }
+
+    if cached_posters > 0 || cached_backdrops > 0 {
+        let _ = app.emit("library-updated", ());
+    }
+
+    Ok(serde_json::json!({
+        "cached_posters": cached_posters,
+        "cached_backdrops": cached_backdrops,
+        "failed": failed
+    }))
+}
+
 #[cfg(test)]
 mod wp02_tests {
     use super::*;
