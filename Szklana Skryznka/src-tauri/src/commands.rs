@@ -679,9 +679,66 @@ fn is_text_subtitle_codec(codec: &str) -> bool {
     )
 }
 
+/// Per-cache-key singleflight locks preventing duplicate concurrent FFmpeg MKV subtitle extractions.
+fn subtitle_extract_locks() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn resolve_subtitle_cache_dir() -> std::path::PathBuf {
+    let base = player_app_handle()
+        .lock()
+        .ok()
+        .and_then(|h| h.as_ref().and_then(|app| app.path().app_data_dir().ok()))
+        .unwrap_or_else(std::env::temp_dir);
+    let cache_dir = base.join("sub_cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    cache_dir
+}
+
+/// Evicts oldest cached subtitle files if cache exceeds 200 files or 50 MB.
+fn prune_subtitle_cache_dir(cache_dir: &std::path::Path) {
+    const MAX_FILES: usize = 200;
+    const MAX_BYTES: u64 = 50 * 1024 * 1024;
+    let Ok(entries) = std::fs::read_dir(cache_dir) else { return; };
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(len);
+                files.push((p, len, mtime));
+            }
+        }
+    }
+    if files.len() <= MAX_FILES && total_bytes <= MAX_BYTES {
+        return;
+    }
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut count = files.len();
+    for (p, len, _) in files {
+        if count <= MAX_FILES && total_bytes <= MAX_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            count = count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
 /// Extracts an embedded text subtitle stream (`0:s:<idx>`) from an MKV/MP4 container
-/// using FFmpeg with a 45s timeout (needed for multi-GB BluRay MKVs) and caches the
-/// result on disk so repeat reads across OnAir, TvClient, and Web Player are instant.
+/// using FFmpeg with a 45s timeout (needed for multi-GB BluRay MKVs), singleflight
+/// deduplication, and private bounded disk caching so repeat reads across OnAir,
+/// TvClient, and Web Player are instant.
 async fn extract_embedded_subtitle_cached(path: &str, idx: usize) -> Result<String, String> {
     use sha2::{Digest, Sha256};
 
@@ -691,11 +748,32 @@ async fn extract_embedded_subtitle_cached(path: &str, idx: usize) -> Result<Stri
     hasher.update(file_size.to_le_bytes());
     hasher.update(idx.to_le_bytes());
     let cache_key = format!("{:x}", hasher.finalize());
+    let short_key = cache_key[..24].to_string();
 
-    let cache_dir = std::env::temp_dir().join("szklana_sub_cache");
-    let _ = std::fs::create_dir_all(&cache_dir);
-    let cache_file = cache_dir.join(format!("{}.srt", &cache_key[..24]));
+    let cache_dir = resolve_subtitle_cache_dir();
+    let cache_file = cache_dir.join(format!("{}.srt", short_key));
 
+    // Fast path: already cached on disk
+    if cache_file.exists() {
+        if let Ok(cached) = std::fs::read_to_string(&cache_file) {
+            if !cached.trim().is_empty() {
+                return Ok(cached);
+            }
+        }
+    }
+
+    // Singleflight lock per (path, file_size, stream_idx)
+    let key_lock = {
+        let mut map = subtitle_extract_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(short_key)
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = key_lock.lock().await;
+
+    // Re-check after acquiring lock in case a concurrent caller just finished
     if cache_file.exists() {
         if let Ok(cached) = std::fs::read_to_string(&cache_file) {
             if !cached.trim().is_empty() {
@@ -706,7 +784,7 @@ async fn extract_embedded_subtitle_cached(path: &str, idx: usize) -> Result<Stri
 
     let ffmpeg = crate::media_engine::find_ffmpeg();
     for fmt in ["srt", "webvtt"] {
-        let mut cmd = tokio::process::Command::new(&ffmpeg);
+        let mut cmd = tokio::process::Command::new(ffmpeg);
         cmd.kill_on_drop(true);
         cmd.args([
             "-v", "error",
@@ -723,6 +801,7 @@ async fn extract_embedded_subtitle_cached(path: &str, idx: usize) -> Result<Stri
             if output.status.success() && !output.stdout.is_empty() {
                 let text = String::from_utf8_lossy(&output.stdout).to_string();
                 let _ = std::fs::write(&cache_file, &text);
+                prune_subtitle_cache_dir(&cache_dir);
                 return Ok(text);
             }
         }
@@ -3170,6 +3249,36 @@ fn percent_decode_simple(s: &str) -> String {
 }
 
 /// Allowlist-based CORS origin resolver for the local HTTP/HLS server (no wildcard `*`).
+fn extract_http_header<'a>(req: &'a str, header_name: &str) -> Option<&'a str> {
+    for line in req.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(header_name) {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn is_trusted_player_origin(req: &str) -> bool {
+    match extract_http_header(req, "Origin") {
+        Some(origin) => matches!(
+            origin,
+            "http://127.0.0.1:8098"
+                | "http://localhost:8098"
+                | "http://localhost:1420"
+                | "http://127.0.0.1:1420"
+                | "tauri://localhost"
+                | "http://tauri.localhost"
+                | "https://tauri.localhost"
+        ),
+        None => false,
+    }
+}
+
 fn resolve_allowed_cors_origin(req: &str) -> &'static str {
     for line in req.lines() {
         if let Some(rest) = line.strip_prefix("Origin:").or_else(|| line.strip_prefix("origin:")) {
@@ -3325,8 +3434,8 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                         "HTTP/1.1 204 No Content\r\n\
                          Access-Control-Allow-Origin: {}\r\n\
                          Vary: Origin\r\n\
-                         Access-Control-Allow-Methods: GET, OPTIONS, HEAD\r\n\
-                         Access-Control-Allow-Headers: Range, Content-Type\r\n\
+                         Access-Control-Allow-Methods: GET, POST, OPTIONS, HEAD\r\n\
+                         Access-Control-Allow-Headers: Range, Content-Type, X-Szklana-Action\r\n\
                          Access-Control-Max-Age: 86400\r\n\
                          Connection: close\r\n\r\n",
                         cors_origin
@@ -3336,6 +3445,24 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                 }
 
                 let is_head = method == "HEAD";
+
+                // Endpoint A: /assets/hls.min.js — locally bundled pinned hls.js (zero external CDN dependency)
+                if path == "/assets/hls.min.js" {
+                    let bytes: &[u8] = include_bytes!("../assets/hls.min.js");
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Access-Control-Allow-Origin: {}\r\n\
+                         Vary: Origin\r\n\
+                         Content-Type: application/javascript; charset=utf-8\r\n\
+                         Content-Length: {}\r\n\
+                         Cache-Control: public, max-age=86400\r\n\
+                         Connection: close\r\n\r\n",
+                        cors_origin, bytes.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes());
+                    if !is_head { let _ = stream.write_all(bytes); }
+                    return;
+                }
 
                 // Endpoint F: /api/favicon & /favicon.ico — serves active celebration icon or default flaticon
                 if path == "/api/favicon" || path == "/favicon.ico" {
@@ -3661,7 +3788,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
   const API        = '/api/now-playing';
   const SUB_API    = '/api/subtitle';
   const AUDIO_API  = '/api/switch-audio';
-  const HLS_CDN    = 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js';
+  const HLS_CDN    = '/assets/hls.min.js';
 
   const video    = document.getElementById('player');
   const spinner  = document.getElementById('spinner');
@@ -3993,19 +4120,30 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
       ? '🌐 ' + activeTrack.lang.toUpperCase()
       : '🌐 Audio';
     btn.classList.toggle('active', tracks.length > 1);
-    list.innerHTML = tracks.map(t => {
+    list.replaceChildren();
+    tracks.forEach(t => {
       const sel = t.index === activeIdx;
-      return `<button class="menu-opt ${sel ? 'selected' : ''}" onclick="selectAudioTrack(${Number(t.index)})">
-        <span>${escapeHtml(t.label)}</span><span>${sel ? '✓' : ''}</span>
-      </button>`;
-    }).join('');
+      const itemBtn = document.createElement('button');
+      itemBtn.className = 'menu-opt' + (sel ? ' selected' : '');
+      const lbl = document.createElement('span');
+      lbl.textContent = String(t.label ?? '');
+      const chk = document.createElement('span');
+      chk.textContent = sel ? '✓' : '';
+      itemBtn.append(lbl, chk);
+      itemBtn.addEventListener('click', () => selectAudioTrack(Number(t.index)));
+      list.appendChild(itemBtn);
+    });
   }
 
   async function selectAudioTrack(idx) {
     closeMenus();
     try {
       setState('loading', 'Switching audio language…');
-      const r = await fetch(`${AUDIO_API}?track=${encodeURIComponent(idx)}`, { cache: 'no-store' });
+      const r = await fetch(`${AUDIO_API}?track=${encodeURIComponent(idx)}`, {
+        method: 'POST',
+        headers: { 'X-Szklana-Action': 'switch-audio' },
+        cache: 'no-store',
+      });
       if (r.ok) {
         setTimeout(() => { fetchInfo(); initPlayer(); }, 900);
       } else {
@@ -4027,20 +4165,36 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
     btn.textContent = activeSub ? ('💬 ' + activeSub.lang.toUpperCase()) : '💬 Subtitles';
     btn.classList.toggle('active', !!activeSub);
 
-    let html = `<button class="menu-opt ${!activeSub ? 'selected' : ''}" onclick="selectSubtitle(null)">
-      <span>Off</span><span>${!activeSub ? '✓' : ''}</span>
-    </button>`;
+    list.replaceChildren();
+    const offBtn = document.createElement('button');
+    offBtn.className = 'menu-opt' + (!activeSub ? ' selected' : '');
+    const offLbl = document.createElement('span');
+    offLbl.textContent = 'Off';
+    const offChk = document.createElement('span');
+    offChk.textContent = !activeSub ? '✓' : '';
+    offBtn.append(offLbl, offChk);
+    offBtn.addEventListener('click', () => selectSubtitle(null));
+    list.appendChild(offBtn);
+
     if (subs.length === 0) {
-      html += `<div class="menu-empty">No subtitles available</div>`;
+      const empty = document.createElement('div');
+      empty.className = 'menu-empty';
+      empty.textContent = 'No subtitles available';
+      list.appendChild(empty);
     } else {
-      html += subs.map(s => {
+      subs.forEach(s => {
         const sel = s.id === activeSubId;
-        return `<button class="menu-opt ${sel ? 'selected' : ''}" onclick="selectSubtitle('${escapeHtml(s.id)}')">
-          <span>${escapeHtml(s.label)}</span><span>${sel ? '✓' : ''}</span>
-        </button>`;
-      }).join('');
+        const itemBtn = document.createElement('button');
+        itemBtn.className = 'menu-opt' + (sel ? ' selected' : '');
+        const lbl = document.createElement('span');
+        lbl.textContent = String(s.label ?? '');
+        const chk = document.createElement('span');
+        chk.textContent = sel ? '✓' : '';
+        itemBtn.append(lbl, chk);
+        itemBtn.addEventListener('click', () => selectSubtitle(s.id));
+        list.appendChild(itemBtn);
+      });
     }
-    list.innerHTML = html;
   }
 
   function selectSubtitle(subId) {
@@ -4191,6 +4345,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                         "HTTP/1.1 200 OK\r\n\
                          Access-Control-Allow-Origin: {}\r\n\
                          Vary: Origin\r\n\
+                         Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self';\r\n\
                          Content-Type: text/html; charset=utf-8\r\n\
                          Content-Length: {}\r\n\
                          Cache-Control: no-cache\r\n\
@@ -4264,6 +4419,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
 
                 // Endpoint P4: /api/subtitle?id=<sub_id> — serves active item's subtitle as time-shifted WebVTT
                 if path == "/api/subtitle" {
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(50)));
                     let sub_id_opt = raw_path.split('?').nth(1).and_then(|qs| {
                         qs.split('&').find_map(|kv| {
                             let mut parts = kv.splitn(2, '=');
@@ -4316,8 +4472,23 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     return;
                 }
 
-                // Endpoint P5: /api/switch-audio?track=<index> — restarts live HLS transcode on selected audio track
+                // Endpoint P5: POST /api/switch-audio?track=<index> — restarts live HLS transcode on selected audio track
                 if path == "/api/switch-audio" {
+                    if method != "POST" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                    let has_action_hdr = extract_http_header(&req, "X-Szklana-Action")
+                        .map(|v| v.eq_ignore_ascii_case("switch-audio"))
+                        .unwrap_or(false);
+                    if !is_trusted_player_origin(&req) || !has_action_hdr {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
                     let track_opt = raw_path.split('?').nth(1).and_then(|qs| {
                         qs.split('&').find_map(|kv| {
                             let mut parts = kv.splitn(2, '=');
@@ -4331,6 +4502,12 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     let info_opt = now_playing_global().lock().ok().and_then(|g| g.clone());
                     let handle_opt = player_app_handle().lock().ok().and_then(|h| h.clone());
                     if let (Some(track_idx), Some(info), Some(app_h)) = (track_opt, info_opt, handle_opt) {
+                        if !info.audio_tracks.is_empty() && track_idx >= info.audio_tracks.len() {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            return;
+                        }
                         let now_ts = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs_f64())
@@ -5129,7 +5306,10 @@ pub async fn set_app_theme_icon(
                 }
             }
             None => {
-                if let Some(default_icon) = app.default_window_icon() {
+                let default_bytes = include_bytes!("../icons/Szklana_Skryznka.png");
+                if let Ok(win_img) = tauri::image::Image::from_bytes(default_bytes) {
+                    let _ = window.set_icon(win_img);
+                } else if let Some(default_icon) = app.default_window_icon() {
                     let _ = window.set_icon(default_icon.clone());
                 }
             }
@@ -5139,7 +5319,9 @@ pub async fn set_app_theme_icon(
     // 3. Update macOS Dock & Cmd+Tab ("Alt-Tab") icon natively via NSApplication
     #[cfg(target_os = "macos")]
     {
-        let mac_bytes = png_bytes.clone();
+        let mac_bytes = png_bytes
+            .clone()
+            .unwrap_or_else(|| include_bytes!("../icons/Szklana_Skryznka.png").to_vec());
         let _ = app.run_on_main_thread(move || {
             use objc2::AnyThread;
             use objc2_app_kit::{NSApplication, NSImage};
@@ -5148,17 +5330,9 @@ pub async fn set_app_theme_icon(
             if let Some(mtm) = MainThreadMarker::new() {
                 let ns_app = NSApplication::sharedApplication(mtm);
                 unsafe {
-                    match mac_bytes {
-                        Some(bytes) => {
-                            let ns_data = NSData::with_bytes(&bytes);
-                            if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
-                                ns_app.setApplicationIconImage(Some(&ns_img));
-                            }
-                        }
-                        None => {
-                            // Passing None restores the original bundle .icns icon
-                            ns_app.setApplicationIconImage(None);
-                        }
+                    let ns_data = NSData::with_bytes(&mac_bytes);
+                    if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
+                        ns_app.setApplicationIconImage(Some(&ns_img));
                     }
                 }
             }
@@ -5232,5 +5406,81 @@ mod wp02_tests {
             assert!(flag.load(Ordering::SeqCst));
         }
         assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn csrf_header_and_origin_validation() {
+        let valid_req = "POST /api/switch-audio?track=1 HTTP/1.1\r\nOrigin: http://127.0.0.1:8098\r\nx-szklana-action: switch-audio\r\n\r\n";
+        assert!(is_trusted_player_origin(valid_req));
+        assert_eq!(extract_http_header(valid_req, "X-Szklana-Action"), Some("switch-audio"));
+
+        let evil_req = "POST /api/switch-audio?track=1 HTTP/1.1\r\nOrigin: https://evil.example\r\nX-Szklana-Action: switch-audio\r\n\r\n";
+        assert!(!is_trusted_player_origin(evil_req));
+
+        let no_origin_req = "POST /api/switch-audio?track=1 HTTP/1.1\r\nX-Szklana-Action: switch-audio\r\n\r\n";
+        assert!(!is_trusted_player_origin(no_origin_req));
+    }
+
+    #[test]
+    fn srt_to_webvtt_shifted_adjusts_timestamps_and_preserves_formatting() {
+        let srt = "1\n00:00:02,000 --> 00:00:04,500\nToo early\n\n2\n00:00:15,000 --> 00:00:18,500\n<i>Hello world</i>\n";
+        let vtt = srt_to_webvtt_shifted(srt, 10.0);
+        assert!(vtt.starts_with("WEBVTT"));
+        assert!(!vtt.contains("Too early"), "cues ending before offset should be dropped");
+        assert!(vtt.contains("00:00:05.000 --> 00:00:08.500"));
+        assert!(vtt.contains("<i>Hello world</i>"));
+    }
+
+    #[test]
+    fn text_subtitle_codec_filter_excludes_bitmap_formats() {
+        assert!(is_text_subtitle_codec("subrip"));
+        assert!(is_text_subtitle_codec("ass"));
+        assert!(is_text_subtitle_codec("webvtt"));
+        assert!(is_text_subtitle_codec("mov_text"));
+        assert!(!is_text_subtitle_codec("hdmv_pgs_subtitle"));
+        assert!(!is_text_subtitle_codec("dvd_subtitle"));
+    }
+
+    #[test]
+    fn opensubtitles_hash_is_deterministic_and_16_hex_chars() {
+        let path = std::env::temp_dir().join(format!("szklana_hash_test_{}.bin", uuid::Uuid::new_v4()));
+        // Must be >= 128 KB (64 KB head + 64 KB tail)
+        let data = vec![0x42u8; 160 * 1024];
+        std::fs::write(&path, &data).unwrap();
+        let (h1, sz1) = compute_opensubtitles_hash(path.to_str().unwrap()).expect("hash should succeed");
+        let (h2, sz2) = compute_opensubtitles_hash(path.to_str().unwrap()).expect("hash should succeed");
+        assert_eq!(h1, h2);
+        assert_eq!(sz1, sz2);
+        assert_eq!(sz1, (160 * 1024) as u64);
+        assert_eq!(h1.len(), 16);
+        assert!(h1.chars().all(|c| c.is_ascii_hexdigit()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn subtitle_scorer_prefers_moviehash_over_popular_mismatch() {
+        let exact = score_subtitle_candidate(
+            "perfect.blue.1997.1080p.bluray.x264.mkv",
+            "Perfect.Blue.1997.1080p.BluRay.x264",
+            true,
+            true,
+            false,
+            false,
+            false,
+            50,
+            Some(5),
+        );
+        let generic_mt = score_subtitle_candidate(
+            "perfect.blue.1997.1080p.bluray.x264.mkv",
+            "Perfect.Blue.WEB-DL",
+            false,
+            false,
+            true,
+            false,
+            true,
+            50_000,
+            Some(100),
+        );
+        assert!(exact > generic_mt, "moviehash + trusted BluRay ({}) should outrank MT WEB-DL ({})", exact, generic_mt);
     }
 }

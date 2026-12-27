@@ -36,7 +36,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: "Szklana Skryznka/package-lock.json"
 
@@ -68,10 +68,13 @@ jobs:
           if [ ! -f "$dest" ]; then
             if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
               asset="ffmpeg-darwin-x64"
+              expected_sha="ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894"
             else
               asset="ffmpeg-darwin-arm64"
+              expected_sha="a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584"
             fi
             curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/${asset}" -o "$dest"
+            echo "${expected_sha}  ${dest}" | shasum -a 256 -c -
             chmod +x "$dest"
             "$dest" -version | head -n 1
           fi

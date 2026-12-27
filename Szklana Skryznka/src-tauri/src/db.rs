@@ -11,9 +11,14 @@ pub async fn init_db(app_handle: &tauri::AppHandle) -> Result<SqlitePool, Box<dy
         .app_data_dir()
         .map_err(|e| format!("Failed to get app data directory: {}", e))?;
 
-    // 2. Ensure it exists
+    // 2. Ensure it exists (restrictive 0700 on Unix to protect local DB & API keys)
     if !app_dir.exists() {
         fs::create_dir_all(&app_dir)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700));
     }
 
     // 3. Construct the database URL/path
@@ -22,6 +27,17 @@ pub async fn init_db(app_handle: &tauri::AppHandle) -> Result<SqlitePool, Box<dy
     // Create the file if it doesn't exist
     if !db_path.exists() {
         fs::File::create(&db_path)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        for suffix in ["-wal", "-shm"] {
+            let sibling = app_dir.join(format!("szklana_skryznka.db{}", suffix));
+            if sibling.exists() {
+                let _ = fs::set_permissions(&sibling, fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 
     // 4. Configure connection options (enforce foreign keys and add busy_timeout retry lock configuration)

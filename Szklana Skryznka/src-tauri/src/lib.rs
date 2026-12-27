@@ -53,6 +53,26 @@ pub fn run() {
             let icon_bytes = include_bytes!("../icons/Szklana_Skryznka.png");
             let tray_image = tauri::image::Image::from_bytes(icon_bytes).expect("Failed to load tray icon");
 
+            // Ensure macOS Dock & Cmd+Tab icon always starts with the original logo (even in dev mode)
+            #[cfg(target_os = "macos")]
+            {
+                let _ = handle.run_on_main_thread(move || {
+                    use objc2::AnyThread;
+                    use objc2_app_kit::{NSApplication, NSImage};
+                    use objc2_foundation::{MainThreadMarker, NSData};
+
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        let ns_app = NSApplication::sharedApplication(mtm);
+                        unsafe {
+                            let ns_data = NSData::with_bytes(icon_bytes);
+                            if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
+                                ns_app.setApplicationIconImage(Some(&ns_img));
+                            }
+                        }
+                    }
+                });
+            }
+
             let status_item = MenuItem::with_id(&handle, "status", "Szklana Skryznka: Idle", false, None::<&str>).unwrap();
             let progress_item = MenuItem::with_id(&handle, "progress", "", false, None::<&str>).unwrap();
             let watched_path_item = MenuItem::with_id(&handle, "watched_path", "Watched: None", false, None::<&str>).unwrap();
