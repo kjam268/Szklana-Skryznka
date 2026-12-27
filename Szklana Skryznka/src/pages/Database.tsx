@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { AgGridReact } from "ag-grid-react";
 import { AllCommunityModule, ModuleRegistry } from 'ag-grid-community';
 import { useLibraryStore, useNotificationStore, MediaItemDetails } from "../store";
@@ -203,47 +204,76 @@ export const DatabaseViewer: React.FC = () => {
 
   const handleImportCSV = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      useNotificationStore.getState().showToast("CSV file exceeds 5 MB safety limit.", "error");
+      return;
+    }
 
+    const existingById = new Map(items.map((m) => [m.item.id, m]));
     const reader = new FileReader();
+    reader.onerror = () => {
+      useNotificationStore.getState().showToast("Failed to read CSV file.", "error");
+    };
     reader.onload = async (evt) => {
-      const text = evt.target?.result as string;
+      const text = (evt.target?.result as string) || "";
       const lines = text.split(/\r?\n/).filter((l) => l.trim() !== "");
-      // Skip header
+      const maxRows = Math.min(lines.length, 10001);
       let importedCount = 0;
-      for (let i = 1; i < lines.length; i++) {
+      for (let i = 1; i < maxRows; i++) {
         const parts = parseCsvLine(lines[i]);
         if (parts.length >= 7) {
-          const existingId = parts[0] && parts[0].startsWith("item_") ? parts[0] : `item_${Math.random().toString(36).slice(2, 11)}`;
-          const title = parts[2] || parts[1];
-          const origTitle = parts[1];
-          const mediaType = parts[3] || "Movie";
-          const year = parseInt(parts[4], 10) || 2026;
-          const runtime = parseInt(parts[5], 10) || 300;
-          const rating = parseFloat(parts[6]) || 5.0;
-          const genres = parts[7] ? parts[7].split(/[,;]/).map(g => g.trim()).filter(Boolean) : [];
+          const rawId = parts[0]?.replace(/^'/, "") || "";
+          const existingId = rawId.startsWith("item_") ? rawId : `item_${Math.random().toString(36).slice(2, 11)}`;
+          const existing = existingById.get(existingId);
+          const title = (parts[1] || parts[2] || "").replace(/^'/, "");
+          const origTitle = (parts[2] || title).replace(/^'/, "");
+          const mediaType = (parts[3] || existing?.item.media_type || "Movie").replace(/^'/, "");
+          const year = parseInt(parts[4], 10) || existing?.item.year || 2026;
+          const runtime = parseInt(parts[5], 10) || existing?.item.runtime || 300;
+          const rating = parseFloat(parts[6]) || existing?.item.rating || 5.0;
+          const genres = parts[7]
+            ? parts[7].replace(/^'/, "").split(/[,;]/).map(g => g.trim()).filter(Boolean)
+            : (existing?.genres ?? []);
 
-          const details: MediaItemDetails = {
-            item: {
-              id: existingId,
-              title,
-              original_title: origTitle,
-              media_type: mediaType,
-              year,
-              runtime,
-              rating,
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            },
-            files: [],
-            subtitles: [],
-            genres,
-            tags: [],
-            actors: [],
-            directors: []
-          };
+          // Preserve all non-CSV metadata (poster, synopsis, tags, cast, directors, files, subtitles) on existing items
+          const details: MediaItemDetails = existing
+            ? {
+                ...existing,
+                item: {
+                  ...existing.item,
+                  title,
+                  original_title: origTitle,
+                  media_type: mediaType,
+                  year,
+                  runtime,
+                  rating,
+                  updated_at: new Date().toISOString(),
+                },
+                genres,
+              }
+            : {
+                item: {
+                  id: existingId,
+                  title,
+                  original_title: origTitle,
+                  media_type: mediaType,
+                  year,
+                  runtime,
+                  rating,
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                },
+                files: [],
+                subtitles: [],
+                genres,
+                tags: [],
+                actors: [],
+                directors: [],
+              };
           try {
-            await saveMetadata(details);
+            await invoke("save_media", { details });
             importedCount++;
           } catch (err) {
             console.error(err);
@@ -251,7 +281,7 @@ export const DatabaseViewer: React.FC = () => {
         }
       }
       useNotificationStore.getState().showToast(`Bulk Import completed! Imported ${importedCount} items.`, "success");
-      fetchItems();
+      await fetchItems();
     };
     reader.readAsText(file);
   };

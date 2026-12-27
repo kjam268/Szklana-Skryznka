@@ -63,9 +63,10 @@ pub fn run() {
 
                     if let Some(mtm) = MainThreadMarker::new() {
                         let ns_app = NSApplication::sharedApplication(mtm);
-                        unsafe {
-                            let ns_data = NSData::with_bytes(icon_bytes);
-                            if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
+                        let ns_data = NSData::with_bytes(icon_bytes);
+                        if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
+                            // SAFETY: Verified on AppKit main thread via `MainThreadMarker`; `ns_img` is a valid retained `NSImage`.
+                            unsafe {
                                 ns_app.setApplicationIconImage(Some(&ns_img));
                             }
                         }

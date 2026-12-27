@@ -112,7 +112,7 @@ jobs:
           releaseBody: |
             ## Szklana Skryznka v__VERSION__
 
-            Signed installers for **macOS (Apple Silicon & Intel)** and **Windows (x64)**.
+            Installers for **macOS (Apple Silicon & Intel)** and **Windows (x64)** with cryptographically signed Auto-Updater archives.
             Existing installations will automatically detect and install this update via the built-in Auto-Updater.
 
             - [User Guide](https://github.com/kjam268/Szklana-Skryznka/blob/main/docs/USER_GUIDE.md)

@@ -228,12 +228,51 @@ fn srt_to_webvtt_shifted(raw: &str, offset_sec: f64) -> String {
 }
 
 
+/// Enforces that privileged/mutating IPC commands can only be called from the `main` window
+/// (defense-in-depth isolating the bare `tv-client` playback window).
+fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Unauthorized window for privileged command".to_string());
+    }
+    Ok(())
+}
+
+fn validate_scannable_directory(app: &tauri::AppHandle, raw_path: &str) -> Result<std::path::PathBuf, String> {
+    let canonical = std::fs::canonicalize(raw_path)
+        .map_err(|e| format!("Invalid directory path: {}", e))?;
+    if !canonical.is_dir() {
+        return Err("Selected path is not a directory".to_string());
+    }
+    // Reject filesystem root or home/app-data roots to prevent unrestricted asset:// scope escalation
+    if canonical.parent().is_none() {
+        return Err("Cannot scan filesystem root directory".to_string());
+    }
+    if let Ok(home) = app.path().home_dir() {
+        if let Ok(home_canon) = std::fs::canonicalize(home) {
+            if canonical == home_canon {
+                return Err("Cannot scan entire home directory; select a specific media folder".to_string());
+            }
+        }
+    }
+    if let Ok(app_dir) = app.path().app_data_dir() {
+        if let Ok(app_canon) = std::fs::canonicalize(app_dir) {
+            if canonical == app_canon || canonical.starts_with(&app_canon) {
+                return Err("Cannot scan application data directory".to_string());
+            }
+        }
+    }
+    Ok(canonical)
+}
+
 #[tauri::command]
-pub async fn scan_library(app: tauri::AppHandle, pool: DbState<'_>, path: String) -> Result<String, String> {
+pub async fn scan_library(window: tauri::WebviewWindow, app: tauri::AppHandle, pool: DbState<'_>, path: String) -> Result<String, String> {
+    require_main_window(&window)?;
+    let canonical = validate_scannable_directory(&app, &path)?;
+    let path = canonical.to_string_lossy().to_string();
     info!("Tauri command scan_library invoked for path: {}", path);
 
-    // Dynamically grant asset protocol read access to this watched directory
-    let _ = app.asset_protocol_scope().allow_directory(std::path::Path::new(&path), true);
+    // Dynamically grant asset protocol read access to this validated watched directory
+    let _ = app.asset_protocol_scope().allow_directory(&canonical, true);
 
     // Save scanned path to SQLite settings
     let existing_paths: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'scanned_paths'")
@@ -279,7 +318,8 @@ pub async fn scan_library(app: tauri::AppHandle, pool: DbState<'_>, path: String
 }
 
 #[tauri::command]
-pub async fn stop_scan(pool: DbState<'_>) -> Result<(), String> {
+pub async fn stop_scan(window: tauri::WebviewWindow, pool: DbState<'_>) -> Result<(), String> {
+    require_main_window(&window)?;
     info!("stop_scan invoked by user.");
     sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_stop_requested', 'true')")
         .execute(&*pool)
@@ -640,7 +680,8 @@ pub async fn save_media(pool: DbState<'_>, details: MediaItemDetails) -> Result<
 }
 
 #[tauri::command]
-pub async fn delete_media(pool: DbState<'_>, id: String) -> Result<String, String> {
+pub async fn delete_media(window: tauri::WebviewWindow, pool: DbState<'_>, id: String) -> Result<String, String> {
+    require_main_window(&window)?;
     sqlx::query("DELETE FROM media_items WHERE id = $1")
         .bind(&id)
         .execute(&*pool)
@@ -658,10 +699,31 @@ pub async fn get_subtitles(pool: DbState<'_>, media_item_id: String) -> Result<V
         .map_err(|e| e.to_string())
 }
 
-/// Reads a subtitle file safely, supporting UTF-8 (with optional BOM) as well as
-/// legacy ISO-8859-1 / Windows-1252 encoded `.srt` files without failing.
+/// Reads a subtitle file safely, enforcing canonical regular file, allowed subtitle extension,
+/// and a strict 5 MB read cap, while supporting UTF-8 (with BOM) and Latin-1 / Windows-1252.
 fn read_subtitle_file_tolerant(path: &std::path::Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    use std::io::Read;
+    const MAX_SUBTITLE_BYTES: u64 = 5 * 1024 * 1024;
+    let canonical = std::fs::canonicalize(path).map_err(|e| format!("Invalid subtitle path: {}", e))?;
+    if !canonical.is_file() {
+        return Err("Subtitle path is not a regular file".to_string());
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if !matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa" | "sub") {
+        return Err("Unsupported subtitle file extension".to_string());
+    }
+    let file = std::fs::File::open(&canonical).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SUBTITLE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if (bytes.len() as u64) > MAX_SUBTITLE_BYTES {
+        return Err("Subtitle file exceeds 5 MB safety limit".to_string());
+    }
     match String::from_utf8(bytes) {
         Ok(s) => Ok(s),
         Err(e) => {
@@ -679,9 +741,9 @@ fn is_text_subtitle_codec(codec: &str) -> bool {
     )
 }
 
-/// Per-cache-key singleflight locks preventing duplicate concurrent FFmpeg MKV subtitle extractions.
-fn subtitle_extract_locks() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> {
-    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+/// Per-cache-key singleflight locks using `Weak` references so completed keys auto-evict cleanly.
+fn subtitle_extract_locks() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
     LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -762,14 +824,19 @@ async fn extract_embedded_subtitle_cached(path: &str, idx: usize) -> Result<Stri
         }
     }
 
-    // Singleflight lock per (path, file_size, stream_idx)
+    // Singleflight lock per (path, file_size, stream_idx); prune dead Weak entries automatically
     let key_lock = {
         let mut map = subtitle_extract_locks()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.entry(short_key)
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&short_key).and_then(|w| w.upgrade()) {
+            existing
+        } else {
+            let arc = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+            map.insert(short_key, std::sync::Arc::downgrade(&arc));
+            arc
+        }
     };
     let _guard = key_lock.lock().await;
 
@@ -944,9 +1011,9 @@ pub async fn record_movie_played(
     duration_aired: Option<i32>,
 ) -> Result<(), String> {
     let ch = channel_id.unwrap_or_else(|| "chan_default".to_string());
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
-    // Deduplicate: ignore if this exact (media_item_id, channel_id) was already recorded in the last 5 minutes
-    // (prevents double-counting when both OnAir and TvClient windows are open simultaneously).
+    // Deduplicate atomically inside a transaction (prevents OnAir + TvClient double-counting)
     let recent_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM playback_history \
          WHERE media_item_id = $1 AND channel_id = $2 \
@@ -954,7 +1021,7 @@ pub async fn record_movie_played(
     )
     .bind(&media_item_id)
     .bind(&ch)
-    .fetch_one(&*pool)
+    .fetch_one(&mut *tx)
     .await
     .unwrap_or(0);
 
@@ -965,14 +1032,14 @@ pub async fn record_movie_played(
     // 1. Increment play count
     sqlx::query("UPDATE media_items SET play_count = coalesce(play_count, 0) + 1 WHERE id = $1")
         .bind(&media_item_id)
-        .execute(&*pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
 
     // 2. Write playback_history row
     let dur = duration_aired.unwrap_or(0);
     let history_id = format!("ph_{}", uuid::Uuid::new_v4().to_string().replace('-', ""));
-    let _ = sqlx::query(
+    sqlx::query(
         "INSERT OR IGNORE INTO playback_history (id, channel_id, media_item_id, aired_at, duration_aired) \
          VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4)"
     )
@@ -980,20 +1047,42 @@ pub async fn record_movie_played(
     .bind(&ch)
     .bind(&media_item_id)
     .bind(dur)
-    .execute(&*pool)
-    .await;
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
 
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn import_subtitle(
+    window: tauri::WebviewWindow,
     pool: DbState<'_>,
     media_item_id: String,
     language: String,
     subtitle_type: String,
     file_path: String,
 ) -> Result<String, String> {
+    require_main_window(&window)?;
+    let canonical = std::fs::canonicalize(&file_path)
+        .map_err(|e| format!("Invalid subtitle file path: {}", e))?;
+    if !canonical.is_file() {
+        return Err("Subtitle path must be a regular file".to_string());
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if !matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa" | "sub") {
+        return Err("Only .srt, .vtt, .ass, .ssa, or .sub subtitle files can be imported".to_string());
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
+    if meta.len() > 5 * 1024 * 1024 {
+        return Err("Subtitle file exceeds 5 MB safety limit".to_string());
+    }
+    let canonical_str = canonical.to_string_lossy().to_string();
     let id = format!("sub_{}", uuid::Uuid::new_v4());
     sqlx::query(
         "INSERT INTO subtitles (id, media_item_id, language, subtitle_type, file_path, is_default) \
@@ -1003,7 +1092,7 @@ pub async fn import_subtitle(
     .bind(media_item_id)
     .bind(language)
     .bind(subtitle_type)
-    .bind(file_path)
+    .bind(canonical_str)
     .bind(1)
     .execute(&*pool)
     .await
@@ -1471,7 +1560,8 @@ pub async fn get_watched_paths(pool: DbState<'_>) -> Result<Vec<String>, String>
 }
 
 #[tauri::command]
-pub async fn remove_watched_path(pool: DbState<'_>, path: String) -> Result<Vec<String>, String> {
+pub async fn remove_watched_path(window: tauri::WebviewWindow, pool: DbState<'_>, path: String) -> Result<Vec<String>, String> {
+    require_main_window(&window)?;
     let paths_str: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'scanned_paths'")
         .fetch_optional(&*pool)
         .await
@@ -1568,8 +1658,9 @@ pub async fn get_schedule_entries(
 }
 
 #[tauri::command]
-pub async fn get_setting(pool: DbState<'_>, key: String) -> Result<Option<String>, String> {
+pub async fn get_setting(window: tauri::WebviewWindow, pool: DbState<'_>, key: String) -> Result<Option<String>, String> {
     if crate::secrets::is_secret_key(&key) {
+        require_main_window(&window)?;
         return Ok(crate::secrets::get_secret(&pool, &key).await);
     }
     let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
@@ -1581,7 +1672,8 @@ pub async fn get_setting(pool: DbState<'_>, key: String) -> Result<Option<String
 }
 
 #[tauri::command]
-pub async fn set_setting(pool: DbState<'_>, key: String, value: String) -> Result<String, String> {
+pub async fn set_setting(window: tauri::WebviewWindow, pool: DbState<'_>, key: String, value: String) -> Result<String, String> {
+    require_main_window(&window)?;
     if crate::secrets::is_secret_key(&key) {
         crate::secrets::set_secret(&pool, &key, &value).await?;
         return Ok("Secret setting saved securely".to_string());
@@ -1713,7 +1805,8 @@ pub async fn test_api_key(provider: String, api_key: String) -> Result<String, S
 }
 
 #[tauri::command]
-pub async fn purge_database(app: tauri::AppHandle, pool: DbState<'_>, target: String) -> Result<String, String> {
+pub async fn purge_database(window: tauri::WebviewWindow, app: tauri::AppHandle, pool: DbState<'_>, target: String) -> Result<String, String> {
+    require_main_window(&window)?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let result = match target.as_str() {
         "library" => {
@@ -2082,7 +2175,8 @@ pub async fn get_player_url() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn quit_app(app: tauri::AppHandle, state: State<'_, TranscoderState>) -> Result<(), String> {
+pub async fn quit_app(window: tauri::WebviewWindow, app: tauri::AppHandle, state: State<'_, TranscoderState>) -> Result<(), String> {
+    require_main_window(&window)?;
     let mut lock = state.process.lock().await;
     if let Some(mut child) = lock.take() {
         let _ = child.kill();
@@ -2660,6 +2754,50 @@ impl Drop for LaunchGuard<'_> {
     }
 }
 
+/// Reads at most the final `max_bytes` from a log file without loading multi-MB logs into RAM.
+fn read_log_tail(path: &std::path::Path, max_bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes {
+        let _ = f.seek(SeekFrom::Start(len - max_bytes));
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    let _ = f.take(max_bytes).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Safely terminates and reaps the active FFmpeg transcoder while holding `state.process.lock()`.
+/// Only issues `killpg` when the child is verified still alive and in its own session/PGID.
+fn kill_transcoder_locked(
+    proc_lock: &mut Option<std::process::Child>,
+    pgid_atomic: &std::sync::atomic::AtomicI32,
+) {
+    use std::sync::atomic::Ordering;
+    let pgid = pgid_atomic.swap(0, Ordering::SeqCst);
+    if let Some(mut child) = proc_lock.take() {
+        let still_alive = matches!(child.try_wait(), Ok(None));
+        if still_alive {
+            #[cfg(unix)]
+            {
+                // SAFETY: `getpgrp()` is a read-only POSIX syscall with no pointer arguments.
+                let parent_pgid = unsafe { libc::getpgrp() };
+                if pgid > 1 && pgid == child.id() as libc::pid_t && pgid != parent_pgid {
+                    // SAFETY: `pgid` is verified live (`try_wait() == Ok(None)`), equals `child.id()`,
+                    // and differs from `parent_pgid`, so `killpg` targets only the child's own group.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+            }
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
 #[tauri::command]
 pub async fn start_transcode(
     app_handle: tauri::AppHandle,
@@ -2671,6 +2809,30 @@ pub async fn start_transcode(
     force_restart: Option<bool>,
 ) -> Result<String, String> {
     use std::sync::atomic::Ordering;
+    if !start_time_sec.is_finite() || start_time_sec < 0.0 {
+        return Err("Invalid start_time_sec parameter".to_string());
+    }
+    let canonical = std::fs::canonicalize(&file_path)
+        .map_err(|e| format!("Invalid media file path: {}", e))?;
+    if !canonical.is_file() {
+        return Err("Transcode target is not a regular file".to_string());
+    }
+    let canonical_str = canonical.to_string_lossy().to_string();
+    {
+        let pool = app_handle.state::<SqlitePool>();
+        let is_registered: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_files WHERE file_path = $1 OR file_path = $2"
+        )
+        .bind(&file_path)
+        .bind(&canonical_str)
+        .fetch_one(&*pool)
+        .await
+        .unwrap_or(0);
+        if is_registered == 0 {
+            return Err("Access denied: transcode target is not registered in library".to_string());
+        }
+    }
+    let file_path = canonical_str;
     info!("start_transcode: file={} start_time_sec={} audio_track={:?}", file_path, start_time_sec, audio_track_index);
 
     let hls_dir = app_handle.path().app_data_dir()
@@ -2692,16 +2854,14 @@ pub async fn start_transcode(
     }
     let _launch_guard = LaunchGuard(&state.is_launching);
 
-    // 1. Check if already streaming this exact file (skip early return when force_restart is requested,
-    //    e.g. for audio track switching or manual SYNC resync)
+    // 1. Check if already streaming this exact file (consistent lock order: process -> current_file)
     if !force_restart.unwrap_or(false) {
-        let file_lock = state.current_file.lock().await;
         let mut proc_lock = state.process.lock().await;
+        let file_lock = state.current_file.lock().await;
         if let Some(ref cur_f) = *file_lock {
             if cur_f == &file_path && m3u8_path.exists() {
                 if let Some(ref mut child) = *proc_lock {
                     if let Ok(None) = child.try_wait() {
-                        state.is_launching.store(false, Ordering::SeqCst);
                         return Ok(hls_url);
                     }
                 }
@@ -2709,13 +2869,12 @@ pub async fn start_transcode(
         }
     }
 
-    // 2. Kill any prior transcoder process
+    // 2. Kill any prior transcoder process cleanly (including its verified process group)
     {
-        let mut lock = state.process.lock().await;
-        if let Some(mut child) = lock.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let mut proc_lock = state.process.lock().await;
+        kill_transcoder_locked(&mut proc_lock, &state.process_group_id);
+        let mut file_lock = state.current_file.lock().await;
+        *file_lock = None;
     }
 
     // 3. Clean HLS output directory
@@ -2781,6 +2940,9 @@ pub async fn start_transcode(
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-nostdin".into(),
+        "-loglevel".into(), "warning".into(),
+        "-nostats".into(),
+        "-protocol_whitelist".into(), "file".into(),
         "-fflags".into(), "+genpts".into(),
         "-threads".into(), "4".into(),
         "-readrate".into(), "1".into(),
@@ -2888,23 +3050,39 @@ pub async fn start_transcode(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        unsafe { cmd.pre_exec(|| { libc::setsid(); Ok(()) }); }
+        // SAFETY: `libc::setsid()` is POSIX async-signal-safe and takes no pointers.
+        // Returning `Err` on `-1` prevents spawning in the parent's process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     let child = cmd.spawn().map_err(|e| {
-        state.is_launching.store(false, std::sync::atomic::Ordering::SeqCst);
         format!("Failed to launch ffmpeg ({}): {}", ffmpeg_bin.display(), e)
     })?;
 
-    // 8. Store process handle, PID file (for cross-platform orphan cleanup), PGID, and start offset
+    // 8. Store process handle, PID file (for cross-platform orphan cleanup), verified PGID, and start offset
     {
         let _ = std::fs::write(hls_dir.join("ffmpeg.pid"), child.id().to_string());
         let mut proc_lock = state.process.lock().await;
-        // Capture PGID immediately after spawn (before the child can die)
         #[cfg(unix)]
         {
-            let pgid = unsafe { libc::getpgid(child.id() as libc::pid_t) };
-            state.process_group_id.store(pgid, std::sync::atomic::Ordering::SeqCst);
-            info!("start_transcode: ffmpeg pid={} pgid={}", child.id(), pgid);
+            // SAFETY: `getpgrp()` is a read-only POSIX syscall with no pointer arguments.
+            let parent_pgid = unsafe { libc::getpgrp() };
+            let child_pid = child.id() as libc::pid_t;
+            // SAFETY: `getpgid(child_pid)` is a read-only POSIX syscall queried on a just-spawned PID.
+            let pgid = unsafe { libc::getpgid(child_pid) };
+            let verified_pgid = if pgid > 1 && pgid == child_pid && pgid != parent_pgid {
+                pgid
+            } else {
+                0
+            };
+            state.process_group_id.store(verified_pgid, std::sync::atomic::Ordering::SeqCst);
+            info!("start_transcode: ffmpeg pid={} pgid={}", child_pid, verified_pgid);
         }
         *proc_lock = Some(child);
         let mut file_lock = state.current_file.lock().await;
@@ -2930,21 +3108,27 @@ pub async fn start_transcode(
             let mut proc_lock = state.process.lock().await;
             if let Some(ref mut child) = *proc_lock {
                 if let Ok(Some(status)) = child.try_wait() {
-                    let stderr_content = std::fs::read_to_string(&stderr_log)
-                        .unwrap_or_default();
+                    let stderr_content = read_log_tail(&stderr_log, 8192);
                     let last_lines: String = stderr_content.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-                    tracing::error!("ffmpeg stderr:\n{}", stderr_content);
-                    state.is_launching.store(false, Ordering::SeqCst);
+                    tracing::error!("ffmpeg stderr:\n{}", last_lines);
+                    *proc_lock = None;
+                    state.process_group_id.store(0, Ordering::SeqCst);
+                    let mut file_lock = state.current_file.lock().await;
+                    *file_lock = None;
                     return Err(format!("ffmpeg exited early (status={}). Last output:\n{}", status, last_lines));
                 }
             }
         }
 
         if start_wait.elapsed().as_secs() > 15 {
-            let stderr_content = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+            let stderr_content = read_log_tail(&stderr_log, 8192);
             let last_lines: String = stderr_content.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-            tracing::error!("ffmpeg stderr (timeout):\n{}", stderr_content);
-            state.is_launching.store(false, Ordering::SeqCst);
+            tracing::error!("ffmpeg stderr (timeout):\n{}", last_lines);
+            // Kill and reap the stalled FFmpeg process so it never leaks in the background
+            let mut proc_lock = state.process.lock().await;
+            kill_transcoder_locked(&mut proc_lock, &state.process_group_id);
+            let mut file_lock = state.current_file.lock().await;
+            *file_lock = None;
             return Err(format!("ffmpeg HLS stream timed out after 15s. Last output:\n{}", last_lines));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -3178,31 +3362,15 @@ pub async fn stop_transcode(
     app_handle: tauri::AppHandle,
     state: State<'_, TranscoderState>
 ) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
     info!("stop_transcode: killing ffmpeg transcoder process and cleaning buffers");
 
-    // Kill by process group first (catches any children ffmpeg may have spawned)
-    #[cfg(unix)]
+    // Acquire locks in canonical order (process -> current_file) and only killpg while child is live
     {
-        let pgid = state.process_group_id.load(Ordering::SeqCst);
-        if pgid > 1 {
-            info!("stop_transcode: sending SIGKILL to process group {}", pgid);
-            unsafe { libc::killpg(pgid, libc::SIGKILL); }
-            state.process_group_id.store(0, Ordering::SeqCst);
-        }
+        let mut proc_lock = state.process.lock().await;
+        kill_transcoder_locked(&mut proc_lock, &state.process_group_id);
+        let mut file_lock = state.current_file.lock().await;
+        *file_lock = None;
     }
-
-    // Also kill via the stored Child handle (belt-and-suspenders)
-    let mut lock = state.process.lock().await;
-    if let Some(mut child) = lock.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    drop(lock);
-
-    let mut file_lock = state.current_file.lock().await;
-    *file_lock = None;
-    state.is_launching.store(false, Ordering::SeqCst);
 
     if let Ok(data_dir) = app_handle.path().app_data_dir() {
         let hls_dir = data_dir.join("hls_out");
@@ -3252,12 +3420,6 @@ pub fn cleanup_orphaned_ffmpeg(app_data_dir: Option<&std::path::Path>) {
             }
             let _ = std::fs::remove_file(&pid_path);
         }
-    }
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("pkill")
-            .args(["-9", "-f", "binaries/ffmpeg-"])
-            .output();
     }
 }
 
@@ -5086,7 +5248,7 @@ pub async fn delete_channel(pool: DbState<'_>, channel_id: String) -> Result<(),
 
 #[tauri::command]
 pub async fn get_playback_history(pool: DbState<'_>, limit: Option<i64>) -> Result<Vec<serde_json::Value>, String> {
-    let lim = limit.unwrap_or(100);
+    let lim = limit.unwrap_or(100).clamp(1, 500);
     let rows = sqlx::query(
         "SELECT ph.id, ph.channel_id, ph.media_item_id, ph.aired_at, ph.duration_aired, \
                 mi.title, mi.year, mi.poster_path, mi.media_type, ch.name as channel_name \
@@ -5418,10 +5580,22 @@ pub async fn get_genre_heatmap(pool: DbState<'_>) -> Result<Vec<serde_json::Valu
 /// themed half-logo PNG, or restores the original default icon when `png_bytes` is `None`.
 #[tauri::command]
 pub async fn set_app_theme_icon(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     png_bytes: Option<Vec<u8>>,
 ) -> Result<(), String> {
-    // 0. Cache active icon bytes for the web player /api/favicon endpoint
+    require_main_window(&window)?;
+    const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+    if let Some(ref bytes) = png_bytes {
+        if bytes.len() > MAX_ICON_BYTES {
+            return Err("Theme icon exceeds 2 MiB safety limit".to_string());
+        }
+        // Validate PNG before caching or passing to OS APIs
+        tauri::image::Image::from_bytes(bytes)
+            .map_err(|e| format!("Invalid themed icon PNG: {}", e))?;
+    }
+
+    // 0. Cache validated icon bytes for the web player /api/favicon endpoint
     if let Ok(mut guard) = active_theme_icon_bytes().lock() {
         *guard = png_bytes.clone();
     }
@@ -5472,9 +5646,10 @@ pub async fn set_app_theme_icon(
 
             if let Some(mtm) = MainThreadMarker::new() {
                 let ns_app = NSApplication::sharedApplication(mtm);
-                unsafe {
-                    let ns_data = NSData::with_bytes(&mac_bytes);
-                    if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
+                let ns_data = NSData::with_bytes(&mac_bytes);
+                if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
+                    // SAFETY: Verified on AppKit main thread via `MainThreadMarker`; `ns_img` is a valid retained `NSImage`.
+                    unsafe {
                         ns_app.setApplicationIconImage(Some(&ns_img));
                     }
                 }

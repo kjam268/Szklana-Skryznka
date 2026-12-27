@@ -113,6 +113,13 @@ export const OnAir: React.FC = () => {
   const [timeStr, setTimeStr] = useState(new Date().toLocaleTimeString("en-US", { hour12: false }));
   const [localProgress, setLocalProgress] = useState(0);
   const localProgressRef = useRef<number>(0);
+  const hlsRetryCountRef = useRef<number>(0);
+  const hlsRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (hlsRetryTimerRef.current) clearTimeout(hlsRetryTimerRef.current);
+    };
+  }, []);
   useEffect(() => { localProgressRef.current = localProgress; }, [localProgress]);
   const [remainingTimeStr, setRemainingTimeStr] = useState("00:00:00");
   const [comingPrograms, setComingPrograms] = useState<ScheduleEntryDetails[]>([]);
@@ -778,7 +785,7 @@ export const OnAir: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => openUrl(playerUrl).catch(() => window.open(playerUrl, "_blank"))}
+              onClick={() => openUrl(playerUrl).catch(() => window.open(playerUrl, "_blank", "noopener,noreferrer"))}
               className="flex items-center space-x-1 px-2.5 py-1.5 bg-gray-900 text-gray-400 hover:text-accent hover:bg-gray-800 transition-all border-l border-gray-700"
               title="Open in browser"
             >
@@ -857,6 +864,7 @@ export const OnAir: React.FC = () => {
                         onCanPlay={(e) => {
                           const v = e.target as HTMLVideoElement;
                           // Jump to live edge when connecting or resuming from standby
+                          hlsRetryCountRef.current = 0;
                           if (v.seekable.length > 0 && Math.abs(v.seekable.end(0) - v.currentTime) > 6) {
                             v.currentTime = v.seekable.end(0);
                           }
@@ -868,12 +876,17 @@ export const OnAir: React.FC = () => {
                           }
                         }}
                         onError={() => {
-                          // Stream may have restarted on backend — seamlessly reattach after brief backoff
-                          setTimeout(() => {
+                          // Bounded exponential backoff retry (max 5 attempts)
+                          const attempt = hlsRetryCountRef.current;
+                          if (attempt >= 5 || !currentPlayingFileRef.current) return;
+                          hlsRetryCountRef.current = attempt + 1;
+                          if (hlsRetryTimerRef.current) clearTimeout(hlsRetryTimerRef.current);
+                          const delayMs = Math.min(1500 * Math.pow(2, attempt), 12000);
+                          hlsRetryTimerRef.current = setTimeout(() => {
                             if (currentPlayingFileRef.current) {
                               setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}`);
                             }
-                          }, 1500);
+                          }, delayMs);
                         }}
                       />
                     ) : (

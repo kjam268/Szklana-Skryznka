@@ -18,25 +18,34 @@ pub async fn init_db(app_handle: &tauri::AppHandle) -> Result<SqlitePool, Box<dy
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700));
+        if let Err(e) = fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700)) {
+            tracing::warn!("Failed to set 0700 permissions on app_dir: {}", e);
+        }
     }
 
-    // 3. Construct the database URL/path
+    // 3. Construct the database URL/path (create atomically with 0600 on Unix)
     let db_path = app_dir.join("szklana_skryznka.db");
-
-    // Create the file if it doesn't exist
     if !db_path.exists() {
-        fs::File::create(&db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&db_path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::File::create(&db_path)?;
+        }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
-        for suffix in ["-wal", "-shm"] {
-            let sibling = app_dir.join(format!("szklana_skryznka.db{}", suffix));
-            if sibling.exists() {
-                let _ = fs::set_permissions(&sibling, fs::Permissions::from_mode(0o600));
-            }
+        if let Err(e) = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)) {
+            tracing::warn!("Failed to set 0600 permissions on db_path: {}", e);
         }
     }
 
@@ -61,37 +70,63 @@ pub async fn init_db(app_handle: &tauri::AppHandle) -> Result<SqlitePool, Box<dy
         for suffix in ["", "-wal", "-shm"] {
             let f = app_dir.join(format!("szklana_skryznka.db{}", suffix));
             if f.exists() {
-                let _ = fs::set_permissions(&f, fs::Permissions::from_mode(0o600));
+                if let Err(e) = fs::set_permissions(&f, fs::Permissions::from_mode(0o600)) {
+                    tracing::warn!("Failed to set 0600 permissions on {:?}: {}", f, e);
+                }
             }
         }
     }
 
-    // 6. Run migrations
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await?;
-
-    // Schema updates: Safe alterations utilizing pragma_table_info to prevent log exceptions
-    add_column_if_missing(&pool, "media_files", "audio_tracks", "TEXT").await;
-    add_column_if_missing(&pool, "media_files", "embedded_subtitles", "TEXT").await;
-    add_column_if_missing(&pool, "media_files", "color_space", "TEXT").await;
-    add_column_if_missing(&pool, "media_files", "color_transfer", "TEXT").await;
-    add_column_if_missing(&pool, "media_files", "color_primaries", "TEXT").await;
-    add_column_if_missing(&pool, "media_files", "video_profile", "TEXT").await;
-    add_column_if_missing(&pool, "media_files", "video_level", "INTEGER").await;
-    add_column_if_missing(&pool, "media_files", "audio_sample_rate", "TEXT").await;
-    add_column_if_missing(&pool, "media_files", "ebur128_loudness", "REAL").await;
-    add_column_if_missing(&pool, "media_files", "vmaf_score", "REAL").await;
-    
-    add_column_if_missing(&pool, "media_items", "rt_score", "TEXT").await;
-    add_column_if_missing(&pool, "media_items", "imdb_score", "TEXT").await;
-    add_column_if_missing(&pool, "media_items", "imdb_id", "TEXT").await;
-    add_column_if_missing(&pool, "media_items", "play_count", "INTEGER DEFAULT 0").await;
+    // 6. Run migrations safely on both fresh installs and existing databases
+    run_db_migrations(&pool).await?;
 
     // Seed 100k movies reference database
     seed_movies_if_empty(&pool).await?;
 
     Ok(pool)
+}
+
+pub async fn run_db_migrations(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let migrator = sqlx::migrate!("./migrations");
+
+    // Ensure `media_items.imdb_id` exists BEFORE `20261225000000_perf_indexes.sql` runs
+    // (on fresh installs `20260621000000_init.sql` creates `media_items` without `imdb_id`).
+    let has_migrations_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations'"
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+
+    if has_migrations_table == 0 {
+        if let Some(init_mig) = migrator.migrations.iter().find(|m| m.version == 20260621000000) {
+            sqlx::raw_sql(&init_mig.sql).execute(pool).await?;
+            add_column_if_missing(pool, "media_items", "imdb_id", "TEXT").await;
+        }
+    } else {
+        add_column_if_missing(pool, "media_items", "imdb_id", "TEXT").await;
+    }
+
+    migrator.run(pool).await?;
+
+    // Schema updates: Safe alterations utilizing pragma_table_info to prevent log exceptions
+    add_column_if_missing(pool, "media_files", "audio_tracks", "TEXT").await;
+    add_column_if_missing(pool, "media_files", "embedded_subtitles", "TEXT").await;
+    add_column_if_missing(pool, "media_files", "color_space", "TEXT").await;
+    add_column_if_missing(pool, "media_files", "color_transfer", "TEXT").await;
+    add_column_if_missing(pool, "media_files", "color_primaries", "TEXT").await;
+    add_column_if_missing(pool, "media_files", "video_profile", "TEXT").await;
+    add_column_if_missing(pool, "media_files", "video_level", "INTEGER").await;
+    add_column_if_missing(pool, "media_files", "audio_sample_rate", "TEXT").await;
+    add_column_if_missing(pool, "media_files", "ebur128_loudness", "REAL").await;
+    add_column_if_missing(pool, "media_files", "vmaf_score", "REAL").await;
+
+    add_column_if_missing(pool, "media_items", "rt_score", "TEXT").await;
+    add_column_if_missing(pool, "media_items", "imdb_score", "TEXT").await;
+    add_column_if_missing(pool, "media_items", "imdb_id", "TEXT").await;
+    add_column_if_missing(pool, "media_items", "play_count", "INTEGER DEFAULT 0").await;
+
+    Ok(())
 }
 
 async fn add_column_if_missing(pool: &SqlitePool, table: &str, column: &str, col_type: &str) {
@@ -216,4 +251,37 @@ pub async fn seed_movies_if_empty(pool: &SqlitePool) -> Result<(), sqlx::Error> 
     tx.commit().await?;
     info!("Successfully seeded 100,000 movies reference database.");
     Ok(())
+}
+
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fresh_install_migrations_succeed_without_imdb_id_crash() {
+        let tmp_db = std::env::temp_dir().join(format!("szklana_fresh_{}.db", uuid::Uuid::new_v4()));
+        std::fs::File::create(&tmp_db).unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(&tmp_db)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        run_db_migrations(&pool).await.expect("Fresh-install migrations must succeed");
+
+        // Verify idx_media_items_imdb_id and media_items.imdb_id both exist
+        let idx_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_media_items_imdb_id'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(idx_count, 1);
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&tmp_db);
+    }
 }

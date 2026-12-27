@@ -1,9 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "tv-client",
-  "description": "Least-privilege capability for the bare TV client playback window",
+  "description": "Least-privilege capability for the bare TV client playback window (no event emit, no updater, no opener)",
   "windows": ["tv-client"],
   "permissions": [
-    "core:default"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-close",
+    "core:window:allow-set-focus"
   ]
 }

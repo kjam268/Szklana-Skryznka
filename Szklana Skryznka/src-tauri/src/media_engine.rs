@@ -72,6 +72,8 @@ pub fn find_ffmpeg() -> &'static str {
 fn apply_low_priority(cmd: &mut tokio::process::Command) {
     #[cfg(unix)]
     {
+        // SAFETY: `libc::setpriority(PRIO_PROCESS, 0, 15)` is a direct kernel syscall on macOS/Linux
+        // that takes no pointers and performs no heap allocation between `fork()` and `exec()`.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 15);
@@ -677,9 +679,16 @@ impl MediaReader {
 }
 
 pub async fn extract_thumbnail_frame(file_path: &str, timestamp_sec: f64) -> Result<String, String> {
+    let safe_path = validate_local_media_input(file_path)?;
+    let safe_ts = validate_non_negative_ts(timestamp_sec)?;
     let exe = find_ffmpeg();
     let out_dir = std::env::temp_dir().join("szklana_thumbnails");
     let _ = std::fs::create_dir_all(&out_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let out_file = out_dir.join(format!("thumb_{}.jpg", uuid::Uuid::new_v4()));
 
     let mut cmd = tokio::process::Command::new(exe);
@@ -687,9 +696,10 @@ pub async fn extract_thumbnail_frame(file_path: &str, timestamp_sec: f64) -> Res
     apply_low_priority(&mut cmd);
     cmd.args([
         "-nostdin",
+        "-protocol_whitelist", "file",
         "-threads", "1",
-        "-ss", &format!("{:.2}", timestamp_sec),
-        "-i", file_path,
+        "-ss", &format!("{:.2}", safe_ts),
+        "-i", &safe_path,
         "-vframes", "1",
         "-q:v", "2",
         "-y",

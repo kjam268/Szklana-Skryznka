@@ -1133,7 +1133,7 @@ const ApiKeyRow: React.FC<ApiKeyRowProps> = ({ label, desc, docsUrl, tooltip, pl
       </div>
       <button
         type="button"
-        onClick={() => openUrl(docsUrl).catch(() => window.open(docsUrl, "_blank"))}
+        onClick={() => openUrl(docsUrl).catch(() => window.open(docsUrl, "_blank", "noopener,noreferrer"))}
         className="flex items-center space-x-1 text-[9px] text-accent/60 hover:text-accent transition-colors"
       >
         <ExternalLink size={9} /><span>GET KEY</span>

@@ -97,6 +97,13 @@ export const TvClient: React.FC = () => {
   const hlsFileRef = useRef<string | null>(null);
   // Store the playout_start_sec from ffmpeg so we can sync position on connect
   const hlsPlayoutStartRef = useRef<number>(0);
+  const hlsRetryCountRef = useRef<number>(0);
+  const hlsRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (hlsRetryTimerRef.current) clearTimeout(hlsRetryTimerRef.current);
+    };
+  }, []);
 
   // Subtitles & Audio Track state
   const [subtitles, setSubtitles] = useState<SubtitleRecordInfo[]>([]);
@@ -529,6 +536,7 @@ export const TvClient: React.FC = () => {
               playsInline
               crossOrigin="anonymous"
               onCanPlay={(e) => {
+                hlsRetryCountRef.current = 0;
                 const v = e.target as HTMLVideoElement;
                 // Seek to live edge: seekable.end(0) gives the most recently transcoded position.
                 // This ensures TvClient is in sync with OnAir which is also at the live edge.
@@ -539,10 +547,15 @@ export const TvClient: React.FC = () => {
               }}
               onError={(e) => {
                 console.warn("TV Client HLS video error — reattaching:", (e.target as HTMLVideoElement).error);
-                setTimeout(() => {
+                const attempt = hlsRetryCountRef.current;
+                if (attempt >= 5) return;
+                hlsRetryCountRef.current = attempt + 1;
+                if (hlsRetryTimerRef.current) clearTimeout(hlsRetryTimerRef.current);
+                const delayMs = Math.min(1500 * Math.pow(2, attempt), 12000);
+                hlsRetryTimerRef.current = setTimeout(() => {
                   hlsFileRef.current = null;
                   setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}`);
-                }, 1500);
+                }, delayMs);
               }}
             />
           ) : (

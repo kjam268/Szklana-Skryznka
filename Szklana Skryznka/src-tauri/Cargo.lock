@@ -4501,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "szklana-skryznka"
-version = "0.9.4"
+version = "0.9.6"
 dependencies = [
  "chrono",
  "libc",
