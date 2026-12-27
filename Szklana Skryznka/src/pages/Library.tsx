@@ -700,11 +700,22 @@ export const Library: React.FC = () => {
   };
 
   const getSeasonNumber = (title: string): number => {
-    const match = title.match(/ - S(\d{2})E\d{2}/i);
+    const match = title.match(/S(\d{1,3})\s*E\d{1,4}/i) || title.match(/\b(\d{1,2})x\d{1,4}\b/i);
     if (match) {
-      return parseInt(match[1]);
+      return parseInt(match[1], 10);
     }
     return 1;
+  };
+
+  const getEpisodeNumber = (title: string): number => {
+    const match =
+      title.match(/S\d{1,3}\s*E(\d{1,4})/i) ||
+      title.match(/\b\d{1,2}x(\d{1,4})\b/i) ||
+      title.match(/\b(?:ep(?:isode)?\.?|e)\s*(\d{1,4})\b/i);
+    if (match) {
+      return parseInt(match[1], 10);
+    }
+    return Number.MAX_SAFE_INTEGER;
   };
 
   // Defer search input so typing stays responsive even across 15,000+ items
@@ -1302,8 +1313,33 @@ export const Library: React.FC = () => {
               });
 
               if (selectedSeason !== null) {
-                // Render Level 3: Episodes of the selected Season
-                const seasonEpisodes = groupedSeasons[selectedSeason] || [];
+                // Render Level 3: Episodes of the selected Season (default: show order E01, E02, E03...)
+                const epDir = sortDirection === "asc" ? 1 : -1;
+                const numOrder = sortDirection === "desc" ? 1 : -1;
+                const seasonEpisodes = [...(groupedSeasons[selectedSeason] || [])].sort((a, b) => {
+                  const epDiff = getEpisodeNumber(a.item.title) - getEpisodeNumber(b.item.title);
+                  if (sortBy === "alphabetical") {
+                    if (epDiff !== 0) return epDiff * epDir;
+                    return a.item.title.localeCompare(b.item.title, undefined, { numeric: true }) * epDir;
+                  }
+                  if (sortBy === "quality_score") {
+                    const diff = ((b.files?.[0]?.quality_score ?? 0) - (a.files?.[0]?.quality_score ?? 0)) * numOrder;
+                    if (diff !== 0) return diff;
+                  } else if (sortBy === "imdb_score") {
+                    const diff = (parseFloat(b.item.imdb_score || "0") - parseFloat(a.item.imdb_score || "0")) * numOrder;
+                    if (diff !== 0) return diff;
+                  } else if (sortBy === "rotten_tomatoes") {
+                    const diff = (parseInt(b.item.rt_score?.replace("%", "") || "0") - parseInt(a.item.rt_score?.replace("%", "") || "0")) * numOrder;
+                    if (diff !== 0) return diff;
+                  } else if (sortBy === "duration") {
+                    const diff = ((b.item.runtime ?? 0) - (a.item.runtime ?? 0)) * numOrder;
+                    if (diff !== 0) return diff;
+                  } else if (sortBy === "release_date") {
+                    const diff = ((b.item.year ?? 0) - (a.item.year ?? 0)) * numOrder;
+                    if (diff !== 0) return diff;
+                  }
+                  return epDiff !== 0 ? epDiff : a.item.title.localeCompare(b.item.title, undefined, { numeric: true });
+                });
                 return (
                   <div className="space-y-4">
                     <div className="flex items-center space-x-3 mb-2">

@@ -246,11 +246,25 @@ export const Grid: React.FC = () => {
   const deferredSearchQuery = useDeferredValue(searchQuery);
 
   // Memoize Library drawer render list so drag-over never re-filters 15k+ items
+  // Sort TV episodes in numeric show order (S01E01, S01E02, ..., S01E10, S02E01)
   const drawerShowEpisodes = useMemo(() => {
     if (!isDrawerOpen || !activeShowName) return [];
+    const getEpKey = (title: string): [number, number] => {
+      const m = title.match(/S(\d{1,3})\s*E(\d{1,4})/i) || title.match(/\b(\d{1,2})x(\d{1,4})\b/i);
+      if (m) return [parseInt(m[1], 10), parseInt(m[2], 10)];
+      const epOnly = title.match(/\b(?:ep(?:isode)?\.?|e)\s*(\d{1,4})\b/i);
+      if (epOnly) return [1, parseInt(epOnly[1], 10)];
+      return [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
+    };
     return items
       .filter((details) => details.item.media_type === "Episode" && getShowName(details.item.title) === activeShowName)
-      .sort((a, b) => a.item.title.localeCompare(b.item.title));
+      .sort((a, b) => {
+        const [sA, eA] = getEpKey(a.item.title);
+        const [sB, eB] = getEpKey(b.item.title);
+        if (sA !== sB) return sA - sB;
+        if (eA !== eB) return eA - eB;
+        return a.item.title.localeCompare(b.item.title, undefined, { numeric: true });
+      });
   }, [isDrawerOpen, activeShowName, items]);
 
   const drawerRenderList = useMemo(() => {
