@@ -272,27 +272,33 @@ All commands are registered in `src-tauri/src/lib.rs` and implemented in `src-ta
 
 ## 7. HLS Transcoding Pipeline & HTTP Server (Port 8098)
 
-`commands::start_hls_server` binds a multithreaded TCP HTTP/1.1 server on `127.0.0.1:8098`.
+`commands::start_hls_server` binds a hardened multithreaded TCP HTTP/1.1 server on `0.0.0.0:8098` (with `Host` header DNS-rebinding validation, looped `\r\n\r\n` header reads, `X-Content-Type-Options: nosniff`, and strict CORS allowlist).
 
 ### Endpoints
 | Endpoint | Method | Description |
 |---|---|---|
-| `/player` | `GET` | Self-contained HTML5 live player using `hls.js` (with Safari native fallback), HTML-escaped metadata overlay, clock, and exponential-backoff reconnect. |
-| `/api/now-playing` | `GET` | Returns JSON `NowPlayingInfo` (`title`, `media_type`, `year`, `director`, `synopsis`, `poster_url`, `duration`, `position`, `next_title`, `next_year`, `started_at`). |
-| `/api/poster?path=...` | `GET` | Serves local poster images (restricted to `.jpg`/`.jpeg`/`.png`/`.webp`, traversal-blocked, `Access-Control-Allow-Origin: http://127.0.0.1:8098`). |
-| `/hls/stream.m3u8` | `GET` / `HEAD` | Rewrites absolute segment paths from FFmpeg to `http://127.0.0.1:8098/hls/...`; returns `503 Service Unavailable` with `Retry-After: 1` while warming up. |
-| `/hls/stream-XXXXX.ts` | `GET` / `HEAD` | Serves MPEG-TS segments (`video/mp2t`, traversal-blocked). |
-| `/media_file?path=...` | `GET` | HTTP Byte-Range (`206 Partial Content`) local media proxy (restricted to media/subtitle extensions, traversal-blocked, restricted CORS). |
+| `/player` | `GET` | 100% offline-capable HTML5 live player using locally bundled `/assets/hls.min.js` (with Safari native fallback), strict `Content-Security-Policy`, DOM-safe menus (`createElement`), 5s auto-hide overlay, 2-minute intro card, and EN/FR localization. |
+| `/assets/hls.min.js` | `GET` | Locally bundled pinned `hls.js@1.5.20` served via `include_bytes!` (zero external CDN dependency). |
+| `/api/favicon`, `/favicon.ico` | `GET` | Serves the active celebration's full-theme PNG icon or the default Szklana Skryznka logo. |
+| `/api/now-playing` | `GET` | Returns JSON `NowPlayingInfo` (`title`, `media_type`, `year`, `director`, `synopsis`, `poster_url`, `duration`, `position`, `next_title`, `next_year`, `started_at`, `audio_tracks`, `active_audio_track`, `subtitles`, `sub_style`, `app_lang`). |
+| `/api/poster?path=...` | `GET` | Serves local poster images strictly canonicalized inside `app_data_dir/posters` (`.jpg`/`.jpeg`/`.png`/`.webp`). |
+| `/api/subtitle?id=...` | `GET` | Serves time-shifted WebVTT for external or embedded MKV subtitle tracks (`Weak`-ref singleflight lock + private `app_data_dir/sub_cache` capped at 200 files / 50 MB, 50s write timeout). |
+| `/api/switch-audio?track=N` | `POST` | Restarts live HLS transcode on selected audio track. Protected against CSRF: requires `POST`, trusted `Origin`, `X-Szklana-Action: switch-audio` header, and `track_idx` bounds check. |
+| `/hls/stream.m3u8` | `GET` / `HEAD` | Rewrites segment paths and serves atomic `temp_file` HLS playlist; returns `503` with `Retry-After: 1` while warming up. |
+| `/hls/stream-XXXXX.ts` | `GET` / `HEAD` | Serves MPEG-TS segments (`video/mp2t`, canonicalized strictly inside `hls_out`). |
+| `/media_file?path=...` | `GET` | HTTP Byte-Range (`206 Partial Content`) local media proxy strictly restricted to canonical regular files registered in SQLite `media_files` (`.ts`/symlinks/unregistered paths blocked). |
 
 ### FFmpeg Quality Presets (`settings.hls_quality`)
-| Preset | Video Codec | Bitrate | Scale | Thread Caps |
-|---|---|---|---|---|
-| `low` | `libx264` (`veryfast`) | `1500k` | `scale=-2:720` | `-threads 4`, `x264 threads=4:lookahead_threads=2` |
-| `standard` (default) | `libx264` (`veryfast`) | `3000k` (`4000k` if 4K) | `scale=-2:1080` if 4K | `-threads 4`, `x264 threads=4:lookahead_threads=2` |
-| `high` | `libx264` (`veryfast`) | `6000k` | `scale=-2:1080` if 4K | `-threads 4`, `x264 threads=4:lookahead_threads=2` |
-| `passthrough` | `copy` | Original | Original | `-threads 4` |
+All presets pass `-protocol_whitelist file`, `-loglevel warning -nostats`, `-pix_fmt yuv420p -profile:v high -preset superfast` (ensuring 10-bit anime MKVs decode smoothly in browsers), and `-readrate 1 -readrate_initial_burst 12 -readrate_catchup 1.5`.
 
-Audio is normalized to AAC Stereo `128k` / `44.1 kHz` with 4-second `independent_segments` (`-hls_list_size 20`).
+| Preset | Video Codec | Bitrate | Scale |
+|---|---|---|---|
+| `low` | `libx264` (`superfast`) | `1500k` | `scale=-2:720` |
+| `standard` (default) | `libx264` (`superfast`) | `3200k` (`4500k` if 4K) | `scale=-2:1080` if 4K |
+| `high` | `libx264` (`superfast`) | `6000k` | `scale=-2:1080` if 4K |
+| `passthrough` | `copy` | Original | Original |
+
+Audio is normalized to AAC Stereo `128k` / `44.1 kHz` with 4-second `independent_segments` (`-hls_list_size 20`, `-hls_delete_threshold 12`). Process-group lifecycle uses checked `setsid()` + verified `killpg()` under canonical lock ordering (`process` → `current_file`) and 8 KiB tail-bounded error logs.
 
 ---
 
@@ -381,29 +387,36 @@ npx tauri signer generate -w ~/.tauri/szklana-skryznka.key
 
 ### Publishing a New Release
 
-1. Bump the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
-2. Commit and push a version tag:
+1. Sync all manifests (`package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`) and `Cargo.lock` with one command:
    ```bash
-   git tag v0.8.1
-   git push origin v0.8.1
+   cd "Szklana Skryznka"
+   npm run sync-version -- 0.9.6
+   cd src-tauri && cargo update --workspace --offline
    ```
-3. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically builds & signs:
-   - macOS Apple Silicon (`aarch64-apple-darwin`)
-   - macOS Intel (`x86_64-apple-darwin`)
-   - Windows x64 (`x86_64-pc-windows-msvc`)
-   and publishes the installers + `latest.json` to GitHub Releases.
+2. Commit, push `main`, and push the matching tag:
+   ```bash
+   git add -A && git commit -m "chore: release v0.9.6"
+   git push origin main && git tag v0.9.6 && git push origin v0.9.6
+   ```
+3. [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs `scripts/sync-version.mjs`, verifies SHA-256 checksums for all macOS & Windows FFmpeg static binaries (`b6.1.1`), builds macOS Apple Silicon (`aarch64-apple-darwin`) and Intel (`x86_64-apple-darwin`, cross-compiled on `macos-latest`) plus Windows x64 (`x86_64-pc-windows-msvc`), signs the Tauri Auto-Updater archives, and publishes installers + `latest.json` to GitHub Releases.
 
 ---
 
 ## 12. Security Model & Capabilities
 
-- **Tauri Capabilities** (`src-tauri/capabilities/default.json`): Explicitly scoped to `["main", "tv-client"]` with `core:default`, `opener:default`, `updater:default`, and `process:default`.
-- **SQL Injection Prevention**: All dynamic queries (`apply_template`, `get_smart_suggestions`, etc.) use `sqlx` bound parameters (`QueryBuilder::push_bind` / `.bind()`).
-- **Local HTTP Server Hardening (`127.0.0.1:8098`)**:
-  - Bound strictly to loopback (`127.0.0.1`).
-  - `/api/poster` and `/media_file` reject `..` path traversal, allowlist only image or media/subtitle extensions, and restrict `Access-Control-Allow-Origin` to `http://127.0.0.1:8098`.
-  - `/player` escapes all dynamic metadata fields before DOM insertion to prevent XSS.
-- **Cryptographic Updates**: Updater artifacts are verified with Minisign before installation.
+- **Window-Isolated Tauri Capabilities:**
+  - `src-tauri/capabilities/default.json` grants `main` (`core:default`, `opener:default`, `updater:default`, `process:default`).
+  - `src-tauri/capabilities/tv-client.json` restricts `tv-client` to minimal playback permissions (`core:event:allow-listen`, `core:event:allow-unlisten`, fullscreen/close/focus — **no** `emit`, `updater`, `opener`, or `process`).
+  - Privileged IPC commands (`purge_database`, `scan_library`, `stop_scan`, `delete_media`, `import_subtitle`, `remove_watched_path`, `get_setting` secrets, `set_setting`, `set_app_theme_icon`, `quit_app`) enforce `require_main_window(&window)` as defense-in-depth.
+- **Tightened CSP & `assetProtocol.scope` (`tauri.conf.json`):** `object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`; static asset scope limited to `$APPDATA/posters/**/*`, `$APPDATA/backdrops/**/*`, `$HOME/Movies/**/*`, `$HOME/Videos/**/*` (never `$APPDATA/**/*`).
+- **Filesystem & Subprocess Hardening:**
+  - `szklana_skryznka.db` (`-wal`/`-shm`) created with `0600` and `app_data_dir` with `0700` on Unix.
+  - All FFmpeg/FFprobe invocations enforce canonical local files, `-protocol_whitelist file`, and finite non-negative timestamps.
+  - `import_subtitle` & `read_subtitle_file_tolerant` enforce canonical regular files, subtitle extension allowlist, and a hard 5 MB read cap.
+  - `walk_dir` skips symlinks and caps recursion depth at 64.
+- **SQL Injection & Transaction Safety:** All queries use `sqlx` bound parameters; destructive/multi-step mutations (`purge_database`, `merge_duplicate_item_ids`, `record_movie_played`) execute atomically in SQLite transactions; fresh-install migrations are verified by automated tests (`db::db_tests::fresh_install_migrations_succeed_without_imdb_id_crash`).
+- **Local HTTP Server Hardening (`:8098`):** `Host` header DNS-rebinding check, `POST` + `Origin` + `X-Szklana-Action` CSRF guard on `/api/switch-audio`, locally bundled `hls.min.js`, strict CSP, `X-Content-Type-Options: nosniff`, and DB-registered file containment on `/media_file`.
+- **Cryptographic Updates:** Updater artifacts are verified with Minisign before installation; CI enforces `cargo test --lib` (24 tests), `cargo clippy --all-targets -- -D warnings`, `cargo audit`, and `npm audit --audit-level=high`.
 
 ---
 
@@ -412,11 +425,14 @@ npx tauri signer generate -w ~/.tauri/szklana-skryznka.key
 ```bash
 cd "Szklana Skryznka"
 
-# Frontend typecheck & production bundle
-npx tsc --noEmit && npm run build
+# Frontend typecheck, audit & production bundle
+npm audit --audit-level=high && npx tsc --noEmit && npm run build
 
-# Rust compile check & linter
-cd src-tauri && cargo check && cargo clippy --all-targets
+# Rust tests, strict Clippy (including documented unsafe) & security audit
+cd src-tauri
+cargo test --lib
+cargo clippy --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+cargo audit
 
 # Launch full desktop app in dev mode
 cd .. && npm run tauri dev

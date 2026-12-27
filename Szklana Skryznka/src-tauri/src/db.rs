@@ -49,17 +49,21 @@ pub async fn init_db(app_handle: &tauri::AppHandle) -> Result<SqlitePool, Box<dy
         }
     }
 
-    // 4. Configure connection options (enforce foreign keys and add busy_timeout retry lock configuration)
+    // 4. Configure connection options (WAL, 64 MB page cache, 256 MB mmap, in-memory temp B-trees)
     let options = SqliteConnectOptions::new()
         .filename(db_path)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
         .busy_timeout(std::time::Duration::from_secs(5))
-        .foreign_keys(true);
+        .foreign_keys(true)
+        .pragma("cache_size", "-64000")
+        .pragma("temp_store", "MEMORY")
+        .pragma("mmap_size", "268435456")
+        .pragma("wal_autocheckpoint", "1000");
 
     // 5. Connect and build the pool
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(10)
         .connect_with(options)
         .await?;
 

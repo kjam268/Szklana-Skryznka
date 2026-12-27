@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useDiagnosticsStore, useLibraryStore } from "../store";
 import { BarChart3, RefreshCw, FileWarning, Copy, Play, Film, Clock, Award, ShieldCheck, Flame, Tv, History } from "lucide-react";
@@ -49,15 +49,23 @@ export const Health: React.FC = () => {
 
   const totalItems = items.length || 1;
 
-  // Calculate total station play count & total runtime
-  const totalPlayCount = items.reduce((acc, item) => acc + (item.item.play_count || 0), 0);
-  const totalRuntimeSeconds = items.reduce((acc, item) => acc + (item.item.runtime || 0), 0);
-  const totalRuntimeHours = Math.round(totalRuntimeSeconds / 3600);
-
-  // Top played items sorted by play count descending
-  const topPlayedItems = [...items]
-    .sort((a, b) => (b.item.play_count || 0) - (a.item.play_count || 0))
-    .slice(0, 10);
+  // Memoized station play count, total runtime & top-10 leaderboard (avoids re-sorting 15k items on sub-tab switches)
+  const { totalPlayCount, totalRuntimeHours, topPlayedItems } = useMemo(() => {
+    let plays = 0;
+    let runtimeSec = 0;
+    for (const entry of items) {
+      plays += entry.item.play_count || 0;
+      runtimeSec += entry.item.runtime || 0;
+    }
+    const top10 = [...items]
+      .sort((a, b) => (b.item.play_count || 0) - (a.item.play_count || 0))
+      .slice(0, 10);
+    return {
+      totalPlayCount: plays,
+      totalRuntimeHours: Math.round(runtimeSec / 3600),
+      topPlayedItems: top10,
+    };
+  }, [items]);
 
   // Calculate percentages for metadata coverage
   const getPercentage = (missingCount: number) => {

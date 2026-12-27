@@ -353,6 +353,11 @@ export const TvClient: React.FC = () => {
     };
   }, [selectedSubtitleId, subtitles, activeEntry?.file_path]);
 
+  const playoutPosMsRef = useRef<number>(0);
+  useEffect(() => {
+    playoutPosMsRef.current = playoutState?.playout_position_ms ?? 0;
+  }, [playoutState?.playout_position_ms]);
+
   // Update active subtitle cue text on playback tick with high frequency
   useEffect(() => {
     if (currentCues.length === 0) {
@@ -370,8 +375,8 @@ export const TvClient: React.FC = () => {
         const startMs = new Date(activeEntry.start_time).getTime();
         const nowMs = Date.now();
         currentSec = Math.max(0, (nowMs - startMs) / 1000);
-      } else if (playoutState?.playout_position_ms) {
-        currentSec = playoutState.playout_position_ms / 1000;
+      } else if (playoutPosMsRef.current) {
+        currentSec = playoutPosMsRef.current / 1000;
       }
 
       const match = currentCues.find(c => currentSec >= c.start && currentSec <= c.end);
@@ -380,16 +385,18 @@ export const TvClient: React.FC = () => {
 
     const interval = setInterval(updateCue, 200);
     return () => clearInterval(interval);
-  }, [currentCues, activeEntry?.start_time, playoutState?.playout_position_ms]);
+  }, [currentCues, activeEntry?.start_time]);
 
   // Poll get_hls_status — pick up stream started by OnAir Monitor.
   // If no stream is running but we have an active EPG entry, auto-start the transcoder
   // so TvClient works independently without requiring OnAir to be open.
   const autoStartFileRef = useRef<string | null>(null);
   useEffect(() => {
+    let cancelled = false;
     const poll = async () => {
       try {
         const status = await invoke<HlsStatus>("get_hls_status");
+        if (cancelled) return;
         if (status.is_streaming && status.current_file) {
           // Stream already running (by OnAir or a previous auto-start) — detect file OR restart changes
           const streamSig = `${status.current_file}|${status.playout_start_sec.toFixed(1)}`;
@@ -401,7 +408,7 @@ export const TvClient: React.FC = () => {
         } else {
           // No stream running — auto-start if we have an active non-audio file
           const filePath = playoutState?.active_entry?.file_path;
-          const posMs = playoutState?.playout_position_ms ?? 0;
+          const posMs = playoutPosMsRef.current;
           if (filePath && filePath !== autoStartFileRef.current && !isAudioOnly) {
             autoStartFileRef.current = filePath;
             hlsFileRef.current = null; // will be set after transcode starts
@@ -412,8 +419,10 @@ export const TvClient: React.FC = () => {
                 audioTrackIndex: null,
                 channelId: activeChannelId || channels[0]?.id || "chan_default",
               });
+              if (cancelled) return;
               // Fetch updated status to get the real hls_url
               const newStatus = await invoke<HlsStatus>("get_hls_status");
+              if (cancelled) return;
               hlsFileRef.current = `${newStatus.current_file}|${newStatus.playout_start_sec.toFixed(1)}`;
               hlsPlayoutStartRef.current = newStatus.playout_start_sec;
               setHlsSrc(`${newStatus.hls_url}?t=${Date.now()}`);
@@ -437,8 +446,11 @@ export const TvClient: React.FC = () => {
 
     poll();
     const id = setInterval(poll, 5000);
-    return () => clearInterval(id);
-  }, [playoutState?.active_entry?.file_path, playoutState?.playout_position_ms, isAudioOnly]);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [playoutState?.active_entry?.file_path, isAudioOnly]);
 
   // HLS playout effect: on src change, ensure video plays immediately
   const tvHlsVideoRef = useRef<HTMLVideoElement>(null);

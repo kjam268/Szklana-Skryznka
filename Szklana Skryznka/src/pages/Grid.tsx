@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { Calendar, ChevronLeft, ChevronRight, Menu, Search, X, Film, Radio, Layout } from "lucide-react";
-import { useLibraryStore, useChannelStore, useNotificationStore, MediaItemDetails, useScheduleStore } from "../store";
+import { useLibraryStore, useChannelStore, useNotificationStore, MediaItemDetails } from "../store";
 import { TemplatesPanel } from "../components/TemplatesPanel";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useKeyBindings } from "../utils/keybindings";
@@ -24,9 +24,12 @@ export const Grid: React.FC = () => {
     file_path: string | null;
   }
 
-  const { items, fetchItems } = useLibraryStore();
-  const { channels, fetchChannels, activeChannelId, setActiveChannelId } = useChannelStore();
-  const { } = useScheduleStore();
+  const items = useLibraryStore((s) => s.items);
+  const fetchItems = useLibraryStore((s) => s.fetchItems);
+  const channels = useChannelStore((s) => s.channels);
+  const fetchChannels = useChannelStore((s) => s.fetchChannels);
+  const activeChannelId = useChannelStore((s) => s.activeChannelId);
+  const setActiveChannelId = useChannelStore((s) => s.setActiveChannelId);
   const showToast = useNotificationStore((state) => state.showToast);
 
 
@@ -95,24 +98,26 @@ export const Grid: React.FC = () => {
     }
   };
 
+  // Load channels and library once on mount (do not re-fetch 15k library items on week/channel navigation)
+  useEffect(() => {
+    fetchChannels();
+    if (useLibraryStore.getState().items.length === 0) {
+      fetchItems();
+    }
+  }, [fetchChannels, fetchItems]);
+
+  // Fetch only the 7-day schedule slice when week or channel changes
   useEffect(() => {
     let cancelled = false;
-    fetchChannels();
-    // Ensure default channel is initialized in the DB before fetching/writing schedules
     invoke("get_channel_status")
       .then(() => {
-        if (cancelled) return;
-        fetchItems();
-        fetchSchedule(channelId);
+        if (!cancelled) fetchSchedule(channelId);
       })
-      .catch((err) => {
-        console.error("Failed to initialize channel status:", err);
-        if (cancelled) return;
-        fetchItems();
-        fetchSchedule(channelId);
+      .catch(() => {
+        if (!cancelled) fetchSchedule(channelId);
       });
     return () => { cancelled = true; };
-  }, [fetchItems, startOfWeek, channelId, fetchChannels]);
+  }, [startOfWeek, channelId]);
 
 
   // Automatically scroll to the current time slot on mount/load
@@ -756,12 +761,13 @@ export const Grid: React.FC = () => {
         </div>
       )}
 
-      {/* COLLAPSIBLE SIDEBAR DRAWER */}
+      {/* COLLAPSIBLE SIDEBAR DRAWER — only mount list DOM when open so drag-over never re-diffs hidden library cards */}
       <div 
-        className={`absolute right-0 top-0 bottom-0 w-96 bg-panel/85 backdrop-blur-md border-l border-gray-800 flex flex-col justify-between p-6 z-40 transition-all duration-300 shadow-2xl ${
+        className={`absolute right-0 top-0 bottom-0 w-96 bg-panel/95 border-l border-gray-800 flex flex-col justify-between p-6 z-40 transition-all duration-300 shadow-2xl ${
           isDrawerOpen ? "translate-x-0 opacity-100" : "translate-x-full opacity-0 pointer-events-none"
         }`}
       >
+        {isDrawerOpen && (
         <div className="flex flex-col h-full justify-between overflow-hidden">
           <div className="space-y-4 flex-1 flex flex-col overflow-hidden">
             <div className="flex justify-between items-center border-b border-gray-800 pb-3">
@@ -1039,6 +1045,7 @@ export const Grid: React.FC = () => {
             </div>
           </div>
         </div>
+        )}
       </div>
       {/* TEMPLATES SIDE PANEL */}
       {showTemplates && (

@@ -157,14 +157,14 @@ The **On Air** screen is your master broadcast control room.
 ### Dedicated TV Window (`TvClient`)
 - Launched via **GO TO TV** on the On Air page.
 - Automatically tunes to your currently active channel and follows channel changes when you click **GO TO TV** again.
-- Features a clean, distraction-free fullscreen-ready canvas with a cinematic bottom hover overlay (poster, title, year, director, synopsis, media badges, and progress bar) and top-right controls (Local Pause/Resume, Audio Track, Subtitle Track).
+- Shares the same unified cinematic hover overlay as the Browser Player: auto-hides after **5 seconds** of mouse inactivity (cursor hidden), dismisses on click-outside, displays a **2-minute movie intro card** (title, year, director, synopsis) when a program starts, and provides Audio Language, Subtitle Track (including embedded MKV & formatted `<i>`/`<b>`/`<u>`/`<font>` tags), Pause/Resume, and Fullscreen controls.
 - Closing the TV Window immediately destroys it and stops its audio.
 
-### Browser Player (`http://127.0.0.1:8098/player`)
-- Accessible from Chrome, Safari, Firefox, Edge, or any browser on the machine.
-- Uses `hls.js` (with automatic Safari native HLS fallback) and automatic exponential-backoff reconnection if the broadcast hasn't started yet.
-- Polls `/api/now-playing` every 30 seconds to display live poster art, title, director, synopsis, progress bar, and "Up Next" info.
-- Includes volume slider, mute toggle, and fullscreen button.
+### Browser Player (`http://127.0.0.1:8098/player` or `http://<LAN-IP>:8098/player`)
+- Accessible from Chrome, Safari, Firefox, Edge, or any browser on your local network.
+- **100% offline-capable**: serves locally bundled `hls.min.js` (`/assets/hls.min.js`, with Safari native HLS fallback), strict `Content-Security-Policy`, and live celebration favicon (`/api/favicon`).
+- Features a centered, classy unmute prompt localized to your chosen UI language (**English / Français**), 5-second auto-hiding controls, click-outside dismissal, Audio Language & Subtitle popups, and a 2-minute movie intro card.
+- Polls `/api/now-playing` every 30 seconds to display live poster art, title, director, synopsis, and "Up Next" info.
 
 ---
 
@@ -340,24 +340,26 @@ Five sub-tabs provide deep visibility:
 
 ## 14. Settings & Integrations
 
-Open **Settings** from the sidebar (4 tabs):
+Open **Settings** from the sidebar (6 tabs):
 
 | Tab | Options |
 |---|---|
-| **METADATA APIS** | Configure and save **TMDb** (v3 key or v4 Bearer token, with live **TEST** button), **OMDb**, **AniList**, and **OpenSubtitles** API keys. Click **GET KEY** to open each provider's signup page in your browser. |
-| **BROADCAST** | Choose **HLS Transcode Quality** (`Low` 720p 1.5 Mbps, `Standard` 1080p 3 Mbps, `High` 1080p 6 Mbps, `Passthrough` direct stream copy), **Default Subtitle Language**, and **Default Audio Language**. |
-| **LIBRARY** | View and remove **Watched Directories**, or use the **Danger Zone → PURGE DATABASE** action to reset the SQLite catalog. |
-| **ABOUT** | View application version, stack info, and **Software Updates** (manually check for updates, view release notes, and install & relaunch). |
+| **API KEYS** | Configure, save, and live-**TEST** **TMDb** (v3 API Key or v4 Read Access Token, auto-detected), **OMDb**, **AniList** (optional), and **OpenSubtitles** API keys with inline format tooltips. Click **GET KEY** to open each provider's signup page. |
+| **BROADCAST** | Choose **HLS Transcode Quality** (`Low` 720p 1.5 Mbps, `Standard` 1080p 3.2 Mbps, `High` 1080p 6 Mbps, `Passthrough` direct stream copy), **Default Subtitle Language**, **Default Audio Language**, and global **Subtitle Appearance** (size, bottom/top position, text color, background box toggle, with live preview applied across On Air, TV Window, and Browser Player). |
+| **APPEARANCE** | Switch **Interface Language** (**English / Français** — updates both the desktop app and Browser Player) and toggle **Global Cultural Seasonal Themes** (`AUTO (CALENDAR)` vs `NORMAL STUDIO ONLY` to hide seasonal artwork/icons). |
+| **SHORTCUTS** | View and **rebind any keyboard shortcut** across On Air, The Grid, and General by clicking a key badge and pressing a new key, or click **RESET TO DEFAULTS**. |
+| **LIBRARY & DB** | Add (**+ ADD FOLDER**), trigger (**SCAN ALL NOW**), or remove **Watched & Auto-Scanned Directories** (automatically scanned on app startup and monitored live by the OS filesystem watcher), or use the **Danger Zone** inline 4-target database purge (`PURGE LIBRARY`, `PURGE SCHEDULES`, `ALL (KEEP SETTINGS)`, `FULL RESET`). |
+| **ABOUT** | View Git-bound application version (`v0.9.6`), check/install **Software Updates**, and — whenever a cultural celebration theme is active — read the expanded cultural essay with curated movies, series, books, and clickable reference sources on the right-hand card. |
 
 ---
 
 ## 15. System Tray & Background Automation
 
-Szklana Skryznka installs a native **System Tray / macOS Menu Bar** icon showing real-time station telemetry:
-- Current worker status (`Idle`, `Importing: XX%`, `Phase 1: Analyzing ...`, `Processing: ... (XX%)`) with a live Unicode progress bar.
-- Watched library path(s).
+Szklana Skryznka installs a native **System Tray / macOS Menu Bar** icon (which also switches to the celebration's full-theme logo during active cultural holidays, alongside the Dock/Alt-Tab icon and favicon) showing real-time station telemetry:
+- Current 5-stage worker status (`Idle`, `Stage 0: Refreshing metadata`, `Stage 1: Phase 1`, `Stage 2: Scoring`, `Stage 3: Opt-in AV1 Encoding`, `Stage 4: Fetching EN/FR Subtitles`) with a live Unicode progress bar.
+- Watched library path(s) (auto-scanned on startup + monitored live by the OS watcher).
 - API key status for TMDb, AniList, and OMDb.
-- **Pause Background Scans** checkbox (Low Resource Mode — pauses Phase 1/Phase 2 FFmpeg analysis while you game or work).
+- **Pause Background Scans** checkbox (Low Resource Mode — pauses background analysis while you game or work).
 - **Recent Analyses** submenu — click any of the 3 most recently scored titles to jump straight to it in the app.
 - **Open Szklana Skryznka** / **Quit** (cleanly terminates all FFmpeg processes).
 
@@ -376,9 +378,9 @@ Szklana Skryznka includes a cryptographically signed **Auto-Updater**:
 
 ## 17. Complete Keyboard Shortcuts Reference
 
-Shortcuts are automatically disabled whenever your cursor is focused inside a text input, textarea, or select dropdown.
+All shortcuts are **customizable in Settings → Shortcuts** and automatically disabled whenever your cursor is focused inside a text input, textarea, or select dropdown.
 
-| Key | Context | Action |
+| Default Key | Context | Action |
 |---|---|---|
 | `?` | Global | Open / close Keyboard Shortcuts cheatsheet |
 | `Esc` | Global | Close cheatsheet or item detail modal |

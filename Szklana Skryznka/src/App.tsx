@@ -3,13 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { Sidebar } from "./components/Sidebar";
 import { SplashScreen } from "./pages/SplashScreen";
 import { OnAir } from "./pages/OnAir";
-import { Library } from "./pages/Library";
-import { Grid } from "./pages/Grid";
-import { Health } from "./pages/Health";
-import { Suggestions } from "./pages/Suggestions";
-import { Watchlist } from "./pages/Watchlist";
-import { Settings } from "./pages/Settings";
-import { TvClient } from "./pages/TvClient";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { SeasonalDecorations } from "./components/SeasonalDecorations";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -19,7 +12,14 @@ import { useKeyBindings } from "./utils/keybindings";
 import { applySeasonalTheme, resolveActiveSeasonalTheme } from "./themes/seasonalThemes";
 import { Keyboard, X } from "lucide-react";
 
-// Lazy-load AG Grid heavy spreadsheet bundle (~650 KB) only when Database tab is opened
+// Lazy-load secondary routes & bare TvClient so initial startup parses only what's visible
+const Library = lazy(() => import("./pages/Library").then((m) => ({ default: m.Library })));
+const Grid = lazy(() => import("./pages/Grid").then((m) => ({ default: m.Grid })));
+const Health = lazy(() => import("./pages/Health").then((m) => ({ default: m.Health })));
+const Suggestions = lazy(() => import("./pages/Suggestions").then((m) => ({ default: m.Suggestions })));
+const Watchlist = lazy(() => import("./pages/Watchlist").then((m) => ({ default: m.Watchlist })));
+const Settings = lazy(() => import("./pages/Settings").then((m) => ({ default: m.Settings })));
+const TvClient = lazy(() => import("./pages/TvClient").then((m) => ({ default: m.TvClient })));
 const DatabaseViewer = lazy(() =>
   import("./pages/Database").then((m) => ({ default: m.DatabaseViewer }))
 );
@@ -84,7 +84,13 @@ function App() {
 
   // Bare TV client view
   const isTvClient = window.location.search.includes("view=tv");
-  if (isTvClient) return <TvClient />;
+  if (isTvClient) {
+    return (
+      <Suspense fallback={<div className="h-screen w-screen bg-black" />}>
+        <TvClient />
+      </Suspense>
+    );
+  }
 
   // Splash screen
   if (!isBooted) return <SplashScreen onComplete={() => setIsBooted(true)} />;
@@ -118,7 +124,11 @@ function App() {
         <div className="absolute inset-0 bg-[linear-gradient(rgba(18,16,16,0)_50%,rgba(0,0,0,0.15)_50%)] bg-[size:100%_4px] pointer-events-none z-40 opacity-30" />
         <UpdateBanner />
         <div className="seasonal-content-layer flex-1 flex flex-col overflow-hidden relative z-10">
-          <ErrorBoundary>{renderContent()}</ErrorBoundary>
+          <ErrorBoundary>
+            <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-gray-500 font-mono">Loading view…</div>}>
+              {renderContent()}
+            </Suspense>
+          </ErrorBoundary>
         </div>
       </main>
 

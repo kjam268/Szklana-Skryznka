@@ -2848,7 +2848,7 @@ pub async fn start_transcode(
         loop {
             if m3u8_path.exists() { return Ok(hls_url); }
             if start.elapsed().as_secs() > 15 { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         return Ok(hls_url);
     }
@@ -2958,62 +2958,68 @@ pub async fn start_transcode(
             "-map".into(), format!("0:a:{}", audio_idx),
         ]);
     }
+    let hw_enc = crate::media_engine::detect_hw_h264_encoder();
+    let push_h264_args = |args: &mut Vec<String>, target_br: &str, max_br: &str, buf_sz: &str, scale_vf: Option<&str>| {
+        match hw_enc {
+            Some("h264_videotoolbox") => {
+                args.extend([
+                    "-c:v".into(), "h264_videotoolbox".into(),
+                    "-realtime".into(), "1".into(),
+                    "-allow_sw".into(), "1".into(),
+                    "-pix_fmt".into(), "yuv420p".into(),
+                    "-profile:v".into(), "high".into(),
+                    "-b:v".into(), target_br.into(),
+                    "-maxrate".into(), max_br.into(),
+                    "-bufsize".into(), buf_sz.into(),
+                    "-g".into(), "96".into(),
+                ]);
+            }
+            Some(win_hw) => {
+                args.extend([
+                    "-c:v".into(), win_hw.into(),
+                    "-pix_fmt".into(), "yuv420p".into(),
+                    "-b:v".into(), target_br.into(),
+                    "-maxrate".into(), max_br.into(),
+                    "-bufsize".into(), buf_sz.into(),
+                    "-g".into(), "96".into(),
+                ]);
+            }
+            None => {
+                args.extend([
+                    "-c:v".into(), "libx264".into(),
+                    "-pix_fmt".into(), "yuv420p".into(),
+                    "-profile:v".into(), "high".into(),
+                    "-preset".into(), "superfast".into(),
+                    "-b:v".into(), target_br.into(),
+                    "-maxrate".into(), max_br.into(),
+                    "-bufsize".into(), buf_sz.into(),
+                    "-g".into(), "96".into(),
+                    "-keyint_min".into(), "96".into(),
+                    "-sc_threshold".into(), "0".into(),
+                ]);
+            }
+        }
+        if let Some(vf) = scale_vf {
+            args.extend(["-vf".into(), vf.into()]);
+        }
+    };
+
     match hls_quality.as_str() {
         "passthrough" => {
             args.extend(["-c:v".into(), "copy".into()]);
         }
         "low" => {
-            args.extend([
-                "-c:v".into(), "libx264".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
-                "-profile:v".into(), "high".into(),
-                "-preset".into(), "superfast".into(),
-                "-b:v".into(), "1500k".into(),
-                "-maxrate".into(), "2000k".into(),
-                "-bufsize".into(), "4000k".into(),
-                "-g".into(), "96".into(),
-                "-keyint_min".into(), "96".into(),
-                "-sc_threshold".into(), "0".into(),
-                "-vf".into(), "scale=-2:720".into(),
-            ]);
+            push_h264_args(&mut args, "1500k", "2000k", "4000k", Some("scale=-2:720"));
         }
         "high" => {
-            args.extend([
-                "-c:v".into(), "libx264".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
-                "-profile:v".into(), "high".into(),
-                "-preset".into(), "superfast".into(),
-                "-b:v".into(), "6000k".into(),
-                "-maxrate".into(), "7500k".into(),
-                "-bufsize".into(), "15000k".into(),
-                "-g".into(), "96".into(),
-                "-keyint_min".into(), "96".into(),
-                "-sc_threshold".into(), "0".into(),
-            ]);
-            if is_4k {
-                args.extend(["-vf".into(), "scale=-2:1080".into()]);
-            }
+            push_h264_args(&mut args, "6000k", "7500k", "15000k", if is_4k { Some("scale=-2:1080") } else { None });
         }
         _ => {
             // "standard" (default)
             let target_br = if is_4k { "4500k" } else { "3200k" };
             let max_br = if is_4k { "6000k" } else { "4200k" };
             let buf_sz = if is_4k { "12000k" } else { "8400k" };
-            args.extend([
-                "-c:v".into(), "libx264".into(),
-                "-pix_fmt".into(), "yuv420p".into(),
-                "-profile:v".into(), "high".into(),
-                "-preset".into(), "superfast".into(),
-                "-b:v".into(), target_br.into(),
-                "-maxrate".into(), max_br.into(),
-                "-bufsize".into(), buf_sz.into(),
-                "-g".into(), "96".into(),
-                "-keyint_min".into(), "96".into(),
-                "-sc_threshold".into(), "0".into(),
-            ]);
-            if is_4k {
-                args.extend(["-vf".into(), "scale=-2:1080".into()]);
-            }
+            push_h264_args(&mut args, target_br, max_br, buf_sz, if is_4k { Some("scale=-2:1080") } else { None });
         }
     }
     args.extend([
@@ -3023,6 +3029,7 @@ pub async fn start_transcode(
         "-ar".into(), "44100".into(),
         "-avoid_negative_ts".into(), "make_zero".into(),
         "-f".into(), "hls".into(),
+        "-hls_init_time".into(), "1".into(),
         "-hls_time".into(), "4".into(),
         "-hls_list_size".into(), "20".into(),
         "-hls_delete_threshold".into(), "12".into(),
@@ -3091,15 +3098,14 @@ pub async fn start_transcode(
         state.playout_start_sec.store(start_time_sec.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    // 9. Poll until m3u8 and first segment are ready (timeout 15s)
+    // 9. Poll until m3u8 and first segment are ready (50ms stat poll for fast TTFF, timeout 15s)
+    let first_seg_path = hls_dir.join("stream-00000.ts");
     let start_wait = std::time::Instant::now();
     loop {
         let has_m3u8 = m3u8_path.exists();
-        let has_segment = std::fs::read_dir(&hls_dir)
-            .map(|entries| entries.filter_map(|e| e.ok()).any(|e| {
-                e.file_name().to_string_lossy().ends_with(".ts")
-                    && e.metadata().map(|m| m.len()).unwrap_or(0) > 65_536
-            }))
+        let has_segment = first_seg_path
+            .metadata()
+            .map(|m| m.len() > 32_768)
             .unwrap_or(false);
 
         if has_m3u8 && has_segment { break; }
@@ -3131,7 +3137,7 @@ pub async fn start_transcode(
             *file_lock = None;
             return Err(format!("ffmpeg HLS stream timed out after 15s. Last output:\n{}", last_lines));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
     state.is_launching.store(false, Ordering::SeqCst);

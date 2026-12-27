@@ -5,13 +5,47 @@ use crate::models::{
 };
 
 pub fn find_ffprobe() -> &'static str {
-    let alt_paths = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"];
-    for p in alt_paths {
-        if std::path::Path::new(p).exists() {
-            return p;
+    static RESOLVED_FFPROBE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    RESOLVED_FFPROBE.get_or_init(|| {
+        let alt_paths = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"];
+        for p in alt_paths {
+            if std::path::Path::new(p).exists() {
+                return p;
+            }
         }
-    }
-    "ffprobe"
+        "ffprobe"
+    })
+}
+
+/// Detects whether a hardware H.264 encoder is supported by the bundled/system FFmpeg binary
+/// (cached once per process). Returns e.g. `Some("h264_videotoolbox")` on macOS or
+/// `Some("h264_nvenc")` / `Some("h264_qsv")` / `Some("h264_mf")` on Windows, or `None` for software `libx264`.
+pub fn detect_hw_h264_encoder() -> Option<&'static str> {
+    static HW_ENC: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *HW_ENC.get_or_init(|| {
+        let ffmpeg = find_ffmpeg();
+        let output = std::process::Command::new(ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        #[cfg(target_os = "macos")]
+        {
+            if stdout.contains("h264_videotoolbox") {
+                return Some("h264_videotoolbox");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for enc in ["h264_nvenc", "h264_qsv", "h264_mf"] {
+                if stdout.contains(enc) {
+                    return Some(enc);
+                }
+            }
+        }
+        let _ = stdout;
+        None
+    })
 }
 
 pub fn find_ffmpeg() -> &'static str {

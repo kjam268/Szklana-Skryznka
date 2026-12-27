@@ -252,11 +252,17 @@ pub fn run() {
                         }
                     }
 
-                    if let Ok(item_ids) = sqlx::query_scalar::<_, String>("SELECT id FROM media_items").fetch_all(&maintenance_pool).await {
-                        for mid in item_ids {
-                            let _ = scanner::check_and_clean_tags(&maintenance_pool, &mid).await;
-                        }
-                    }
+                    // Set-based Shorts tag maintenance (2 queries instead of 30k-60k per-item queries on startup)
+                    let _ = sqlx::query("INSERT OR IGNORE INTO tags (id, name) VALUES ('tag_shorts', 'Shorts')")
+                        .execute(&maintenance_pool)
+                        .await;
+                    let _ = sqlx::query(
+                        "INSERT OR IGNORE INTO media_tags (media_item_id, tag_id) \
+                         SELECT DISTINCT mf.media_item_id, (SELECT id FROM tags WHERE name = 'Shorts' LIMIT 1) \
+                         FROM media_files mf WHERE mf.duration > 0 AND mf.duration < 1800"
+                    )
+                    .execute(&maintenance_pool)
+                    .await;
                 });
 
                 // Startup auto-scan is handled cleanly once by the FS watcher loop below
@@ -1077,9 +1083,13 @@ pub fn run() {
                                 loudness,
                             );
 
-                            // Calculate real content checksum in the background
-                            let path_buf = std::path::Path::new(&file_path);
-                            let real_checksum = scanner::calculate_real_checksum(path_buf).unwrap_or_else(|_| "".to_string());
+                            // Calculate real content checksum off the Tokio worker thread (3 MB disk I/O)
+                            let path_owned = std::path::PathBuf::from(&file_path);
+                            let real_checksum = tokio::task::spawn_blocking(move || {
+                                scanner::calculate_real_checksum(&path_owned).unwrap_or_default()
+                            })
+                            .await
+                            .unwrap_or_default();
 
                             // Write final score, set quality_score_done = 1, and update all database fields to align with the new telemetry
                             let _ = sqlx::query(
@@ -1316,6 +1326,8 @@ pub fn run() {
                                 }
                                 let _ = status_item_clone.set_text("Szklana Skryznka: Idle");
                                 let _ = progress_item_clone.set_text("");
+                                // Back off when completely idle to keep background CPU < 1%
+                                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                             } else {
                                 if let Some(tray) = worker_handle.tray_by_id("main-tray") {
                                     let _ = tray.set_tooltip(Some("Szklana Skryznka: Idle".to_string()));

@@ -483,8 +483,9 @@ export const OnAir: React.FC = () => {
     }, [availableAudioTracks, selectedAudioTrackIdx, handleAudioTrackSelect]),
   });
 
-  // Inspect item details for schedule line-up
+  // Inspect item details for schedule line-up (debounced + cached to avoid ffprobe storms on cursor sweep)
   const inspectTarget = selectedInspectorItem || hoveredItem || activeEntry;
+  const inspectorProbeCacheRef = useRef<Map<string, { subs: SubtitleRecordInfo[]; audio: AudioStreamInfo[] }>>(new Map());
 
   useEffect(() => {
     if (!inspectTarget?.media_item_id) {
@@ -493,21 +494,48 @@ export const OnAir: React.FC = () => {
       return;
     }
 
-    invoke<SubtitleRecordInfo[]>("get_media_subtitles", {
-      mediaItemId: inspectTarget.media_item_id,
-      filePath: inspectTarget.file_path || null,
-    })
-      .then(res => setInspectorSubtitles(res || []))
-      .catch(() => setInspectorSubtitles([]));
-
-    // Probe real audio streams for the inspected item
-    if (inspectTarget.file_path) {
-      invoke<{ audio: AudioStreamInfo[] }>("list_media_streams", { path: inspectTarget.file_path })
-        .then(streams => setInspectorAudioTracks(streams.audio || []))
-        .catch(() => setInspectorAudioTracks([]));
-    } else {
-      setInspectorAudioTracks([]);
+    const cacheKey = `${inspectTarget.media_item_id}|${inspectTarget.file_path || ""}`;
+    const cached = inspectorProbeCacheRef.current.get(cacheKey);
+    if (cached) {
+      setInspectorSubtitles(cached.subs);
+      setInspectorAudioTracks(cached.audio);
+      return;
     }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const [subsRes, streamsRes] = await Promise.all([
+          invoke<SubtitleRecordInfo[]>("get_media_subtitles", {
+            mediaItemId: inspectTarget.media_item_id,
+            filePath: inspectTarget.file_path || null,
+          }).catch(() => [] as SubtitleRecordInfo[]),
+          inspectTarget.file_path
+            ? invoke<{ audio: AudioStreamInfo[] }>("list_media_streams", { path: inspectTarget.file_path })
+                .then((s) => s.audio || [])
+                .catch(() => [] as AudioStreamInfo[])
+            : Promise.resolve([] as AudioStreamInfo[]),
+        ]);
+        if (cancelled) return;
+        const entry = { subs: subsRes || [], audio: streamsRes || [] };
+        if (inspectorProbeCacheRef.current.size > 100) {
+          inspectorProbeCacheRef.current.clear();
+        }
+        inspectorProbeCacheRef.current.set(cacheKey, entry);
+        setInspectorSubtitles(entry.subs);
+        setInspectorAudioTracks(entry.audio);
+      } catch {
+        if (!cancelled) {
+          setInspectorSubtitles([]);
+          setInspectorAudioTracks([]);
+        }
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [inspectTarget?.media_item_id, inspectTarget?.file_path]);
 
   // Sync timer - fetch playout state every 8 seconds, update clock and progress every 1 second

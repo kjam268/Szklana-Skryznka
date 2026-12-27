@@ -71,8 +71,12 @@
 }
 
 :root[data-seasonal-theme] main .bg-panel {
-  background-color: rgb(var(--color-panel) / 0.86);
-  backdrop-filter: blur(6px);
+  background-color: rgb(var(--color-panel) / 0.90);
+}
+
+.media-card-opt {
+  content-visibility: auto;
+  contain-intrinsic-size: 200px 340px;
 }
 
 /* Lightweight GPU-only Seasonal Animations */
