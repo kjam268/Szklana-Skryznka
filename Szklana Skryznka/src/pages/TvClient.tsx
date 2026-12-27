@@ -379,8 +379,21 @@ export const TvClient: React.FC = () => {
         currentSec = playoutPosMsRef.current / 1000;
       }
 
-      const match = currentCues.find(c => currentSec >= c.start && currentSec <= c.end);
-      setActiveCueText(match ? match.text : "");
+      // Binary search sorted cues (O(log N)) and avoid redundant React state writes when unchanged
+      let lo = 0, hi = currentCues.length - 1, found = "";
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const c = currentCues[mid];
+        if (currentSec < c.start) {
+          hi = mid - 1;
+        } else if (currentSec > c.end) {
+          lo = mid + 1;
+        } else {
+          found = c.text;
+          break;
+        }
+      }
+      setActiveCueText((prev) => (prev === found ? prev : found));
     };
 
     const interval = setInterval(updateCue, 200);

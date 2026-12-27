@@ -243,11 +243,18 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   },
   saveMetadata: async (details: MediaItemDetails) => {
     await invoke("save_media", { details });
-    await get().fetchItems(true);
+    // Optimistically update in-memory item without re-fetching 15k library over IPC
+    set((state) => {
+      const idx = state.items.findIndex((i) => i.item.id === details.item.id);
+      if (idx === -1) return { items: [details, ...state.items] };
+      const next = [...state.items];
+      next[idx] = details;
+      return { items: next };
+    });
   },
   deleteItem: async (id: string) => {
     await invoke("delete_media", { id });
-    await get().fetchItems();
+    set((state) => ({ items: state.items.filter((i) => i.item.id !== id) }));
   },
   setSearchQuery: (query) => set({ searchQuery: query }),
   setSelectedType: (type) => set({ selectedType: type }),

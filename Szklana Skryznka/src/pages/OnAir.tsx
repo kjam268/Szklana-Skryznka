@@ -419,8 +419,21 @@ export const OnAir: React.FC = () => {
         currentSec = localProgressRef.current;
       }
       const adjustedTime = currentSec + (subOffsetMs / 1000);
-      const match = currentCues.find(c => adjustedTime >= c.start && adjustedTime <= c.end);
-      setActiveCueText(match ? match.text : "");
+      // Binary search sorted cues (O(log N) instead of linear .find() every 150ms)
+      let lo = 0, hi = currentCues.length - 1, found = "";
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const c = currentCues[mid];
+        if (adjustedTime < c.start) {
+          hi = mid - 1;
+        } else if (adjustedTime > c.end) {
+          lo = mid + 1;
+        } else {
+          found = c.text;
+          break;
+        }
+      }
+      setActiveCueText((prev) => (prev === found ? prev : found));
     };
 
     updateCue();

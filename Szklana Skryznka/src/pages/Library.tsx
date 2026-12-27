@@ -359,6 +359,7 @@ export const Library: React.FC = () => {
 
     return () => {
       active = false;
+      if (libDebounceTimer) clearTimeout(libDebounceTimer);
       if (unlistenLib) unlistenLib();
       if (unlistenSelect) unlistenSelect();
       if (unlistenProgress) unlistenProgress();
@@ -1133,7 +1134,7 @@ export const Library: React.FC = () => {
                                   src={(!isZeroDuration && details.item.poster_path) ? getPosterUrl(details.item.poster_path) : getFallbackPosterUrl(details.item.id)}
                                   alt={details.item.title}
                                   className="w-full h-full object-cover"
-                                  loading="lazy"
+                                  loading="lazy" decoding="async"
                                 />
 
                                 {/* Bulk select checkbox overlay */}
@@ -1361,7 +1362,7 @@ export const Library: React.FC = () => {
                               src={(!isZeroDuration && posterItem.item.poster_path) ? getPosterUrl(posterItem.item.poster_path) : getFallbackPosterUrl(posterItem.item.id)}
                               alt={`Season ${sNum}`}
                               className="w-full h-full object-cover"
-                              loading="lazy"
+                              loading="lazy" decoding="async"
                             />
                              <div className="absolute top-2 left-2 text-[9px] bg-accent/80 px-1.5 py-0.5 rounded text-background tracking-wider font-extrabold shadow border border-accent/20">
                                SEASON {sNum}
@@ -1513,7 +1514,7 @@ export const Library: React.FC = () => {
                             src={(!isZeroDuration && posterPath) ? getPosterUrl(posterPath) : getFallbackPosterUrl(showName)}
                             alt={showName}
                             className="w-full h-full object-cover"
-                            loading="lazy"
+                            loading="lazy" decoding="async"
                           />
                           <div className="absolute top-2 left-2 text-[9px] bg-accent/80 px-1.5 py-0.5 rounded text-background tracking-wider font-extrabold shadow border border-accent/20">
                             TV SHOW
@@ -1727,7 +1728,7 @@ export const Library: React.FC = () => {
                               src={(!isZeroDuration && posterPath) ? getPosterUrl(posterPath) : getFallbackPosterUrl(entry.showName)}
                               alt={entry.showName}
                               className="w-full h-full object-cover"
-                              loading="lazy"
+                              loading="lazy" decoding="async"
                             />
                             <div className="absolute top-2 left-2 text-[9px] bg-accent/80 px-1.5 py-0.5 rounded text-background tracking-wider font-extrabold shadow border border-accent/20">
                               TV SHOW
@@ -1836,7 +1837,7 @@ export const Library: React.FC = () => {
                             src={(!isZeroDuration && details.item.poster_path) ? getPosterUrl(details.item.poster_path) : getFallbackPosterUrl(details.item.id)}
                             alt={details.item.title}
                             className="w-full h-full object-cover"
-                            loading="lazy"
+                            loading="lazy" decoding="async"
                           />
 
                           {/* Bulk select checkbox overlay */}

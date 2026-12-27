@@ -1653,19 +1653,36 @@ pub async fn scan_directory(
     let api_key = crate::secrets::get_secret(pool, "tmdb_api_key").await;
     let omdb_key = crate::secrets::get_secret(pool, "omdb_api_key").await;
 
-    // 2. Gather all video files
+    // 2. Single-pass directory walk collecting both videos and subtitles keyed by parent directory (O(V + S))
     let video_extensions = ["mp4", "mkv", "avi", "mov", "webm"];
-    let mut video_paths = Vec::new();
-    walk_dir(root, &video_extensions, &mut video_paths);
-    let total_files = video_paths.len();
-
-    // 3. Gather all subtitle files
     let sub_extensions = ["srt", "ass", "vtt"];
-    let mut sub_paths = Vec::new();
-    walk_dir(root, &sub_extensions, &mut sub_paths);
+    let root_owned = root.to_path_buf();
+    let (video_paths, subs_by_dir) = tokio::task::spawn_blocking(move || {
+        let mut all_paths = Vec::new();
+        let combined_exts = ["mp4", "mkv", "avi", "mov", "webm", "srt", "ass", "vtt"];
+        walk_dir(&root_owned, &combined_exts, &mut all_paths);
+        let mut vids = Vec::new();
+        let mut subs: std::collections::HashMap<PathBuf, Vec<PathBuf>> = std::collections::HashMap::new();
+        for p in all_paths {
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()) {
+                if video_extensions.contains(&ext.as_str()) {
+                    vids.push(p);
+                } else if sub_extensions.contains(&ext.as_str()) {
+                    if let Some(parent) = p.parent() {
+                        subs.entry(parent.to_path_buf()).or_default().push(p);
+                    }
+                }
+            }
+        }
+        (vids, subs)
+    })
+    .await
+    .map_err(|e| format!("Directory walk task failed: {}", e))?;
+    let total_files = video_paths.len();
 
     let mut scanned_count = 0;
     let mut duplicate_count = 0;
+    let mut last_lib_emit = std::time::Instant::now();
 
     // Set settings
     let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_in_progress', 'true')")
@@ -1942,14 +1959,16 @@ pub async fn scan_directory(
         .await?;
 
         scanned_count += 1;
-        let _ = app.emit("library-updated", ());
+        // Throttle `library-updated` emissions during large scans (at most once every 2s)
+        if last_lib_emit.elapsed() >= std::time::Duration::from_secs(2) {
+            last_lib_emit = std::time::Instant::now();
+            let _ = app.emit("library-updated", ());
+        }
 
-        // Auto-associate subtitles
+        // Auto-associate subtitles via O(1) parent-directory bucket lookup
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let parent = path.parent().unwrap();
-        
-        for sub_path in &sub_paths {
-            if sub_path.parent() == Some(parent) {
+        if let Some(dir_subs) = path.parent().and_then(|p| subs_by_dir.get(p)) {
+            for sub_path in dir_subs {
                 let sub_stem = sub_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 if sub_stem.starts_with(stem) {
                     let sub_path_str = sub_path.to_string_lossy().to_string();

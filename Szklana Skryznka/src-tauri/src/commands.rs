@@ -4903,9 +4903,9 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                         }
                     };
 
-                    let data = match std::fs::read(&safe_path) {
-                        Ok(bytes) if !bytes.is_empty() => bytes,
-                        _ => {
+                    let mut seg_file = match std::fs::File::open(&safe_path) {
+                        Ok(f) => f,
+                        Err(_) => {
                             let response = format!(
                                 "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nConnection: close\r\n\r\n",
                                 cors_origin
@@ -4914,21 +4914,36 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                             return;
                         }
                     };
+                    let seg_len = seg_file.metadata().map(|m| m.len()).unwrap_or(0);
+                    if seg_len == 0 {
+                        let response = format!(
+                            "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nConnection: close\r\n\r\n",
+                            cors_origin
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        return;
+                    }
 
                     let response_headers = format!(
                         "HTTP/1.1 200 OK\r\n\
                          Access-Control-Allow-Origin: {}\r\n\
                          Vary: Origin\r\n\
+                         X-Content-Type-Options: nosniff\r\n\
                          Cache-Control: no-cache, no-store, must-revalidate\r\n\
                          Content-Type: video/mp2t\r\n\
                          Content-Length: {}\r\n\
                          Connection: close\r\n\r\n",
-                        cors_origin, data.len()
+                        cors_origin, seg_len
                     );
 
                     let _ = stream.write_all(response_headers.as_bytes());
                     if !is_head {
-                        let _ = stream.write_all(&data);
+                        // Stream in 64 KB chunks instead of loading entire 2-6 MB .ts segment into RAM
+                        let mut chunk_buf = [0u8; 65536];
+                        while let Ok(n) = seg_file.read(&mut chunk_buf) {
+                            if n == 0 { break; }
+                            if stream.write_all(&chunk_buf[..n]).is_err() { break; }
+                        }
                     }
                     return;
                 }
