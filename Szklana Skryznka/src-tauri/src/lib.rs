@@ -425,6 +425,8 @@ pub fn run() {
                     let mut poster_cooldowns: std::collections::HashMap<String, std::time::Instant> = std::collections::HashMap::new();
                     let mut last_api_fingerprint: (Option<String>, Option<String>) = (None, None);
                     let mut failed_av1_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    let mut attempted_auto_subs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+                    let mut sub_quota_backoff_until: Option<std::time::Instant> = None;
 
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1169,7 +1171,93 @@ pub fn run() {
                                 }
                             }
 
-                            if !converted_one {
+                            // --- Stage 4 (Idle): Automated EN + FR best-subtitle fetcher (low-resource, quota-aware) ---
+                            let mut fetched_sub = false;
+                            let quota_paused = sub_quota_backoff_until
+                                .map(|until| std::time::Instant::now() < until)
+                                .unwrap_or(false);
+                            if !converted_one && !live_hls_active && !quota_paused {
+                                let os_key = crate::secrets::get_secret(&worker_pool, "opensubtitles_api_key")
+                                    .await
+                                    .unwrap_or_default();
+                                if !os_key.trim().is_empty() {
+                                    if let Ok(rows) = sqlx::query(
+                                        "SELECT mi.id, mi.title, mf.file_path, COALESCE(mf.embedded_subtitles, '') AS embedded_subtitles, \
+                                         (SELECT GROUP_CONCAT(LOWER(s.language), ',') FROM subtitles s WHERE s.media_item_id = mi.id) AS ext_langs \
+                                         FROM media_items mi \
+                                         JOIN media_files mf ON mf.media_item_id = mi.id \
+                                         GROUP BY mi.id \
+                                         ORDER BY mi.created_at DESC"
+                                    )
+                                    .fetch_all(&worker_pool)
+                                    .await
+                                    {
+                                        use sqlx::Row;
+                                        let target_sub = rows.into_iter().find_map(|row| {
+                                            let id: String = row.get("id");
+                                            let title: String = row.get("title");
+                                            let fpath: String = row.get("file_path");
+                                            if !std::path::Path::new(&fpath).exists() {
+                                                return None;
+                                            }
+                                            let embedded: String = row.try_get("embedded_subtitles").unwrap_or_default();
+                                            let ext_langs: String = row.try_get::<Option<String>, _>("ext_langs").unwrap_or(None).unwrap_or_default();
+                                            let combined = format!("{},{}", embedded.to_lowercase(), ext_langs.to_lowercase());
+                                            let has_fr = combined.contains("fr") || combined.contains("fre") || combined.contains("french");
+                                            let has_en = combined.contains("en") || combined.contains("eng") || combined.contains("english");
+                                            if !has_fr && !attempted_auto_subs.contains(&(id.clone(), "fr".to_string())) {
+                                                return Some((id, title, "fr".to_string()));
+                                            }
+                                            if !has_en && !attempted_auto_subs.contains(&(id.clone(), "en".to_string())) {
+                                                return Some((id, title, "en".to_string()));
+                                            }
+                                            None
+                                        });
+
+                                        if let Some((item_id, item_title, lang)) = target_sub {
+                                            fetched_sub = true;
+                                            attempted_auto_subs.insert((item_id.clone(), lang.clone()));
+                                            let tray_msg = format!("Subtitles: Fetching {} for {}", lang.to_uppercase(), item_title);
+                                            if let Some(tray) = worker_handle.tray_by_id("main-tray") {
+                                                let _ = tray.set_tooltip(Some(tray_msg.clone()));
+                                            }
+                                            let _ = status_item_clone.set_text(tray_msg);
+
+                                            match commands::search_opensubtitles_internal(&worker_pool, &item_id, &lang).await {
+                                                Ok(results) => {
+                                                    if let Some(best) = results.into_iter().find(|r| r.language == lang) {
+                                                        match commands::download_opensubtitles_internal(&worker_pool, &item_id, best.file_id, &lang).await {
+                                                            Ok(saved) => {
+                                                                tracing::info!(
+                                                                    "Idle subtitle fetched ({}, score {}, hash={}): {} -> {}",
+                                                                    lang.to_uppercase(), best.score, best.moviehash_match, item_title, saved
+                                                                );
+                                                                let _ = worker_handle.emit("library-updated", ());
+                                                            }
+                                                            Err(e) if e == "QUOTA_EXCEEDED" => {
+                                                                tracing::info!("OpenSubtitles daily quota reached; pausing background subtitle fetcher for 12h.");
+                                                                sub_quota_backoff_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(12 * 3600));
+                                                            }
+                                                            Err(e) => {
+                                                                tracing::warn!("Idle subtitle download failed for {} ({}): {}", item_title, lang, e);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) if e == "QUOTA_EXCEEDED" => {
+                                                    tracing::info!("OpenSubtitles API rate/quota reached; pausing background subtitle fetcher for 12h.");
+                                                    sub_quota_backoff_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(12 * 3600));
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!("Idle subtitle search failed for {} ({}): {}", item_title, lang, e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !converted_one && !fetched_sub {
                                 if let Some(tray) = worker_handle.tray_by_id("main-tray") {
                                     let _ = tray.set_tooltip(Some("Szklana Skryznka: Idle".to_string()));
                                 }
@@ -1181,7 +1269,7 @@ pub fn run() {
                                 }
                                 let _ = status_item_clone.set_text("Szklana Skryznka: Idle");
                                 let _ = progress_item_clone.set_text("");
-                                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                                tokio::time::sleep(std::time::Duration::from_secs(if fetched_sub { 2 } else { 3 })).await;
                             }
                         }
                     }
@@ -1296,6 +1384,7 @@ pub fn run() {
             commands::select_custom_poster,
             commands::search_opensubtitles,
             commands::download_opensubtitles,
+            commands::auto_download_best_subtitle,
             commands::select_subtitle_file,
             commands::get_watched_paths,
             commands::remove_watched_path,
@@ -1330,7 +1419,9 @@ pub fn run() {
             // Phase 2: Settings
             commands::get_all_settings,
             // Phase 3: Genre Heatmap
-            commands::get_genre_heatmap
+            commands::get_genre_heatmap,
+            // Seasonal Theme Native Icons (Tray + Alt-Tab + macOS Dock/Cmd+Tab)
+            commands::set_app_theme_icon
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

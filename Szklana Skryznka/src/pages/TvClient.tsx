@@ -3,6 +3,12 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useChannelStore, SubtitleRecordInfo, AudioStreamInfo } from "../store";
 import { Globe, Subtitles, ChevronDown, Check, RefreshCw } from "lucide-react";
+import {
+  DEFAULT_SUBTITLE_STYLE,
+  loadSubtitleStyle,
+  getSubtitleOverlayStyle,
+  type SubtitleStyleConfig,
+} from "../utils/subtitleStyle";
 
 interface SubtitleCue {
   start: number;
@@ -89,6 +95,18 @@ export const TvClient: React.FC = () => {
   const [activeCueText, setActiveCueText] = useState<string>("");
   const [vttTrackUrl, setVttTrackUrl] = useState<string>("");
   const [showControls, setShowControls] = useState(false);
+  const [subStyle, setSubStyle] = useState<SubtitleStyleConfig>(DEFAULT_SUBTITLE_STYLE);
+  const [showIntroCard, setShowIntroCard] = useState(false);
+
+  useEffect(() => {
+    loadSubtitleStyle().then(setSubStyle);
+    const onSubStyle = (e: Event) => {
+      const custom = e as CustomEvent<SubtitleStyleConfig>;
+      if (custom.detail) setSubStyle(custom.detail);
+    };
+    window.addEventListener("subtitle-style-changed", onSubStyle);
+    return () => window.removeEventListener("subtitle-style-changed", onSubStyle);
+  }, []);
   const [showSubMenu, setShowSubMenu] = useState(false);
 
   const [availableAudioTracks, setAvailableAudioTracks] = useState<AudioStreamInfo[]>([]);
@@ -113,6 +131,17 @@ export const TvClient: React.FC = () => {
   }, [activeChannelId, channels, fetchPlayoutState]);
 
   const activeEntry = playoutState?.active_entry;
+
+  useEffect(() => {
+    const checkIntro = () => {
+      if (!activeEntry) { setShowIntroCard(false); return; }
+      const elapsedSec = (Date.now() - new Date(activeEntry.start_time).getTime()) / 1000;
+      setShowIntroCard(elapsedSec >= 0 && elapsedSec < 120);
+    };
+    checkIntro();
+    const t = setInterval(checkIntro, 2000);
+    return () => clearInterval(t);
+  }, [activeEntry]);
   const isAudioOnly = activeEntry?.file_path
     ? (activeEntry.file_path.toLowerCase().endsWith(".mp3") ||
        activeEntry.file_path.toLowerCase().endsWith(".aac") ||
@@ -431,6 +460,12 @@ export const TvClient: React.FC = () => {
       onMouseEnter={() => setShowControls(true)}
       onMouseLeave={() => { setShowControls(false); setShowAudioMenu(false); setShowSubMenu(false); }}
       onMouseMove={() => setShowControls(true)}
+      onClick={(e) => {
+        if ((e.target as HTMLElement).closest("[data-tv-controls]")) return;
+        setShowControls(false);
+        setShowAudioMenu(false);
+        setShowSubMenu(false);
+      }}
     >
       {activeEntry?.file_path ? (
         <div className="w-full h-full relative flex items-center justify-center">
@@ -489,17 +524,35 @@ export const TvClient: React.FC = () => {
             </div>
           )}
 
-          {/* ON-SCREEN SUBTITLE OVERLAY (Adjusts height dynamically when info overlay is hovered) */}
+          {/* ON-SCREEN SUBTITLE OVERLAY (Respects user size, position, color & background settings) */}
           {activeCueText && (
-            <div className={`absolute left-1/2 -translate-x-1/2 bg-black/90 text-yellow-300 font-sans font-extrabold text-lg px-6 py-2 rounded-lg border border-yellow-500/40 shadow-2xl backdrop-blur-md pointer-events-none z-30 max-w-[85%] text-center leading-relaxed transition-all duration-300 ${
-              showControls && activeEntry ? "bottom-44" : "bottom-12"
-            }`}>
+            <div
+              style={getSubtitleOverlayStyle(subStyle, { liftBottom: showControls && !!activeEntry })}
+              className="absolute left-1/2 -translate-x-1/2 font-sans font-extrabold rounded-lg backdrop-blur-md pointer-events-none z-30 max-w-[85%] text-center leading-relaxed transition-all duration-300"
+            >
               {activeCueText}
             </div>
           )}
 
+          {/* FIRST 2 MINUTES MOVIE INTRO CARD (Title + Description) */}
+          {activeEntry && showIntroCard && !showControls && (
+            <div className="absolute bottom-10 left-8 z-20 max-w-lg bg-black/80 backdrop-blur-md border border-white/15 rounded-xl px-5 py-4 shadow-2xl pointer-events-none">
+              <div className="text-[10px] font-mono font-bold uppercase tracking-widest text-cyan-400 mb-1">
+                NOW PLAYING{activeEntry.year ? ` · ${activeEntry.year}` : ""}{activeEntry.director ? ` · Dir. ${activeEntry.director}` : ""}
+              </div>
+              <div className="text-white font-extrabold text-xl leading-tight mb-1.5 drop-shadow">
+                {activeEntry.item_title}
+              </div>
+              {activeEntry.synopsis && activeEntry.synopsis !== "Scanned local content" && (
+                <p className="text-gray-300 text-xs leading-relaxed line-clamp-3 font-sans">
+                  {activeEntry.synopsis}
+                </p>
+              )}
+            </div>
+          )}
+
           {/* TV CLIENT CONTROLS OVERLAY (Shown on mouse hover) */}
-          <div className={`absolute top-4 right-4 flex items-center space-x-3 transition-opacity duration-300 z-30 font-mono ${showControls || showAudioMenu || showSubMenu ? "opacity-100" : "opacity-0 pointer-events-none"}`}>
+          <div data-tv-controls="true" className={`absolute top-4 right-4 flex items-center space-x-3 transition-opacity duration-300 z-30 font-mono ${showControls || showAudioMenu || showSubMenu ? "opacity-100" : "opacity-0 pointer-events-none"}`}>
             {/* Pause / Resume (local only — does not affect other streams) */}
             <button
               onClick={() => {

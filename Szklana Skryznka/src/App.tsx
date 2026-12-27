@@ -11,6 +11,7 @@ import { Watchlist } from "./pages/Watchlist";
 import { Settings } from "./pages/Settings";
 import { TvClient } from "./pages/TvClient";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { SeasonalDecorations } from "./components/SeasonalDecorations";
 import { useNotificationStore } from "./store";
 import { useKeyboardShortcut } from "./hooks/useKeyboardShortcuts";
 import { applySeasonalTheme, resolveActiveSeasonalTheme } from "./themes/seasonalThemes";
@@ -107,11 +108,13 @@ function App() {
     <div className="h-screen w-screen flex bg-background text-gray-200 overflow-hidden font-mono">
       <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
 
-      <main className="flex-1 h-full flex flex-col overflow-hidden relative pl-16">
+      <main className="flex-1 h-full flex flex-col overflow-hidden relative pl-16 bg-background">
+        {/* Background seasonal theme layer — sits strictly behind UI buttons & panels */}
+        <SeasonalDecorations />
         {/* Scanline overlay */}
         <div className="absolute inset-0 bg-[linear-gradient(rgba(18,16,16,0)_50%,rgba(0,0,0,0.15)_50%)] bg-[size:100%_4px] pointer-events-none z-40 opacity-30" />
         <UpdateBanner />
-        <div className="flex-1 flex flex-col overflow-hidden relative z-10">
+        <div className="seasonal-content-layer flex-1 flex flex-col overflow-hidden relative z-10">
           {renderContent()}
         </div>
       </main>

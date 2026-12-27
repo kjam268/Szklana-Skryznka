@@ -538,6 +538,25 @@ export const Library: React.FC = () => {
     }
   };
 
+  const handleAutoPickBestSubtitle = async (language: "en" | "fr") => {
+    if (!selectedItem) return;
+    setIsSearchingOs(true);
+    try {
+      const msg = await invoke<string>("auto_download_best_subtitle", {
+        mediaItemId: selectedItem.item.id,
+        language,
+      });
+      showToast(msg, "success");
+      await fetchItems(true);
+      const updated = useLibraryStore.getState().items.find(i => i.item.id === selectedItem.item.id);
+      if (updated) setSelectedItem(updated);
+    } catch (e) {
+      showToast(`Auto-pick failed: ${e}`, "error");
+    } finally {
+      setIsSearchingOs(false);
+    }
+  };
+
   const handleDownloadOpenSubtitles = async (fileId: number, language: string) => {
     if (!selectedItem) return;
     setDownloadingOsId(fileId);
@@ -2236,16 +2255,34 @@ export const Library: React.FC = () => {
 
                   {/* OpenSubtitles integration */}
                   <div className="space-y-1.5 pt-2 border-t border-gray-900 mt-2">
-                    <div className="flex justify-between items-center">
-                      <span className="text-[9px] text-gray-500 font-bold uppercase tracking-wider">Search OpenSubtitles</span>
-                      <button
-                        onClick={handleSearchOpenSubtitles}
-                        disabled={isSearchingOs}
-                        className="bg-accent/15 border border-accent/35 text-accent hover:bg-accent hover:text-background font-extrabold text-[8.5px] px-2 py-0.5 rounded transition-all focus:outline-none disabled:opacity-50 flex items-center space-x-1"
-                      >
-                        <RefreshCw size={8} className={isSearchingOs ? "animate-spin" : ""} />
-                        <span>{isSearchingOs ? "SEARCHING..." : "SEARCH ONLINE"}</span>
-                      </button>
+                    <div className="flex justify-between items-center gap-1.5 flex-wrap">
+                      <span className="text-[9px] text-gray-500 font-bold uppercase tracking-wider">OpenSubtitles</span>
+                      <div className="flex items-center space-x-1">
+                        <button
+                          onClick={() => handleAutoPickBestSubtitle("en")}
+                          disabled={isSearchingOs || downloadingOsId !== null}
+                          title="Automatically pick & download the highest-scoring English subtitle (MovieHash + release match)"
+                          className="bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 hover:bg-emerald-500 hover:text-background font-extrabold text-[8px] px-1.5 py-0.5 rounded transition-all disabled:opacity-50"
+                        >
+                          ★ AUTO EN
+                        </button>
+                        <button
+                          onClick={() => handleAutoPickBestSubtitle("fr")}
+                          disabled={isSearchingOs || downloadingOsId !== null}
+                          title="Automatically pick & download the highest-scoring French subtitle (MovieHash + release match)"
+                          className="bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 hover:bg-emerald-500 hover:text-background font-extrabold text-[8px] px-1.5 py-0.5 rounded transition-all disabled:opacity-50"
+                        >
+                          ★ AUTO FR
+                        </button>
+                        <button
+                          onClick={handleSearchOpenSubtitles}
+                          disabled={isSearchingOs}
+                          className="bg-accent/15 border border-accent/35 text-accent hover:bg-accent hover:text-background font-extrabold text-[8px] px-2 py-0.5 rounded transition-all focus:outline-none disabled:opacity-50 flex items-center space-x-1"
+                        >
+                          <RefreshCw size={8} className={isSearchingOs ? "animate-spin" : ""} />
+                          <span>{isSearchingOs ? "SEARCHING..." : "SEARCH"}</span>
+                        </button>
+                      </div>
                     </div>
 
                     {osResults.length > 0 && (
@@ -2258,12 +2295,24 @@ export const Library: React.FC = () => {
                                 <div className="text-gray-300 truncate font-mono" title={result.release}>
                                   {result.release}
                                 </div>
-                                <div className="text-gray-500 font-sans flex items-center space-x-2">
+                                <div className="text-gray-500 font-sans flex items-center flex-wrap gap-1 mt-0.5">
                                   <span className="bg-accent/10 text-accent font-bold px-1 rounded text-[7.5px] uppercase">
                                     {result.language}
                                   </span>
+                                  {result.is_best && (
+                                    <span className="bg-amber-500/20 text-amber-300 border border-amber-500/40 font-extrabold px-1 rounded text-[7px] uppercase">
+                                      ★ BEST
+                                    </span>
+                                  )}
+                                  {result.moviehash_match && (
+                                    <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-extrabold px-1 rounded text-[7px] uppercase">
+                                      HASH MATCH
+                                    </span>
+                                  )}
                                   <span>{result.download_count} DLs</span>
-                                  {result.votes && <span>★ {result.votes}</span>}
+                                  {typeof result.score === "number" && (
+                                    <span className="text-gray-600">· pts {result.score}</span>
+                                  )}
                                 </div>
                               </div>
                               <button

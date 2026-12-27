@@ -8,6 +8,12 @@ import {
   Radio, Plus, Trash2, Copy, ExternalLink
 } from "lucide-react";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
+import {
+  DEFAULT_SUBTITLE_STYLE,
+  loadSubtitleStyle,
+  getSubtitleOverlayStyle,
+  type SubtitleStyleConfig,
+} from "../utils/subtitleStyle";
 
 
 interface SubtitleCue {
@@ -104,6 +110,18 @@ export const OnAir: React.FC = () => {
   const [selectedSubtitleId, setSelectedSubtitleId] = useState<string>("off");
   const [currentCues, setCurrentCues] = useState<SubtitleCue[]>([]);
   const [activeCueText, setActiveCueText] = useState<string>("");
+  const [subStyle, setSubStyle] = useState<SubtitleStyleConfig>(DEFAULT_SUBTITLE_STYLE);
+  const [showIntroCard, setShowIntroCard] = useState<boolean>(false);
+
+  useEffect(() => {
+    loadSubtitleStyle().then(setSubStyle);
+    const onSubStyle = (e: Event) => {
+      const custom = e as CustomEvent<SubtitleStyleConfig>;
+      if (custom.detail) setSubStyle(custom.detail);
+    };
+    window.addEventListener("subtitle-style-changed", onSubStyle);
+    return () => window.removeEventListener("subtitle-style-changed", onSubStyle);
+  }, []);
   const [vttTrackUrl, setVttTrackUrl] = useState<string>("");
   const [showSubMenu, setShowSubMenu] = useState(false);
   const [subOffsetMs, setSubOffsetMs] = useState<number>(0);
@@ -127,6 +145,17 @@ export const OnAir: React.FC = () => {
   }, []);
 
   const activeEntry = playoutState?.active_entry;
+
+  useEffect(() => {
+    const checkIntro = () => {
+      if (!activeEntry) { setShowIntroCard(false); return; }
+      const elapsedSec = (Date.now() - new Date(activeEntry.start_time).getTime()) / 1000;
+      setShowIntroCard(elapsedSec >= 0 && elapsedSec < 120);
+    };
+    checkIntro();
+    const t = setInterval(checkIntro, 2000);
+    return () => clearInterval(t);
+  }, [activeEntry]);
   const nextEntry = playoutState?.next_entry;
 
   const getPosterUrl = (path?: string) => {
@@ -913,10 +942,30 @@ export const OnAir: React.FC = () => {
               </div>
             )}
 
-            {/* LIVE SUBTITLE ON-SCREEN DISPLAY */}
+            {/* LIVE SUBTITLE ON-SCREEN DISPLAY (Respects Settings → Broadcast subtitle style) */}
             {activeCueText && monitorActive && (
-              <div className="absolute bottom-12 left-1/2 -translate-x-1/2 bg-black/90 text-yellow-300 font-sans font-bold text-sm px-5 py-2 rounded-lg border border-yellow-500/40 shadow-2xl backdrop-blur-md pointer-events-none z-30 max-w-[85%] text-center leading-relaxed">
+              <div
+                style={getSubtitleOverlayStyle(subStyle, { compact: true })}
+                className="absolute left-1/2 -translate-x-1/2 font-sans font-bold rounded-lg backdrop-blur-md pointer-events-none z-30 max-w-[85%] text-center leading-relaxed"
+              >
                 {activeCueText}
+              </div>
+            )}
+
+            {/* FIRST 2 MINUTES MOVIE INTRO CARD (Title + Description) */}
+            {activeEntry && monitorActive && showIntroCard && !showPlayerOverlay && (
+              <div className="absolute bottom-4 left-4 z-20 max-w-md bg-black/80 backdrop-blur-md border border-white/15 rounded-lg px-4 py-3 shadow-2xl pointer-events-none">
+                <div className="text-[9px] font-mono font-bold uppercase tracking-widest text-accent mb-0.5">
+                  NOW PLAYING{activeEntry.year ? ` · ${activeEntry.year}` : ""}{activeEntry.director ? ` · Dir. ${activeEntry.director}` : ""}
+                </div>
+                <div className="text-white font-extrabold text-sm leading-tight mb-1">
+                  {activeEntry.item_title}
+                </div>
+                {activeEntry.synopsis && activeEntry.synopsis !== "Scanned local content" && (
+                  <p className="text-gray-300 text-[10px] leading-relaxed line-clamp-2 font-sans">
+                    {activeEntry.synopsis}
+                  </p>
+                )}
               </div>
             )}
 

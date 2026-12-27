@@ -54,8 +54,265 @@
 .scrollbar-none::-webkit-scrollbar {
   display: none;
 }
+
 /* Hide scrollbar for IE, Edge and Firefox */
 .scrollbar-none {
-  -ms-overflow-style: none;  /* IE and Edge */
-  scrollbar-width: none;  /* Firefox */
+  -ms-overflow-style: none;
+  /* IE and Edge */
+  scrollbar-width: none;
+  /* Firefox */
+}
+
+/* Seasonal Background Layering:
+   Keeps decorations strictly BEHIND all buttons, cards, and text (z-0 vs z-10),
+   while letting them softly glow through the outer page background. */
+:root[data-seasonal-theme] main>.seasonal-content-layer>.bg-background {
+  background-color: rgb(var(--color-background) / 0.42);
+}
+
+:root[data-seasonal-theme] main .bg-panel {
+  background-color: rgb(var(--color-panel) / 0.86);
+  backdrop-filter: blur(6px);
+}
+
+/* Lightweight GPU-only Seasonal Animations */
+@keyframes seasonal-sway {
+
+  0%,
+  100% {
+    transform: rotate(-2.5deg);
+  }
+
+  50% {
+    transform: rotate(2.5deg);
+  }
+}
+
+@keyframes seasonal-twinkle {
+
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.92);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes seasonal-flicker {
+
+  0%,
+  100% {
+    opacity: 0.85;
+    transform: scaleY(1) scaleX(1);
+  }
+
+  33% {
+    opacity: 1;
+    transform: scaleY(1.12) scaleX(0.94);
+  }
+
+  66% {
+    opacity: 0.78;
+    transform: scaleY(0.92) scaleX(1.06);
+  }
+}
+
+@keyframes seasonal-fall {
+  0% {
+    transform: translateY(-20px) translateX(0px) rotate(0deg);
+    opacity: 0;
+  }
+
+  12% {
+    opacity: 0.85;
+  }
+
+  85% {
+    opacity: 0.7;
+  }
+
+  100% {
+    transform: translateY(105vh) translateX(32px) rotate(180deg);
+    opacity: 0;
+  }
+}
+
+@keyframes seasonal-rise {
+  0% {
+    transform: translateY(20px) translateX(0px) scale(0.8);
+    opacity: 0;
+  }
+
+  20% {
+    opacity: 0.9;
+  }
+
+  80% {
+    opacity: 0.55;
+  }
+
+  100% {
+    transform: translateY(-45vh) translateX(-18px) scale(1.25);
+    opacity: 0;
+  }
+}
+
+@keyframes seasonal-float {
+
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+
+  50% {
+    transform: translateY(-8px);
+  }
+}
+
+@keyframes seasonal-spin-slow {
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes seasonal-burst {
+
+  0%,
+  100% {
+    transform: scale(0.75);
+    opacity: 0.2;
+  }
+
+  45% {
+    transform: scale(1.12);
+    opacity: 0.9;
+  }
+
+  75% {
+    transform: scale(1.18);
+    opacity: 0.45;
+  }
+}
+
+@keyframes seasonal-paint-breathe {
+
+  0%,
+  100% {
+    transform: scale(1) translateY(0px);
+    filter: brightness(0.96) saturate(1.02);
+  }
+
+  50% {
+    transform: scale(1.035) translateY(-6px);
+    filter: brightness(1.08) saturate(1.12);
+  }
+}
+
+@keyframes seasonal-paint-sway {
+
+  0%,
+  100% {
+    transform: rotate(-1.6deg) scale(1.01);
+    filter: brightness(0.98);
+  }
+
+  50% {
+    transform: rotate(1.6deg) scale(1.035);
+    filter: brightness(1.07);
+  }
+}
+
+@keyframes seasonal-ken-burns {
+  0% {
+    transform: scale(1.02) translate(0%, 0%);
+  }
+
+  50% {
+    transform: scale(1.09) translate(-1.5%, -1.2%);
+  }
+
+  100% {
+    transform: scale(1.02) translate(0%, 0%);
+  }
+}
+
+.anim-sway {
+  animation: seasonal-sway 5.5s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+.anim-twinkle {
+  animation: seasonal-twinkle 3.2s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.anim-flicker {
+  animation: seasonal-flicker 1.9s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: bottom center;
+}
+
+.anim-fall {
+  animation: seasonal-fall 11s linear infinite;
+}
+
+.anim-rise {
+  animation: seasonal-rise 7.5s ease-out infinite;
+}
+
+.anim-float {
+  animation: seasonal-float 6s ease-in-out infinite;
+}
+
+.anim-spin-slow {
+  animation: seasonal-spin-slow 48s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.anim-burst {
+  animation: seasonal-burst 4.4s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.anim-paint-breathe {
+  animation: seasonal-paint-breathe 7.5s ease-in-out infinite;
+}
+
+.anim-paint-sway {
+  animation: seasonal-paint-sway 8.5s ease-in-out infinite;
+  transform-origin: top right;
+}
+
+.anim-ken-burns {
+  animation: seasonal-ken-burns 26s ease-in-out infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+
+  .anim-sway,
+  .anim-twinkle,
+  .anim-flicker,
+  .anim-fall,
+  .anim-rise,
+  .anim-float,
+  .anim-spin-slow,
+  .anim-burst,
+  .anim-paint-breathe,
+  .anim-paint-sway,
+  .anim-ken-burns {
+    animation: none !important;
+  }
 }

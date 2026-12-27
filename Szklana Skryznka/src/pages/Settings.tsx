@@ -6,7 +6,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import {
   Settings2, Key, Radio, BookOpen, Info, Check, X,
-  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle, Palette, EyeOff, Sparkles
+  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle, Palette, EyeOff, Sparkles, Film, Tv
 } from "lucide-react";
 import { useNotificationStore, useLibraryStore, useChannelStore } from "../store";
 import {
@@ -14,13 +14,28 @@ import {
   DEFAULT_STUDIO_PALETTE,
   resolveActiveSeasonalTheme,
   applySeasonalTheme,
+  getSeasonalIconUrl,
 } from "../themes/seasonalThemes";
+import { CELEBRATION_REFERENCES } from "../themes/celebrationReferences";
+import {
+  DEFAULT_SUBTITLE_STYLE,
+  parseSubtitleStyle,
+  broadcastSubtitleStyle,
+  getSubtitleOverlayStyle,
+  type SubtitleSize,
+  type SubtitlePosition,
+  type SubtitleColor,
+} from "../utils/subtitleStyle";
 
 type SettingsTab = "apis" | "broadcast" | "appearance" | "library" | "about";
 interface AppSettings {
   tmdb_api_key: string; omdb_api_key: string; anilist_api_key: string; opensubtitles_api_key: string;
   hls_quality: string; default_subtitle_lang: string; default_audio_lang: string;
   seasonal_theme_mode: string;
+  sub_font_size: SubtitleSize;
+  sub_position: SubtitlePosition;
+  sub_color: SubtitleColor;
+  sub_bg_enabled: string;
 }
 const QUALITY_PRESETS = [
   { id: "low",          label: "Low",         desc: "720p · 1.5 Mbps — best for weak hardware" },
@@ -37,6 +52,10 @@ export const Settings: React.FC = () => {
     tmdb_api_key: "", omdb_api_key: "", anilist_api_key: "", opensubtitles_api_key: "",
     hls_quality: "standard", default_subtitle_lang: "en", default_audio_lang: "en",
     seasonal_theme_mode: "auto",
+    sub_font_size: DEFAULT_SUBTITLE_STYLE.size,
+    sub_position: DEFAULT_SUBTITLE_STYLE.position,
+    sub_color: DEFAULT_SUBTITLE_STYLE.color,
+    sub_bg_enabled: "true",
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState<Record<string, boolean>>({});
@@ -113,6 +132,7 @@ export const Settings: React.FC = () => {
         invoke<string | null>("get_setting", { key: "opensubtitles_api_key" }),
         invoke<string[]>("get_watched_paths"),
       ]);
+      const parsedSub = parseSubtitleStyle(all || {});
       setSettings({
         tmdb_api_key: tmdbKey ?? "",
         omdb_api_key: omdbKey ?? "",
@@ -122,6 +142,10 @@ export const Settings: React.FC = () => {
         default_subtitle_lang: all["default_subtitle_lang"] ?? "en",
         default_audio_lang: all["default_audio_lang"] ?? "en",
         seasonal_theme_mode: all["seasonal_theme_mode"] ?? "auto",
+        sub_font_size: parsedSub.size,
+        sub_position: parsedSub.position,
+        sub_color: parsedSub.color,
+        sub_bg_enabled: parsedSub.bgEnabled ? "true" : "false",
       });
       setWatchedPaths(paths);
     } catch (e) { console.error("Settings load failed:", e); }
@@ -310,6 +334,154 @@ export const Settings: React.FC = () => {
                     </div>
                   ))}
                 </div>
+
+                {/* Subtitle Appearance Controls */}
+                <div className="pt-4 border-t border-gray-800/80 space-y-4">
+                  <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">SUBTITLE APPEARANCE (ALL PLAYERS)</p>
+
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <p className="text-[10px] font-bold text-gray-500 uppercase tracking-wider mb-2">Font Size</p>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {([
+                          { id: "small", label: "S" },
+                          { id: "medium", label: "M" },
+                          { id: "large", label: "L" },
+                          { id: "xl", label: "XL" },
+                        ] as { id: SubtitleSize; label: string }[]).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              const next = { ...settings, sub_font_size: opt.id };
+                              setSettings(next);
+                              saveSetting("sub_font_size", opt.id);
+                              broadcastSubtitleStyle({ size: opt.id, position: next.sub_position, color: next.sub_color, bgEnabled: next.sub_bg_enabled !== "false" });
+                            }}
+                            className={`py-1.5 rounded border text-[10px] font-bold transition-all ${
+                              settings.sub_font_size === opt.id
+                                ? "bg-accent/15 border-accent/60 text-accent"
+                                : "bg-gray-900/60 border-gray-800 text-gray-400 hover:border-gray-600"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-[10px] font-bold text-gray-500 uppercase tracking-wider mb-2">Position</p>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {([
+                          { id: "bottom", label: "Bottom" },
+                          { id: "lower_mid", label: "Mid" },
+                          { id: "top", label: "Top" },
+                        ] as { id: SubtitlePosition; label: string }[]).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              const next = { ...settings, sub_position: opt.id };
+                              setSettings(next);
+                              saveSetting("sub_position", opt.id);
+                              broadcastSubtitleStyle({ size: next.sub_font_size, position: opt.id, color: next.sub_color, bgEnabled: next.sub_bg_enabled !== "false" });
+                            }}
+                            className={`py-1.5 rounded border text-[10px] font-bold transition-all ${
+                              settings.sub_position === opt.id
+                                ? "bg-accent/15 border-accent/60 text-accent"
+                                : "bg-gray-900/60 border-gray-800 text-gray-400 hover:border-gray-600"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <p className="text-[10px] font-bold text-gray-500 uppercase tracking-wider mb-2">Text Color</p>
+                      <div className="flex items-center gap-2">
+                        {([
+                          { id: "#ffffff", label: "White" },
+                          { id: "#fde047", label: "Yellow" },
+                          { id: "#67e8f9", label: "Cyan" },
+                          { id: "#86efac", label: "Green" },
+                        ] as { id: SubtitleColor; label: string }[]).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              const next = { ...settings, sub_color: opt.id };
+                              setSettings(next);
+                              saveSetting("sub_color", opt.id);
+                              broadcastSubtitleStyle({ size: next.sub_font_size, position: next.sub_position, color: opt.id, bgEnabled: next.sub_bg_enabled !== "false" });
+                            }}
+                            className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded border text-[10px] font-bold transition-all ${
+                              settings.sub_color === opt.id
+                                ? "bg-accent/15 border-accent/60 text-white"
+                                : "bg-gray-900/60 border-gray-800 text-gray-400 hover:border-gray-600"
+                            }`}
+                          >
+                            <span className="w-2.5 h-2.5 rounded-full border border-white/30" style={{ backgroundColor: opt.id }} />
+                            <span>{opt.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-[10px] font-bold text-gray-500 uppercase tracking-wider mb-2">Background</p>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {[
+                          { id: "true", label: "Dark Box" },
+                          { id: "false", label: "No Background" },
+                        ].map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              const next = { ...settings, sub_bg_enabled: opt.id };
+                              setSettings(next);
+                              saveSetting("sub_bg_enabled", opt.id);
+                              broadcastSubtitleStyle({ size: next.sub_font_size, position: next.sub_position, color: next.sub_color, bgEnabled: opt.id !== "false" });
+                            }}
+                            className={`py-1.5 rounded border text-[10px] font-bold transition-all ${
+                              settings.sub_bg_enabled === opt.id
+                                ? "bg-accent/15 border-accent/60 text-accent"
+                                : "bg-gray-900/60 border-gray-800 text-gray-400 hover:border-gray-600"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Live Subtitle Style Preview */}
+                  <div className="relative h-24 rounded-lg border border-gray-800 bg-gradient-to-br from-slate-900 via-gray-950 to-zinc-900 overflow-hidden flex items-center justify-center">
+                    <span className="absolute top-1.5 left-2.5 text-[8px] font-bold uppercase tracking-widest text-gray-600">
+                      LIVE PREVIEW
+                    </span>
+                    <div
+                      className="absolute left-1/2 -translate-x-1/2 font-sans font-extrabold rounded-lg max-w-[90%] text-center leading-snug whitespace-nowrap"
+                      style={getSubtitleOverlayStyle(
+                        {
+                          size: settings.sub_font_size,
+                          position: settings.sub_position,
+                          color: settings.sub_color,
+                          bgEnabled: settings.sub_bg_enabled !== "false",
+                        },
+                        { compact: true }
+                      )}
+                    >
+                      This is how your subtitles will look.
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -328,7 +500,7 @@ export const Settings: React.FC = () => {
                           <span>Global Cultural Celebration Themes</span>
                         </p>
                         <p className="text-[10px] text-gray-500 mt-1 leading-relaxed">
-                          Automatically adapts the studio palette on 21 celebrations from around the world. When multiple celebrations overlap on the same date, one is chosen randomly.
+                          Automatically adapts the studio palette on 20 celebrations from around the world. When multiple celebrations overlap on the same date, one is chosen randomly.
                         </p>
                       </div>
                       <button
@@ -360,7 +532,7 @@ export const Settings: React.FC = () => {
                             <option value="auto">🗓️ Auto (Calendar — Random on Overlaps)</option>
                             <option value="off">🖥️ Normal Studio Theme (Hide Seasonal Themes)</option>
                           </optgroup>
-                          <optgroup label="All 21 Celebrations">
+                          <optgroup label="All 20 Celebrations">
                             {SEASONAL_THEMES.map((t) => (
                               <option key={t.id} value={t.id}>
                                 {t.emoji} {t.name} — {t.region} ({t.dateLabel})
@@ -436,7 +608,7 @@ export const Settings: React.FC = () => {
                   {/* Preview / Pin Any Celebration */}
                   <div>
                     <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-3">
-                      ALL 21 CELEBRATIONS — CLICK ANY TO PREVIEW OR PIN
+                      ALL 20 CELEBRATIONS — CLICK ANY TO PREVIEW OR PIN
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {SEASONAL_THEMES.map((t) => {
@@ -455,7 +627,11 @@ export const Settings: React.FC = () => {
                           >
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center space-x-2 min-w-0">
-                                <span className="text-base leading-none">{t.emoji}</span>
+                                <img
+                                  src={getSeasonalIconUrl(t.id)}
+                                  alt={t.name}
+                                  className="w-6 h-6 shrink-0 object-contain"
+                                />
                                 <span className="text-[11px] font-bold truncate">{t.name}</span>
                                 {isToday && (
                                   <span className="text-[8px] font-extrabold px-1.5 py-0.5 rounded bg-accent/20 text-accent border border-accent/40 uppercase">
@@ -593,34 +769,190 @@ export const Settings: React.FC = () => {
 
             {activeTab === "about" && (() => {
               const { theme: activeCelebration } = resolveActiveSeasonalTheme(settings.seasonal_theme_mode || "auto");
+              const celebrationRef = activeCelebration ? CELEBRATION_REFERENCES[activeCelebration.id] : null;
               return (
-              <div className="max-w-xl space-y-4">
+              <div className={activeCelebration ? "grid grid-cols-1 lg:grid-cols-12 gap-5 max-w-6xl items-start" : "max-w-xl space-y-4"}>
+                {/* Left Column: Application Version & Software Updates */}
+                <div className={activeCelebration ? "lg:col-span-5 space-y-4" : "space-y-4"}>
+                  <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
+                    {[["Application","Szklana Skryznka"],["Version",`v${appVersion} (${__GIT_SHA__})`],["Framework","Tauri 2 · Rust · React"],
+                      ["Database","SQLite (sqlx)"],["Streaming","FFmpeg HLS + WebKit Playout"],
+                      ["Subtitles","OpenSubtitles.org API"],["Metadata","TMDb · OMDb · AniList"]].map(([label, value]) => (
+                      <div key={label} className="flex items-center justify-between text-[10px]">
+                        <span className="text-gray-500 font-bold">{label}</span>
+                        <span className="text-gray-300 font-mono">{value}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-[10px] font-bold text-gray-300 uppercase tracking-wider">SOFTWARE UPDATES (macOS &amp; Windows)</p>
+                        <p className="text-[9px] text-gray-500 mt-0.5">Signed automatic updates via GitHub Releases</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleCheckForUpdates}
+                        disabled={updateState === "checking" || updateState === "downloading"}
+                        className="flex items-center space-x-1.5 px-3 py-1.5 text-[10px] font-bold rounded border bg-accent/10 border-accent/30 text-accent hover:bg-accent hover:text-background transition-all disabled:opacity-50"
+                      >
+                        <RefreshCw size={10} className={updateState === "checking" ? "animate-spin" : ""} />
+                        <span>{updateState === "checking" ? "CHECKING…" : "CHECK FOR UPDATES"}</span>
+                      </button>
+                    </div>
+
+                    {updateState === "up-to-date" && (
+                      <div className="text-[10px] text-emerald-400 flex items-center space-x-1.5 pt-1">
+                        <Check size={11} />
+                        <span>You are running the latest version (v{appVersion}).</span>
+                      </div>
+                    )}
+
+                    {updateState === "available" && availableUpdate && (
+                      <div className="bg-cyan-950/40 border border-accent/30 rounded p-3 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-accent">Version v{availableUpdate.version} available</span>
+                          <button
+                            type="button"
+                            onClick={handleInstallUpdate}
+                            className="flex items-center space-x-1 bg-accent hover:bg-cyan-400 text-background text-[10px] font-extrabold px-3 py-1 rounded transition-colors"
+                          >
+                            <Download size={10} />
+                            <span>INSTALL &amp; RELAUNCH</span>
+                          </button>
+                        </div>
+                        {availableUpdate.body && (
+                          <p className="text-[10px] text-gray-400 whitespace-pre-line leading-relaxed">{availableUpdate.body}</p>
+                        )}
+                      </div>
+                    )}
+
+                    {updateState === "downloading" && (
+                      <div className="space-y-1.5 pt-1">
+                        <div className="flex justify-between text-[10px] text-accent font-bold">
+                          <span>Downloading &amp; verifying signature…</span>
+                          <span>{updateProgress}%</span>
+                        </div>
+                        <div className="w-full h-1.5 bg-gray-900 rounded-full overflow-hidden border border-gray-800">
+                          <div className="h-full bg-accent transition-all duration-200" style={{ width: `${updateProgress}%` }} />
+                        </div>
+                      </div>
+                    )}
+
+                    {updateState === "error" && (
+                      <div className="text-[10px] text-rose-400 pt-1">
+                        Could not check for updates: {updateError}
+                      </div>
+                    )}
+                  </div>
+                  <p className="text-[9px] text-gray-600 text-center">Personal broadcast station — local-first, self-hosted, always-on.</p>
+                </div>
+
+                {/* Right Column: Expanded Ongoing Celebration Cultural Guide & References */}
                 {activeCelebration && (
-                  <div className="bg-panel border border-accent/40 rounded-lg p-4 space-y-2.5 shadow-[0_0_20px_-8px_rgb(var(--color-accent)/0.4)]">
+                  <div className="lg:col-span-7 bg-panel border border-accent/40 rounded-lg p-5 space-y-4 shadow-[0_0_24px_-8px_rgb(var(--color-accent)/0.38)]">
                     <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center space-x-2.5">
-                        <span className="text-xl leading-none">{activeCelebration.emoji}</span>
+                      <div className="flex items-center space-x-3">
+                        <img
+                          src={getSeasonalIconUrl(activeCelebration.id)}
+                          alt={activeCelebration.name}
+                          className="w-10 h-10 shrink-0 object-contain drop-shadow-[0_0_8px_rgb(var(--color-accent)/0.45)]"
+                        />
                         <div>
                           <div className="text-[9px] font-bold uppercase tracking-widest text-accent">
                             ONGOING CELEBRATION THEME
                           </div>
-                          <div className="text-xs font-extrabold text-gray-100 mt-0.5">
-                            {activeCelebration.name}
+                          <div className="text-sm font-extrabold text-gray-100 mt-0.5">
+                            {activeCelebration.emoji} {activeCelebration.name}
+                          </div>
+                          <div className="text-[10px] text-accent/80 font-bold mt-0.5">
+                            {activeCelebration.region} · {activeCelebration.dateLabel}
                           </div>
                         </div>
                       </div>
-                      <div className="flex items-center space-x-1 shrink-0 pt-1">
+                      <div className="flex items-center space-x-1.5 shrink-0 pt-1">
                         {activeCelebration.palette.swatches.map((hex, i) => (
-                          <span key={i} className="w-2.5 h-2.5 rounded-full border border-white/25" style={{ backgroundColor: hex }} />
+                          <span key={i} className="w-3 h-3 rounded-full border border-white/25" style={{ backgroundColor: hex }} />
                         ))}
                       </div>
                     </div>
-                    <div className="text-[9px] text-accent/80 font-bold">
-                      {activeCelebration.region} · {activeCelebration.dateLabel}
+
+                    <div className="space-y-2">
+                      <p className="text-[11px] text-gray-200 leading-relaxed font-sans">
+                        {celebrationRef?.extendedDetails ?? activeCelebration.details}
+                      </p>
+                      {celebrationRef && (
+                        <p className="text-[10px] text-gray-400 leading-relaxed font-sans">
+                          {activeCelebration.details}
+                        </p>
+                      )}
                     </div>
-                    <p className="text-[10px] text-gray-300 leading-relaxed font-sans">
-                      {activeCelebration.details}
-                    </p>
+
+                    {celebrationRef && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 border-t border-gray-800/80">
+                        <div className="bg-surface/60 border border-gray-800/70 rounded-md p-3 space-y-2">
+                          <div className="flex items-center space-x-1.5 text-[9px] font-bold uppercase tracking-wider text-accent">
+                            <Film size={11} />
+                            <span>MOVIES</span>
+                          </div>
+                          <ul className="space-y-1 text-[10px] text-gray-300 font-sans list-disc list-inside">
+                            {celebrationRef.movies.map((m) => (
+                              <li key={m} className="leading-snug">{m}</li>
+                            ))}
+                          </ul>
+                          {celebrationRef.series.length > 0 && (
+                            <div className="pt-2 border-t border-gray-800/60 space-y-1.5">
+                              <div className="flex items-center space-x-1.5 text-[9px] font-bold uppercase tracking-wider text-accent">
+                                <Tv size={11} />
+                                <span>SERIES &amp; DOCUMENTARIES</span>
+                              </div>
+                              <ul className="space-y-1 text-[10px] text-gray-300 font-sans list-disc list-inside">
+                                {celebrationRef.series.map((s) => (
+                                  <li key={s} className="leading-snug">{s}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="bg-surface/60 border border-gray-800/70 rounded-md p-3 space-y-2">
+                          <div className="flex items-center space-x-1.5 text-[9px] font-bold uppercase tracking-wider text-accent">
+                            <BookOpen size={11} />
+                            <span>BOOKS</span>
+                          </div>
+                          <ul className="space-y-1 text-[10px] text-gray-300 font-sans list-disc list-inside">
+                            {celebrationRef.books.map((b) => (
+                              <li key={b} className="leading-snug">{b}</li>
+                            ))}
+                          </ul>
+
+                          <div className="pt-2 border-t border-gray-800/60 space-y-1.5">
+                            <div className="flex items-center space-x-1.5 text-[9px] font-bold uppercase tracking-wider text-accent">
+                              <ExternalLink size={11} />
+                              <span>SOURCES &amp; FURTHER READING</span>
+                            </div>
+                            <div className="flex flex-col space-y-1">
+                              {celebrationRef.sources.map((src) => (
+                                <button
+                                  key={src.url}
+                                  type="button"
+                                  onClick={() => openUrl(src.url).catch(() => {})}
+                                  className="text-left text-[10px] text-cyan-400 hover:text-cyan-300 hover:underline flex items-center space-x-1 transition-colors"
+                                >
+                                  <span className="truncate">{src.label}</span>
+                                  <ExternalLink size={9} className="shrink-0 opacity-75" />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="pt-2.5 border-t border-gray-800/80 text-[9px] text-gray-400">
+                      🖼️ Background Artwork: <span className="text-gray-200 font-bold">{activeCelebration.artwork.artist}</span> — <em>{activeCelebration.artwork.title}</em> ({activeCelebration.artwork.date}) · {activeCelebration.artwork.museum}
+                    </div>
+
                     <div className="pt-1 flex justify-end">
                       <button
                         type="button"
@@ -632,78 +964,6 @@ export const Settings: React.FC = () => {
                     </div>
                   </div>
                 )}
-                <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
-                  {[["Application","Szklana Skryznka"],["Version",`v${appVersion} (${__GIT_SHA__})`],["Framework","Tauri 2 · Rust · React"],
-                    ["Database","SQLite (sqlx)"],["Streaming","FFmpeg HLS + WebKit Playout"],
-                    ["Subtitles","OpenSubtitles.org API"],["Metadata","TMDb · OMDb · AniList"]].map(([label, value]) => (
-                    <div key={label} className="flex items-center justify-between text-[10px]">
-                      <span className="text-gray-500 font-bold">{label}</span>
-                      <span className="text-gray-300 font-mono">{value}</span>
-                    </div>
-                  ))}
-                </div>
-                <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-[10px] font-bold text-gray-300 uppercase tracking-wider">SOFTWARE UPDATES (macOS &amp; Windows)</p>
-                      <p className="text-[9px] text-gray-500 mt-0.5">Signed automatic updates via GitHub Releases</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleCheckForUpdates}
-                      disabled={updateState === "checking" || updateState === "downloading"}
-                      className="flex items-center space-x-1.5 px-3 py-1.5 text-[10px] font-bold rounded border bg-accent/10 border-accent/30 text-accent hover:bg-accent hover:text-background transition-all disabled:opacity-50"
-                    >
-                      <RefreshCw size={10} className={updateState === "checking" ? "animate-spin" : ""} />
-                      <span>{updateState === "checking" ? "CHECKING…" : "CHECK FOR UPDATES"}</span>
-                    </button>
-                  </div>
-
-                  {updateState === "up-to-date" && (
-                    <div className="text-[10px] text-emerald-400 flex items-center space-x-1.5 pt-1">
-                      <Check size={11} />
-                      <span>You are running the latest version (v{appVersion}).</span>
-                    </div>
-                  )}
-
-                  {updateState === "available" && availableUpdate && (
-                    <div className="bg-cyan-950/40 border border-accent/30 rounded p-3 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-accent">Version v{availableUpdate.version} available</span>
-                        <button
-                          type="button"
-                          onClick={handleInstallUpdate}
-                          className="flex items-center space-x-1 bg-accent hover:bg-cyan-400 text-background text-[10px] font-extrabold px-3 py-1 rounded transition-colors"
-                        >
-                          <Download size={10} />
-                          <span>INSTALL &amp; RELAUNCH</span>
-                        </button>
-                      </div>
-                      {availableUpdate.body && (
-                        <p className="text-[10px] text-gray-400 whitespace-pre-line leading-relaxed">{availableUpdate.body}</p>
-                      )}
-                    </div>
-                  )}
-
-                  {updateState === "downloading" && (
-                    <div className="space-y-1.5 pt-1">
-                      <div className="flex justify-between text-[10px] text-accent font-bold">
-                        <span>Downloading &amp; verifying signature…</span>
-                        <span>{updateProgress}%</span>
-                      </div>
-                      <div className="w-full h-1.5 bg-gray-900 rounded-full overflow-hidden border border-gray-800">
-                        <div className="h-full bg-accent transition-all duration-200" style={{ width: `${updateProgress}%` }} />
-                      </div>
-                    </div>
-                  )}
-
-                  {updateState === "error" && (
-                    <div className="text-[10px] text-rose-400 pt-1">
-                      Could not check for updates: {updateError}
-                    </div>
-                  )}
-                </div>
-                <p className="text-[9px] text-gray-600 text-center">Personal broadcast station — local-first, self-hosted, always-on.</p>
               </div>
               );
             })()}

@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+
 export interface SeasonalPalette {
   /** Space-separated RGB triplets for Tailwind rgb(var(--color-*) / <alpha-value>) */
   background: string;
@@ -9,6 +11,13 @@ export interface SeasonalPalette {
   swatches: [string, string, string];
 }
 
+export interface ArtworkCredit {
+  artist: string;
+  title: string;
+  date: string;
+  museum: string;
+}
+
 export interface SeasonalTheme {
   id: string;
   name: string;
@@ -17,6 +26,7 @@ export interface SeasonalTheme {
   dateLabel: string;
   shortBlurb: string;
   details: string;
+  artwork: ArtworkCredit;
   palette: SeasonalPalette;
   /** Returns true if this celebration falls on the given local calendar date */
   matchesDate: (date: Date) => boolean;
@@ -143,6 +153,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Lunar New Year (Jan–Feb)",
     shortBlurb: "Spring Festival celebrating family reunions, renewal, and good fortune under red lanterns.",
     details: "Observed at the first new moon of the lunisolar calendar across China and East Asia, Lunar New Year centers on the reunion dinner (Nian Ye Fan), honoring ancestors, exchanging red envelopes for blessings, and sweeping away the old year to welcome renewal and harmony.",
+    artwork: { artist: "Gao Fenghan", title: "Plum Blossoms and Peonies", date: "1741", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "26 11 14",
       panel: "43 18 22",
@@ -161,6 +172,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "March Full Moon",
     shortBlurb: "Festival of Colors welcoming spring with music, forgiveness, and joyful unity across communities.",
     details: "Celebrated on the full moon of Phalguna across India, Nepal, and the global diaspora, Holi marks the arrival of spring and the triumph of good over evil. People gather in streets and courtyards to share sweets, music, and vibrant colored powders (gulal), dissolving social barriers and mending relationships.",
+    artwork: { artist: "Pahari School, Northern India", title: "Spring Festival of Holi", date: "c. 1790", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "20 13 36",
       panel: "34 22 58",
@@ -179,6 +191,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "1 Shawwal (Lunar)",
     shortBlurb: "Festival of Breaking the Fast — gratitude, charity, forgiveness, and gathering with loved ones.",
     details: "Marking the end of Ramadan on the first day of Shawwal, Eid al-Fitr begins with charitable giving (Zakat al-Fitr) so every household can join the feast. Families, friends, and neighbors gather for morning prayers, sweet dishes, and warm wishes of peace (Eid Mubarak).",
+    artwork: { artist: "Ottoman Iznik Master", title: "Mosque Lamp", date: "1585–95", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "10 24 21",
       panel: "17 40 35",
@@ -197,6 +210,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Mar 20–21 (Vernal Equinox)",
     shortBlurb: "3,000-year-old Spring New Year celebrating rebirth, nature, and peace at the vernal equinox.",
     details: "Meaning 'New Day', Nowruz has been celebrated for over three millennia across Iran, Central Asia, the Caucasus, and the Balkans at the exact astronomical moment of the vernal equinox. Households prepare the symbolic Haft-Sin table, visit elders, and welcome the renewal of nature and community.",
+    artwork: { artist: "Mir Musavvir", title: "Folio from the Shah-nama (Book of Kings)", date: "1520–37", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "12 26 23",
       panel: "20 41 36",
@@ -215,6 +229,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Apr 1–7 (Sakura Peak)",
     shortBlurb: "Gathering beneath blooming cherry blossoms to appreciate fleeting beauty and spring togetherness.",
     details: "Literally 'flower viewing', Hanami is Japan's cherished spring tradition of picnicking under sakura (cherry blossom) trees with family, friends, and coworkers. The brief bloom inspires mono no aware — a shared gratitude for life's fleeting beauty and the joy of being present together.",
+    artwork: { artist: "Utagawa Hiroshige", title: "Cherry Blossom Viewing at the Temple on Mt. Suribachi", date: "after 1850", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "25 18 27",
       panel: "38 28 42",
@@ -233,6 +248,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Apr 13–15",
     shortBlurb: "Southeast Asian New Year honoring elders with scented water blessings and joyful renewal.",
     details: "Celebrated in mid-April across Thailand, Laos, Cambodia, and Myanmar, Songkran marks the traditional solar New Year. Communities begin by pouring jasmine-scented water over the hands of elders for blessings and respect, followed by lively street water festivals symbolizing washing away misfortune.",
+    artwork: { artist: "Tao Hong", title: "Clouds Visiting a Mountain Retreat", date: "1633", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "10 25 32",
       panel: "16 40 52",
@@ -251,6 +267,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "May Full Moon",
     shortBlurb: "Full-moon day of compassion, mindfulness, and glowing paper lanterns celebrating peace.",
     details: "Observed on the May full moon in Sri Lanka and across the Buddhist world, Vesak Poya commemorates the birth, enlightenment, and passing of the Buddha. Streets glow with handmade paper lanterns (Vesak koodu), while communities offer free meals (dansal) and practice kindness to all living beings.",
+    artwork: { artist: "Zhao Guangfu", title: "Royalty Worshiping the Buddha", date: "10th century", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "22 20 31",
       panel: "35 31 48",
@@ -269,6 +286,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Jun 21–24 (Summer Solstice)",
     shortBlurb: "Shortest night of the year — bonfires, flower wreaths on water, and songs of light and unity.",
     details: "Celebrated across Poland (Noc Kupały / Sobótka), Slavic lands, and the Nordics around the summer solstice, this ancient night honors fire, water, and the peak of sunlight. Communities weave wildflower crowns, float candlelit wreaths down rivers, sing around bonfires, and search for the mythical fern flower.",
+    artwork: { artist: "Caspar David Friedrich", title: "Woodland Twilight Study", date: "1803", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "14 23 18",
       panel: "24 38 30",
@@ -287,6 +305,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Jun 24 (Andean Solstice)",
     shortBlurb: "Festival of the Sun giving gratitude to Inti and Pachamama for the harvest and return of light.",
     details: "Held in Cusco and across the Andes on June 24, Inti Raymi is the historic Inca celebration of the Southern Hemisphere winter solstice. Through traditional music, dance, and ceremonial offerings, communities give thanks to the Sun (Inti) and Mother Earth (Pachamama) for the harvest and the lengthening days ahead.",
+    artwork: { artist: "Frederic Edwin Church", title: "Twilight in the Wilderness", date: "1860", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "26 17 12",
       panel: "42 28 20",
@@ -305,6 +324,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Late Jun – Mid Jul (Pleiades Rising)",
     shortBlurb: "Māori New Year beneath the Matariki star cluster — remembrance, celebration, and shared future.",
     details: "Marked by the midwinter rising of the Matariki (Pleiades) star cluster in Aotearoa / New Zealand, Matariki is a time to remember those who have passed, celebrate the present with shared kai (feasts) and storytelling, and look ahead together to the coming year.",
+    artwork: { artist: "Salvator Rosa", title: "Nocturne: Night", date: "c. 1645–49", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "9 17 31",
       panel: "17 30 51",
@@ -323,6 +343,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Jul 14",
     shortBlurb: "Fête Nationale celebrating liberty, equality, and fraternity with music and summer fireworks.",
     details: "Observed on July 14 in France and Francophone communities worldwide, Bastille Day commemorates the 1789 Storming of the Bastille and the 1790 Fête de la Fédération — a festival of national unity marked by neighborhood dances (bals populaires), concerts, and fireworks.",
+    artwork: { artist: "Claude Monet", title: "Water Lilies (Agapanthus)", date: "c. 1915–26", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "13 19 36",
       panel: "23 32 56",
@@ -341,6 +362,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Aug 13–15",
     shortBlurb: "Lantern-lit summer festival honoring ancestors and uniting neighborhoods in Bon Odori dance.",
     details: "Celebrated in mid-August across Japan, Obon is a heartfelt summer reunion welcoming ancestral spirits home with guiding lanterns (mukaebi). Towns and neighborhoods gather in the warm evening air for Bon Odori folk dances and float glowing paper lanterns down rivers (tōrō nagashi).",
+    artwork: { artist: "Utagawa Hiroshige", title: "Eight Views of Kanazawa at Night", date: "1857", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "16 18 34",
       panel: "26 29 52",
@@ -359,6 +381,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Sep 11 (Sep 12 leap year)",
     shortBlurb: "Ethiopian New Year welcoming sunshine, blooming Adey Abeba daisies, and wishes of peace.",
     details: "Meaning 'Gift of Jewels', Enkutatash arrives in September as the heavy seasonal rains clear and the Ethiopian highlands burst into bright yellow Adey Abeba daisies. Children sing door-to-door offering hand-painted drawings and flowers, while families share traditional coffee ceremonies and feasts.",
+    artwork: { artist: "Tigray Master, Empire of Ethiopia", title: "Illuminated Gospel Book Leaf", date: "c. 1440–80", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "24 19 12",
       panel: "38 31 19",
@@ -380,6 +403,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "8th Lunar Full Moon (Sep–Oct)",
     shortBlurb: "Harvest Moon festival bringing families together over mooncakes, lanterns, and gratitude.",
     details: "Celebrated under the brightest full moon of autumn across China (Zhongqiu Jie), Korea (Chuseok), Vietnam (Tết Trung Thu), and Japan (Tsukimi), this harvest festival gathers generations to share mooncakes or songpyeon, admire the moon, and carry glowing lanterns.",
+    artwork: { artist: "Edo Period Master, Japan", title: "Autumn Evening with Full Moon on Musashino Plain", date: "early 1600s", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "12 18 34",
       panel: "22 30 54",
@@ -398,6 +422,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Day 2 of Tihar (Oct–Nov)",
     shortBlurb: "Himalayan Day of the Dogs — honoring loyal canine companions with marigold garlands and tika.",
     details: "Celebrated on the second day of Tihar across Nepal and neighboring Himalayan communities, Kukur Tihar dedicates an entire day to honoring dogs — both pets and street dogs alike — for their loyalty and friendship, adorning them with marigold garlands (malla), red vermilion tika, and generous treats.",
+    artwork: { artist: "Nepalese Master", title: "Thangka with Amitayus", date: "17th century", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "27 19 11",
       panel: "42 30 18",
@@ -416,6 +441,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Kartik New Moon (Oct–Nov)",
     shortBlurb: "Festival of Lights celebrating the triumph of light over darkness, knowledge, and togetherness.",
     details: "One of South Asia's most beloved festivals, Diwali illuminates homes and streets with rows of clay oil lamps (diyas) and colorful rangoli artwork. Families exchange sweets, open their doors to neighbors, and celebrate wisdom, renewal, and the victory of light over darkness.",
+    artwork: { artist: "Lucknow School, Northern India", title: "Royal Women Celebrating Diwali", date: "c. 1760", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "22 13 30",
       panel: "36 22 48",
@@ -434,6 +460,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Nov 1–2",
     shortBlurb: "Joyful remembrance of departed loved ones with marigolds, candles, music, and vibrant ofrendas.",
     details: "Observed on November 1 and 2 across Mexico and Latin America, Día de los Muertos honors departed family and friends not with grief, but with warmth, humor, and color. Families build candlelit altars (ofrendas) decorated with orange cempasúchil marigolds, photographs, and favorite foods to welcome their memories.",
+    artwork: { artist: "José Guadalupe Posada", title: "The Skeleton of the Buses (Calavera)", date: "c. 1900–10", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "19 11 28",
       panel: "33 20 48",
@@ -452,6 +479,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "4th Thursday of November",
     shortBlurb: "Autumn harvest gathering centered on gratitude, hospitality, and sharing a table together.",
     details: "Celebrated on the fourth Thursday of November in the United States (and October in Canada), Thanksgiving brings families, friends, and neighbors around a shared autumn harvest table to pause, give thanks, and practice hospitality and generosity.",
+    artwork: { artist: "George Inness", title: "Sunny Autumn Day", date: "1892", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "24 17 11",
       panel: "39 28 19",
@@ -470,6 +498,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "25 Kislev (8 Nights, Nov–Dec)",
     shortBlurb: "Festival of Lights — lighting the menorah each evening to bring warmth, resilience, and hope.",
     details: "Spanning eight nights starting on 25 Kislev, Hanukkah commemorates the rededication of the Second Temple in Jerusalem. Each evening, families light one more candle on the hanukkiah (menorah) in windows facing the street, sharing songs, dreidel games, and traditional fried treats like latkes and sufganiyot.",
+    artwork: { artist: "Anna Dorothea Therbusch", title: "A Scientist Seated at a Desk by Candlelight", date: "1755", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "10 19 36",
       panel: "18 32 58",
@@ -496,6 +525,7 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
     dateLabel: "Dec 24–25",
     shortBlurb: "Midwinter celebration of warmth, generosity, peace, and gathering with family and friends.",
     details: "Celebrated across the globe on December 24 and 25, Christmas blends centuries of winter traditions centered on generosity, kindness, candlelight, music, and gathering around a warm table with family, friends, and neighbors during the darkest days of the northern winter.",
+    artwork: { artist: "Leon Kroll", title: "The Park—Winter", date: "1923", museum: "Cleveland Museum of Art (CC0)" },
     palette: {
       background: "11 23 18",
       panel: "20 38 30",
@@ -505,27 +535,6 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
       swatches: ["#0B1712", "#22C55E", "#EF4444"],
     },
     matchesDate: (d) => matchesFixed(d, 12, [24, 25]),
-  },
-  {
-    id: "kwanzaa",
-    name: "Kwanzaa",
-    region: "African-American & Pan-African",
-    emoji: "🕯️",
-    dateLabel: "Dec 26 – Jan 1",
-    shortBlurb: "Seven days honoring community unity (Umoja), creativity (Kuumba), and shared heritage.",
-    details: "Observed from December 26 to January 1 across African-American and Pan-African communities, Kwanzaa lights one candle of the kinara each night to reflect on the Nguzo Saba — seven guiding principles including Unity (Umoja), Collective Work (Ujima), Creativity (Kuumba), and Faith (Imani).",
-    palette: {
-      background: "20 15 14",
-      panel: "34 25 22",
-      accent: "22 163 74",
-      onair: "220 38 38",
-      border: "76 52 38",
-      swatches: ["#140F0E", "#16A34A", "#DC2626"],
-    },
-    matchesDate: (d) => {
-      const [m, day] = toMd(d);
-      return (m === 12 && day >= 26) || (m === 1 && day === 1);
-    },
   },
 ];
 
@@ -574,7 +583,40 @@ export function resolveActiveSeasonalTheme(
 }
 
 /**
- * Applies the seasonal palette CSS variables to :root (or resets to default Studio palette when null).
+ * Returns the celebration's half-logo / half-celebration PNG icon path when a
+ * celebration theme is active, or the original `/app-icon.png` otherwise.
+ */
+export function getSeasonalIconUrl(themeId: string | null | undefined): string {
+  return themeId ? `/icons/themes/${themeId}.png` : "/app-icon.png";
+}
+
+let lastSyncedNativeIconId: string | null | undefined = undefined;
+
+async function syncNativeAppThemeIcon(themeId: string | null): Promise<void> {
+  if (lastSyncedNativeIconId === themeId) return;
+  lastSyncedNativeIconId = themeId;
+
+  try {
+    if (!themeId) {
+      await invoke("set_app_theme_icon", { pngBytes: null });
+      return;
+    }
+    const res = await fetch(getSeasonalIconUrl(themeId));
+    if (!res.ok) {
+      await invoke("set_app_theme_icon", { pngBytes: null });
+      return;
+    }
+    const buf = await res.arrayBuffer();
+    await invoke("set_app_theme_icon", { pngBytes: Array.from(new Uint8Array(buf)) });
+  } catch {
+    // Non-Tauri browser preview (e.g. LAN player) — ignore safely
+  }
+}
+
+/**
+ * Applies the seasonal palette CSS variables to :root (or resets to default Studio palette when null),
+ * and synchronizes the favicon, system tray icon, and Alt-Tab / Dock icon exclusively during the
+ * active celebration.
  */
 export function applySeasonalTheme(theme: SeasonalTheme | null): void {
   const p = theme ? theme.palette : DEFAULT_STUDIO_PALETTE;
@@ -589,5 +631,16 @@ export function applySeasonalTheme(theme: SeasonalTheme | null): void {
   } else {
     delete root.dataset.seasonalTheme;
   }
+
+  // Update browser/window favicon
+  const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (favicon) {
+    favicon.type = "image/png";
+    favicon.href = getSeasonalIconUrl(theme?.id ?? null);
+  }
+
+  // Sync native OS Tray, Window/Alt-Tab, and macOS Dock/Cmd+Tab icons
+  void syncNativeAppThemeIcon(theme?.id ?? null);
+
   window.dispatchEvent(new CustomEvent("seasonal-theme-changed", { detail: theme }));
 }

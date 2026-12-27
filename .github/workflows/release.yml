@@ -78,15 +78,21 @@ jobs:
         working-directory: "Szklana Skryznka"
         run: npm ci
 
-      - name: Prepare FFmpeg sidecar (macOS)
+      - name: Prepare FFmpeg sidecar (macOS — static binary)
         if: runner.os == 'macOS'
         working-directory: "Szklana Skryznka"
         run: |
           mkdir -p src-tauri/binaries
-          if [ ! -f "src-tauri/binaries/ffmpeg-${{ matrix.target }}" ]; then
-            brew install ffmpeg
-            cp "$(which ffmpeg)" "src-tauri/binaries/ffmpeg-${{ matrix.target }}"
-            chmod +x "src-tauri/binaries/ffmpeg-${{ matrix.target }}"
+          dest="src-tauri/binaries/ffmpeg-${{ matrix.target }}"
+          if [ ! -f "$dest" ]; then
+            if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+              asset="ffmpeg-darwin-x64"
+            else
+              asset="ffmpeg-darwin-arm64"
+            fi
+            curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/${asset}" -o "$dest"
+            chmod +x "$dest"
+            "$dest" -version | head -n 1
           fi
 
       - name: Prepare FFmpeg sidecar (Windows — Chocolatey checksum-verified)

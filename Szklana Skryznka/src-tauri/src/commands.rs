@@ -19,26 +19,107 @@ extern crate libc;
 pub type DbState<'a> = State<'a, SqlitePool>;
 
 // ── Global now-playing state (shared between Tauri commands and the HLS server thread) ──
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NowPlayingAudioTrack {
+    pub index: usize,
+    pub label: String,
+    pub lang:  String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NowPlayingSubtitle {
+    pub id:    String,
+    pub lang:  String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleStylePayload {
+    pub size:       String,
+    pub position:   String,
+    pub color:      String,
+    pub bg_enabled: bool,
+}
+
+impl Default for SubtitleStylePayload {
+    fn default() -> Self {
+        Self {
+            size: "medium".to_string(),
+            position: "bottom".to_string(),
+            color: "#fde047".to_string(),
+            bg_enabled: true,
+        }
+    }
+}
+
+static SUBTITLE_STYLE_GLOBAL: std::sync::OnceLock<std::sync::Mutex<SubtitleStylePayload>> =
+    std::sync::OnceLock::new();
+
+fn subtitle_style_global() -> &'static std::sync::Mutex<SubtitleStylePayload> {
+    SUBTITLE_STYLE_GLOBAL.get_or_init(|| std::sync::Mutex::new(SubtitleStylePayload::default()))
+}
+
+fn update_subtitle_style_cache(key: &str, value: &str) {
+    if let Ok(mut s) = subtitle_style_global().lock() {
+        match key {
+            "sub_font_size" => s.size = value.to_string(),
+            "sub_position" => s.position = value.to_string(),
+            "sub_color" => s.color = value.to_string(),
+            "sub_bg_enabled" => s.bg_enabled = value != "false",
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NowPlayingInfo {
-    pub title:      String,
-    pub media_type: String,
-    pub year:       Option<i32>,
-    pub director:   Option<String>,
-    pub synopsis:   Option<String>,
-    pub poster_url: Option<String>,   // HTTP URL reachable from the browser
-    pub duration:   i32,              // total seconds
-    pub position:   f64,              // playout_position_ms / 1000 at transcode start
-    pub next_title: Option<String>,
-    pub next_year:  Option<i32>,
-    pub started_at: f64,              // unix timestamp (seconds) when transcode started
+    pub title:              String,
+    pub media_type:         String,
+    pub year:               Option<i32>,
+    pub director:           Option<String>,
+    pub synopsis:           Option<String>,
+    pub poster_url:         Option<String>,   // HTTP URL reachable from the browser
+    pub duration:           i32,              // total seconds
+    pub position:           f64,              // playout_position_ms / 1000 at transcode start
+    pub next_title:         Option<String>,
+    pub next_year:          Option<i32>,
+    pub started_at:         f64,              // unix timestamp (seconds) when transcode started
+    pub audio_tracks:       Vec<NowPlayingAudioTrack>,
+    pub active_audio_track: usize,
+    pub subtitles:          Vec<NowPlayingSubtitle>,
+    pub sub_style:          SubtitleStylePayload,
+    #[serde(skip)]
+    pub file_path:          String,
+    #[serde(skip)]
+    pub channel_id:         String,
 }
 
 static NOW_PLAYING: std::sync::OnceLock<std::sync::Mutex<Option<NowPlayingInfo>>> =
     std::sync::OnceLock::new();
 
+static NOW_PLAYING_SUB_PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+static PLAYER_APP_HANDLE: std::sync::OnceLock<std::sync::Mutex<Option<tauri::AppHandle>>> =
+    std::sync::OnceLock::new();
+
+static ACTIVE_THEME_ICON_BYTES: std::sync::OnceLock<std::sync::Mutex<Option<Vec<u8>>>> =
+    std::sync::OnceLock::new();
+
+fn active_theme_icon_bytes() -> &'static std::sync::Mutex<Option<Vec<u8>>> {
+    ACTIVE_THEME_ICON_BYTES.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 fn now_playing_global() -> &'static std::sync::Mutex<Option<NowPlayingInfo>> {
     NOW_PLAYING.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn now_playing_sub_paths() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    NOW_PLAYING_SUB_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn player_app_handle() -> &'static std::sync::Mutex<Option<tauri::AppHandle>> {
+    PLAYER_APP_HANDLE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 pub fn set_now_playing(info: Option<NowPlayingInfo>) {
@@ -48,11 +129,86 @@ pub fn set_now_playing(info: Option<NowPlayingInfo>) {
 }
 
 pub fn get_now_playing_json() -> String {
+    let style = subtitle_style_global().lock().map(|g| g.clone()).unwrap_or_default();
     let guard = now_playing_global().lock().ok();
     match guard.as_deref() {
-        Some(Some(info)) => serde_json::to_string(info).unwrap_or_else(|_| "{}".into()),
-        _ => r#"{"title":"Live Stream","media_type":"Broadcast","year":null,"director":null,"synopsis":null,"poster_url":null,"duration":0,"position":0,"next_title":null,"next_year":null,"started_at":0}"#.into(),
+        Some(Some(info)) => {
+            let mut copy = info.clone();
+            copy.sub_style = style;
+            serde_json::to_string(&copy).unwrap_or_else(|_| "{}".into())
+        }
+        _ => serde_json::json!({
+            "title": "Live Stream", "media_type": "Broadcast", "year": null,
+            "director": null, "synopsis": null, "poster_url": null, "duration": 0,
+            "position": 0, "next_title": null, "next_year": null, "started_at": 0,
+            "audio_tracks": [], "active_audio_track": 0, "subtitles": [],
+            "sub_style": style
+        }).to_string(),
     }
+}
+
+fn parse_vtt_ts_secs(ts: &str) -> Option<f64> {
+    let clean = ts.trim().replace(',', ".");
+    let parts: Vec<&str> = clean.split(':').collect();
+    match parts.len() {
+        3 => {
+            let h: f64 = parts[0].parse().ok()?;
+            let m: f64 = parts[1].parse().ok()?;
+            let s: f64 = parts[2].parse().ok()?;
+            Some(h * 3600.0 + m * 60.0 + s)
+        }
+        2 => {
+            let m: f64 = parts[0].parse().ok()?;
+            let s: f64 = parts[1].parse().ok()?;
+            Some(m * 60.0 + s)
+        }
+        _ => None,
+    }
+}
+
+fn format_vtt_ts(secs: f64) -> String {
+    let clamped = secs.max(0.0);
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    format!("{:02}:{:02}:{:02}.{:03}", h, m, s, ms)
+}
+
+/// Converts SRT or WebVTT content to WebVTT and shifts cue timestamps by `-offset_sec`
+/// so browser `<track>` cues stay aligned with the live HLS transcode start position.
+fn srt_to_webvtt_shifted(raw: &str, offset_sec: f64) -> String {
+    let text = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::from("WEBVTT\n\n");
+    for block in text.split("\n\n") {
+        let lines: Vec<&str> = block.lines().map(|l| l.trim_end()).collect();
+        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let ts_line = lines[ts_idx];
+        let mut lr = ts_line.splitn(2, "-->");
+        let (Some(start_raw), Some(end_rest)) = (lr.next(), lr.next()) else {
+            continue;
+        };
+        let end_token = end_rest.split_whitespace().next().unwrap_or("");
+        let (Some(start_s), Some(end_s)) = (parse_vtt_ts_secs(start_raw), parse_vtt_ts_secs(end_token)) else {
+            continue;
+        };
+        if end_s <= offset_sec {
+            continue;
+        }
+        let shifted_start = (start_s - offset_sec).max(0.0);
+        let shifted_end = (end_s - offset_sec).max(shifted_start + 0.05);
+        out.push_str(&format!("{} --> {}\n", format_vtt_ts(shifted_start), format_vtt_ts(shifted_end)));
+        for body_line in &lines[ts_idx + 1..] {
+            out.push_str(body_line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
 }
 
 
@@ -1265,11 +1421,12 @@ pub async fn set_setting(pool: DbState<'_>, key: String, value: String) -> Resul
         return Ok("Secret setting saved securely".to_string());
     }
     sqlx::query("INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-        .bind(key)
-        .bind(value)
+        .bind(&key)
+        .bind(&value)
         .execute(&*pool)
         .await
         .map_err(|e| e.to_string())?;
+    update_subtitle_style_cache(&key, &value);
     Ok("Setting saved successfully".to_string())
 }
 
@@ -1809,37 +1966,136 @@ pub struct OpenSubtitlesResult {
     pub votes: Option<i32>,
     pub file_id: u32,
     pub file_name: String,
+    pub moviehash_match: bool,
+    pub from_trusted: bool,
+    pub hearing_impaired: bool,
+    pub score: i32,
+    pub is_best: bool,
 }
 
-#[tauri::command]
-pub async fn search_opensubtitles(pool: DbState<'_>, item_id: String) -> Result<Vec<OpenSubtitlesResult>, String> {
-    // 1. Fetch media item title and year from DB
+/// Computes the official 64-bit OpenSubtitles `moviehash` (file_size + wrapping sum of
+/// first 64 KB and last 64 KB as little-endian u64s). Reads only 128 KB (< 1 ms).
+pub fn compute_opensubtitles_hash(file_path: &str) -> Option<(String, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK: usize = 65_536;
+    let mut file = std::fs::File::open(file_path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size < CHUNK as u64 {
+        return None;
+    }
+
+    let mut hash: u64 = size;
+    let mut buf = vec![0u8; CHUNK];
+
+    file.read_exact(&mut buf).ok()?;
+    for chunk in buf.chunks_exact(8) {
+        hash = hash.wrapping_add(u64::from_le_bytes(chunk.try_into().ok()?));
+    }
+
+    file.seek(SeekFrom::End(-(CHUNK as i64))).ok()?;
+    file.read_exact(&mut buf).ok()?;
+    for chunk in buf.chunks_exact(8) {
+        hash = hash.wrapping_add(u64::from_le_bytes(chunk.try_into().ok()?));
+    }
+
+    Some((format!("{:016x}", hash), size))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_subtitle_candidate(
+    local_filename_lower: &str,
+    release: &str,
+    moviehash_match: bool,
+    from_trusted: bool,
+    hearing_impaired: bool,
+    ai_translated: bool,
+    machine_translated: bool,
+    download_count: i32,
+    votes: Option<i32>,
+) -> i32 {
+    let mut score: i32 = 0;
+
+    if moviehash_match {
+        score += 100;
+    }
+
+    let rel_lower = release.to_lowercase();
+    let source_tokens = [
+        "bluray", "blu-ray", "bdrip", "brrip", "remux",
+        "web-dl", "webdl", "webrip", "hdrip", "hdtv", "dvdrip",
+        "2160p", "1080p", "720p",
+    ];
+    let mut source_matches = 0;
+    for tok in source_tokens {
+        if local_filename_lower.contains(tok) && rel_lower.contains(tok) {
+            source_matches += 1;
+        }
+    }
+    score += (source_matches * 15).min(30);
+
+    if let Some(group) = local_filename_lower.rsplit('-').next() {
+        let g = group.split('.').next().unwrap_or("").trim();
+        if g.len() >= 3 && g.len() <= 16 && rel_lower.contains(g) {
+            score += 20;
+        }
+    }
+
+    if from_trusted {
+        score += 20;
+    }
+    if !hearing_impaired {
+        score += 15;
+    }
+    if ai_translated || machine_translated {
+        score -= 25;
+    }
+
+    let dl_bonus = ((download_count.max(0) as f64 + 1.0).log10() * 3.5).round() as i32;
+    score += dl_bonus.min(12);
+    if let Some(v) = votes {
+        if v > 0 {
+            score += (v / 2).min(3);
+        }
+    }
+
+    score
+}
+
+pub async fn search_opensubtitles_internal(
+    pool: &SqlitePool,
+    item_id: &str,
+    languages: &str,
+) -> Result<Vec<OpenSubtitlesResult>, String> {
     let item: crate::models::MediaItem = sqlx::query_as::<_, crate::models::MediaItem>(
         "SELECT * FROM media_items WHERE id = $1"
     )
-    .bind(&item_id)
-    .fetch_one(&*pool)
+    .bind(item_id)
+    .fetch_one(pool)
     .await
     .map_err(|e| format!("Database error: {}", e))?;
 
-    // 2. Fetch OpenSubtitles API Key (OS Keychain with SQLite fallback)
-    let api_key = crate::secrets::get_secret(&pool, "opensubtitles_api_key").await;
+    let video_path: Option<String> = sqlx::query_scalar(
+        "SELECT file_path FROM media_files WHERE media_item_id = $1 LIMIT 1"
+    )
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
 
+    let local_filename_lower = video_path
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_stem())
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    let hash_info = video_path.as_deref().and_then(compute_opensubtitles_hash);
+
+    let api_key = crate::secrets::get_secret(pool, "opensubtitles_api_key").await;
     let key_val = api_key.unwrap_or_default().trim().to_string();
-    
-    // If no API Key is configured, return realistic mocks based on the film title!
+
     if key_val.is_empty() {
         let clean_title = item.title.replace([':', '.'], " ");
-        return Ok(vec![
-            OpenSubtitlesResult {
-                id: "mock_sub_1".to_string(),
-                language: "en".to_string(),
-                release: format!("{}.1080p.BluRay.x264", clean_title.replace(' ', ".")),
-                download_count: 1250,
-                votes: Some(5),
-                file_id: 10001,
-                file_name: format!("{}.en.srt", item.title),
-            },
+        let mut mocks = vec![
             OpenSubtitlesResult {
                 id: "mock_sub_fr".to_string(),
                 language: "fr".to_string(),
@@ -1848,54 +2104,76 @@ pub async fn search_opensubtitles(pool: DbState<'_>, item_id: String) -> Result<
                 votes: Some(5),
                 file_id: 10004,
                 file_name: format!("{}.fr.srt", item.title),
+                moviehash_match: true,
+                from_trusted: true,
+                hearing_impaired: false,
+                score: 145,
+                is_best: true,
             },
             OpenSubtitlesResult {
-                id: "mock_sub_2".to_string(),
-                language: "pl".to_string(),
+                id: "mock_sub_1".to_string(),
+                language: "en".to_string(),
                 release: format!("{}.1080p.BluRay.x264", clean_title.replace(' ', ".")),
-                download_count: 450,
-                votes: Some(4),
-                file_id: 10002,
-                file_name: format!("{}.pl.srt", item.title),
+                download_count: 1250,
+                votes: Some(5),
+                file_id: 10001,
+                file_name: format!("{}.en.srt", item.title),
+                moviehash_match: true,
+                from_trusted: true,
+                hearing_impaired: false,
+                score: 147,
+                is_best: true,
             },
-            OpenSubtitlesResult {
-                id: "mock_sub_3".to_string(),
-                language: "es".to_string(),
-                release: format!("{}.720p.HDTV", clean_title.replace(' ', ".")),
-                download_count: 85,
-                votes: None,
-                file_id: 10003,
-                file_name: format!("{}.es.srt", item.title),
-            }
-        ]);
+        ];
+        if !languages.is_empty() {
+            let allowed: Vec<&str> = languages.split(',').map(|s| s.trim()).collect();
+            mocks.retain(|m| allowed.contains(&m.language.as_str()));
+        }
+        return Ok(mocks);
     }
 
-    // Live search call
     let client = reqwest::Client::builder()
         .user_agent("SzklanaSkryznka v1.0.0")
+        .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let mut search_url = format!(
-        "https://api.opensubtitles.com/api/v1/subtitles?query={}&languages=en,fr",
-        crate::scanner::urlencode(&item.title)
-    );
+    let mut params: Vec<String> = Vec::new();
+    params.push(format!("languages={}", languages));
+    if let Some((ref mhash, _)) = hash_info {
+        params.push(format!("moviehash={}", mhash));
+    }
+    if let Some(ref raw_imdb) = item.imdb_id {
+        let digits = raw_imdb.trim().trim_start_matches("tt");
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            params.push(format!("imdb_id={}", digits));
+        }
+    }
+    params.push(format!("query={}", crate::scanner::urlencode(&item.title)));
     if let Some(y) = item.year {
-        search_url = format!("{}&year={}", search_url, y);
+        params.push(format!("year={}", y));
     }
 
-    let response = client.get(&search_url)
+    let search_url = format!("https://api.opensubtitles.com/api/v1/subtitles?{}", params.join("&"));
+    let response = client
+        .get(&search_url)
         .header("Api-Key", &key_val)
         .header("Content-Type", "application/json")
         .send()
         .await
         .map_err(|e| format!("OpenSubtitles search request failed: {}", e))?;
 
+    let status_u16 = response.status().as_u16();
+    if status_u16 == 429 || status_u16 == 406 {
+        return Err("QUOTA_EXCEEDED".to_string());
+    }
     if !response.status().is_success() {
         return Err(format!("OpenSubtitles API error status: {}", response.status()));
     }
 
-    let json_body: serde_json::Value = response.json().await
+    let json_body: serde_json::Value = response
+        .json()
+        .await
         .map_err(|e| format!("Failed to parse OpenSubtitles search response JSON: {}", e))?;
 
     let mut results = Vec::new();
@@ -1903,16 +2181,35 @@ pub async fn search_opensubtitles(pool: DbState<'_>, item_id: String) -> Result<
         for sub_item in data_arr {
             let id = sub_item["id"].as_str().unwrap_or("").to_string();
             let attributes = &sub_item["attributes"];
-            let language = attributes["language"].as_str().unwrap_or("en").to_string();
+            let language = attributes["language"].as_str().unwrap_or("en").to_lowercase();
             let release = attributes["release"].as_str().unwrap_or("unknown").to_string();
             let download_count = attributes["download_count"].as_i64().unwrap_or(0) as i32;
             let votes = attributes["votes"].as_i64().map(|v| v as i32);
-            
+            let moviehash_match = attributes["moviehash_match"].as_bool().unwrap_or(false);
+            let from_trusted = attributes["from_trusted"].as_bool().unwrap_or(false);
+            let hearing_impaired = attributes["hearing_impaired"].as_bool().unwrap_or(false);
+            let ai_translated = attributes["ai_translated"].as_bool().unwrap_or(false);
+            let machine_translated = attributes["machine_translated"].as_bool().unwrap_or(false);
+
+            let score = score_subtitle_candidate(
+                &local_filename_lower,
+                &release,
+                moviehash_match,
+                from_trusted,
+                hearing_impaired,
+                ai_translated,
+                machine_translated,
+                download_count,
+                votes,
+            );
+
             if let Some(files_arr) = attributes["files"].as_array() {
                 for file_obj in files_arr {
                     let file_id = file_obj["file_id"].as_u64().unwrap_or(0) as u32;
                     let file_name = file_obj["file_name"].as_str().unwrap_or("subtitle.srt").to_string();
-                    
+                    if file_id == 0 {
+                        continue;
+                    }
                     results.push(OpenSubtitlesResult {
                         id: id.clone(),
                         language: language.clone(),
@@ -1921,28 +2218,42 @@ pub async fn search_opensubtitles(pool: DbState<'_>, item_id: String) -> Result<
                         votes,
                         file_id,
                         file_name,
+                        moviehash_match,
+                        from_trusted,
+                        hearing_impaired,
+                        score,
+                        is_best: false,
                     });
                 }
             }
         }
     }
 
-    // Prioritize language: "fr" first, then "en", then others
     results.sort_by(|a, b| {
-        let a_priority = match a.language.as_str() {
+        let lang_rank = |l: &str| match l {
             "fr" => 0,
             "en" => 1,
             _ => 2,
         };
-        let b_priority = match b.language.as_str() {
-            "fr" => 0,
-            "en" => 1,
-            _ => 2,
-        };
-        a_priority.cmp(&b_priority)
+        lang_rank(&a.language)
+            .cmp(&lang_rank(&b.language))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| b.download_count.cmp(&a.download_count))
     });
 
+    let mut seen_langs = std::collections::HashSet::new();
+    for res in &mut results {
+        if seen_langs.insert(res.language.clone()) {
+            res.is_best = true;
+        }
+    }
+
     Ok(results)
+}
+
+#[tauri::command]
+pub async fn search_opensubtitles(pool: DbState<'_>, item_id: String) -> Result<Vec<OpenSubtitlesResult>, String> {
+    search_opensubtitles_internal(&pool, &item_id, "en,fr").await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1950,19 +2261,17 @@ pub struct DownloadBody {
     pub file_id: u32,
 }
 
-#[tauri::command]
-pub async fn download_opensubtitles(
-    pool: DbState<'_>,
-    media_item_id: String,
+pub async fn download_opensubtitles_internal(
+    pool: &SqlitePool,
+    media_item_id: &str,
     file_id: u32,
-    language: String
+    language: &str,
 ) -> Result<String, String> {
-    // 1. Fetch file_path of the media item's video file
     let video_path: Option<String> = sqlx::query_scalar(
         "SELECT file_path FROM media_files WHERE media_item_id = $1 LIMIT 1"
     )
-    .bind(&media_item_id)
-    .fetch_optional(&*pool)
+    .bind(media_item_id)
+    .fetch_optional(pool)
     .await
     .unwrap_or(None);
 
@@ -1970,33 +2279,31 @@ pub async fn download_opensubtitles(
     let path = std::path::Path::new(&video_path_str);
     let parent_dir = path.parent().ok_or_else(|| "Failed to get video file directory.".to_string())?;
     let stem = path.file_stem().ok_or_else(|| "Failed to parse video filename.".to_string())?.to_string_lossy();
-    
-    // We name the subtitle file: <video_basename>.<language>.srt
-    let subtitle_filename = format!("{}.{}.srt", stem, language.to_lowercase());
+
+    let lang_lower = language.to_lowercase();
+    let subtitle_filename = format!("{}.{}.srt", stem, lang_lower);
     let subtitle_file_path = parent_dir.join(&subtitle_filename);
     let subtitle_path_str = subtitle_file_path.to_string_lossy().to_string();
 
-    // 2. Fetch OpenSubtitles API Key (OS Keychain with SQLite fallback)
-    let api_key = crate::secrets::get_secret(&pool, "opensubtitles_api_key").await;
-
+    let api_key = crate::secrets::get_secret(pool, "opensubtitles_api_key").await;
     let key_val = api_key.unwrap_or_default().trim().to_string();
 
     if key_val.is_empty() {
-        // Mock download: write a placeholder SRT file that works!
         let mock_srt_content = "1\n00:00:01,000 --> 00:00:10,000\n[Szklana Skrzynka] Subtitle downloaded successfully from OpenSubtitles!\n\n2\n00:00:15,000 --> 00:00:25,000\nEnjoy watching your movie!\n";
         std::fs::write(&subtitle_file_path, mock_srt_content)
             .map_err(|e| format!("Failed to write mock subtitle file: {}", e))?;
     } else {
-        // Live download call
         let client = reqwest::Client::builder()
             .user_agent("SzklanaSkryznka v1.0.0")
+            .timeout(std::time::Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
         let download_url = "https://api.opensubtitles.com/api/v1/download";
         let body = DownloadBody { file_id };
 
-        let response = client.post(download_url)
+        let response = client
+            .post(download_url)
             .header("Api-Key", &key_val)
             .header("Content-Type", "application/json")
             .json(&body)
@@ -2004,43 +2311,100 @@ pub async fn download_opensubtitles(
             .await
             .map_err(|e| format!("OpenSubtitles download request failed: {}", e))?;
 
+        let status_u16 = response.status().as_u16();
+        if status_u16 == 406 || status_u16 == 429 {
+            return Err("QUOTA_EXCEEDED".to_string());
+        }
         if !response.status().is_success() {
             return Err(format!("OpenSubtitles download API error status: {}", response.status()));
         }
 
-        let json_res: serde_json::Value = response.json().await
+        let json_res: serde_json::Value = response
+            .json()
+            .await
             .map_err(|e| format!("Failed to parse OpenSubtitles download response: {}", e))?;
 
-        let download_link = json_res["link"].as_str()
+        let download_link = json_res["link"]
+            .as_str()
             .ok_or_else(|| "No download link returned from OpenSubtitles API.".to_string())?;
 
-        // Download actual srt file content
-        let srt_res = reqwest::get(download_link).await
+        let srt_res = client
+            .get(download_link)
+            .send()
+            .await
             .map_err(|e| format!("Failed to fetch srt file link: {}", e))?;
-        
-        let srt_bytes = srt_res.bytes().await
+
+        let srt_bytes = srt_res
+            .bytes()
+            .await
             .map_err(|e| format!("Failed to read srt bytes: {}", e))?;
 
         std::fs::write(&subtitle_file_path, srt_bytes)
             .map_err(|e| format!("Failed to save srt file: {}", e))?;
     }
 
-    // 3. Insert subtitle record in SQLite
-    let sub_id = format!("sub_{}", uuid::Uuid::new_v4());
-    sqlx::query(
-        "INSERT INTO subtitles (id, media_item_id, language, subtitle_type, file_path, is_default) \
-         VALUES ($1, $2, $3, $4, $5, 0)"
+    let exists: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM subtitles WHERE media_item_id = $1 AND file_path = $2 LIMIT 1"
     )
-    .bind(&sub_id)
-    .bind(&media_item_id)
-    .bind(&language)
-    .bind("External (.srt)")
+    .bind(media_item_id)
     .bind(&subtitle_path_str)
-    .execute(&*pool)
+    .fetch_optional(pool)
     .await
-    .map_err(|e| format!("Failed to insert subtitle record in database: {}", e))?;
+    .unwrap_or(None);
+
+    if exists.is_none() {
+        let sub_id = format!("sub_{}", uuid::Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO subtitles (id, media_item_id, language, subtitle_type, file_path, is_default) \
+             VALUES ($1, $2, $3, $4, $5, 0)"
+        )
+        .bind(&sub_id)
+        .bind(media_item_id)
+        .bind(&lang_lower)
+        .bind("External (.srt)")
+        .bind(&subtitle_path_str)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("Failed to insert subtitle record in database: {}", e))?;
+    }
 
     Ok(subtitle_path_str)
+}
+
+#[tauri::command]
+pub async fn download_opensubtitles(
+    pool: DbState<'_>,
+    media_item_id: String,
+    file_id: u32,
+    language: String,
+) -> Result<String, String> {
+    download_opensubtitles_internal(&pool, &media_item_id, file_id, &language).await
+}
+
+/// Automatically searches OpenSubtitles using `moviehash` + release scoring and downloads
+/// the single highest-scoring subtitle for the requested language (e.g. `"en"` or `"fr"`).
+#[tauri::command]
+pub async fn auto_download_best_subtitle(
+    pool: DbState<'_>,
+    media_item_id: String,
+    language: String,
+) -> Result<String, String> {
+    let lang = language.trim().to_lowercase();
+    let results = search_opensubtitles_internal(&pool, &media_item_id, &lang).await?;
+    let best = results
+        .into_iter()
+        .find(|r| r.language == lang)
+        .ok_or_else(|| format!("No {} subtitles found on OpenSubtitles for this title.", lang.to_uppercase()))?;
+
+    let saved_path = download_opensubtitles_internal(&pool, &media_item_id, best.file_id, &best.language).await?;
+    let match_tag = if best.moviehash_match { "Hash Match" } else { "Release Match" };
+    Ok(format!(
+        "Downloaded best {} subtitle ({}, score {}) -> {}",
+        best.language.to_uppercase(),
+        match_tag,
+        best.score,
+        saved_path
+    ))
 }
 
 pub struct TranscoderState {
@@ -2334,7 +2698,7 @@ pub async fn start_transcode(
         }
         *proc_lock = Some(child);
         let mut file_lock = state.current_file.lock().await;
-        *file_lock = Some(file_path);
+        *file_lock = Some(file_path.clone());
         // Store the start offset so TvClient can compute content position
         state.playout_start_sec.store(start_time_sec.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
@@ -2378,10 +2742,14 @@ pub async fn start_transcode(
 
     state.is_launching.store(false, Ordering::SeqCst);
 
-    // Write now-playing info to global so the HLS server can serve it
+    // Write now-playing info (including audio tracks & subtitles) to global so the HLS server can serve it
     {
+        if let Ok(mut h) = player_app_handle().lock() {
+            *h = Some(app_handle.clone());
+        }
         let pool = app_handle.state::<SqlitePool>();
         let active_ch = channel_id.unwrap_or_else(|| "chan_default".to_string());
+        let active_audio_idx = audio_track_index.unwrap_or(0);
         let now_info: Option<NowPlayingInfo> = match get_playout_state(&pool, &active_ch, Utc::now()).await {
             Ok(ps) => {
                 if let Some(active) = &ps.active_entry {
@@ -2391,6 +2759,100 @@ pub async fn start_transcode(
                     });
                     let next_title = ps.next_entry.as_ref().map(|n| n.item_title.clone());
                     let next_year  = ps.next_entry.as_ref().and_then(|n| n.year);
+
+                    // Parse audio tracks from stored metadata (or fallback to primary audio_language)
+                    let mut parsed_audio: Vec<NowPlayingAudioTrack> = Vec::new();
+                    if let Some(ref raw_tracks) = active.audio_tracks {
+                        let trimmed = raw_tracks.trim();
+                        if trimmed.starts_with('[') {
+                            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
+                                for (idx, v) in arr.iter().enumerate() {
+                                    let lang = v.get("language").or_else(|| v.get("lang"))
+                                        .and_then(|x| x.as_str()).unwrap_or("und").to_string();
+                                    let title = v.get("title").or_else(|| v.get("codec"))
+                                        .and_then(|x| x.as_str()).unwrap_or("");
+                                    let label = if !title.is_empty() {
+                                        format!("{} — {}", lang.to_uppercase(), title)
+                                    } else {
+                                        lang.to_uppercase()
+                                    };
+                                    parsed_audio.push(NowPlayingAudioTrack { index: idx, label, lang });
+                                }
+                            }
+                        } else if !trimmed.is_empty() {
+                            for (idx, part) in trimmed.split(',').enumerate() {
+                                let p = part.trim();
+                                if !p.is_empty() {
+                                    let lang = p.split_whitespace().next().unwrap_or(p).to_string();
+                                    parsed_audio.push(NowPlayingAudioTrack {
+                                        index: idx,
+                                        label: p.to_string(),
+                                        lang,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if parsed_audio.is_empty() {
+                        let lang = active.audio_language.clone().unwrap_or_else(|| "und".to_string());
+                        let label = if lang == "und" || lang.is_empty() {
+                            "Original Audio".to_string()
+                        } else {
+                            lang.to_uppercase()
+                        };
+                        parsed_audio.push(NowPlayingAudioTrack { index: 0, label, lang });
+                    }
+
+                    // Load available external subtitles for this media item & register safe ID -> path map
+                    let mut sub_list: Vec<NowPlayingSubtitle> = Vec::new();
+                    let mut sub_map = std::collections::HashMap::new();
+                    if let Ok(sub_rows) = sqlx::query_as::<_, Subtitle>(
+                        "SELECT id, media_item_id, language, subtitle_type, file_path, is_default \
+                         FROM subtitles WHERE media_item_id = $1 ORDER BY is_default DESC, language ASC"
+                    )
+                    .bind(&active.entry.media_item_id)
+                    .fetch_all(&*pool)
+                    .await
+                    {
+                        for s in sub_rows {
+                            let label = match s.language.to_lowercase().as_str() {
+                                "en" | "eng" => "English".to_string(),
+                                "fr" | "fre" | "fra" => "Français".to_string(),
+                                "es" | "spa" => "Español".to_string(),
+                                "de" | "ger" | "deu" => "Deutsch".to_string(),
+                                "it" | "ita" => "Italiano".to_string(),
+                                "pl" | "pol" => "Polski".to_string(),
+                                "ja" | "jpn" => "日本語".to_string(),
+                                "ko" | "kor" => "한국어".to_string(),
+                                "zh" | "chi" | "zho" => "中文".to_string(),
+                                other => other.to_uppercase(),
+                            };
+                            sub_map.insert(s.id.clone(), s.file_path.clone());
+                            sub_list.push(NowPlayingSubtitle {
+                                id: s.id,
+                                lang: s.language,
+                                label,
+                            });
+                        }
+                    }
+                    if let Ok(mut guard) = now_playing_sub_paths().lock() {
+                        *guard = sub_map;
+                    }
+
+                    // Load persisted subtitle style from SQLite so /player matches Settings immediately
+                    if let Ok(sub_rows) = sqlx::query(
+                        "SELECT key, value FROM settings WHERE key IN ('sub_font_size','sub_position','sub_color','sub_bg_enabled')"
+                    )
+                    .fetch_all(&*pool)
+                    .await {
+                        for r in sub_rows {
+                            let k: String = r.get("key");
+                            let v: String = r.get("value");
+                            update_subtitle_style_cache(&k, &v);
+                        }
+                    }
+                    let current_sub_style = subtitle_style_global().lock().map(|g| g.clone()).unwrap_or_default();
+
                     Some(NowPlayingInfo {
                         title:      active.item_title.clone(),
                         media_type: active.media_type.clone(),
@@ -2406,6 +2868,12 @@ pub async fn start_transcode(
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs_f64())
                             .unwrap_or(0.0),
+                        audio_tracks: parsed_audio,
+                        active_audio_track: active_audio_idx,
+                        subtitles: sub_list,
+                        sub_style: current_sub_style,
+                        file_path: file_path.clone(),
+                        channel_id: active_ch.clone(),
                     })
                 } else {
                     None
@@ -2724,6 +3192,28 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
 
                 let is_head = method == "HEAD";
 
+                // Endpoint F: /api/favicon & /favicon.ico — serves active celebration icon or default flaticon
+                if path == "/api/favicon" || path == "/favicon.ico" {
+                    let custom_bytes = active_theme_icon_bytes().lock().ok().and_then(|g| g.clone());
+                    let bytes: Vec<u8> = match custom_bytes {
+                        Some(b) if !b.is_empty() => b,
+                        _ => include_bytes!("../icons/Szklana_Skryznka.png").to_vec(),
+                    };
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Access-Control-Allow-Origin: {}\r\n\
+                         Vary: Origin\r\n\
+                         Content-Type: image/png\r\n\
+                         Content-Length: {}\r\n\
+                         Cache-Control: no-cache\r\n\
+                         Connection: close\r\n\r\n",
+                        cors_origin, bytes.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes());
+                    if !is_head { let _ = stream.write_all(&bytes); }
+                    return;
+                }
+
                 // Endpoint P: Browser Player Page
                 if path == "/player" || path == "/player/" {
                     let html = r##"<!DOCTYPE html>
@@ -2731,6 +3221,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/png" href="/api/favicon" />
   <title>Szklana Skrzynka — Live</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -2765,61 +3256,135 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
       flex: 1; position: relative; background: #000; display: flex;
       align-items: center; justify-content: center; overflow: hidden;
     }
+    #video-wrap.cursor-hidden { cursor: none; }
     video { width: 100%; height: 100%; object-fit: contain; display: block; }
-
-    /* CINEMATIC OVERLAY (hover) — mirrors TvClient style */
-    #overlay {
-      position: absolute; bottom: 0; left: 0; right: 0; z-index: 10;
-      opacity: 0; transition: opacity .4s; pointer-events: none;
+    video::cue {
+      background: rgba(0,0,0,.78); color: #fff; font-size: 1.05em;
+      font-weight: 600; text-shadow: 0 2px 6px rgba(0,0,0,.95);
+      line-height: 1.4;
     }
-    #video-wrap:hover #overlay { opacity: 1; }
+
+    /* UNIFIED CINEMATIC OVERLAY (zero overlap between metadata & buttons; auto-hides after 5s idle) */
+    #overlay {
+      position: absolute; bottom: 0; left: 0; right: 0; z-index: 15;
+      opacity: 0; transition: opacity .32s ease; pointer-events: none;
+      display: flex; flex-direction: column;
+    }
+    #video-wrap.ui-visible #overlay,
+    #overlay:focus-within {
+      opacity: 1; pointer-events: auto;
+    }
     #overlay-grad {
-      position: absolute; inset: 0;
-      background: linear-gradient(to top, rgba(0,0,0,.92) 0%, rgba(0,0,0,.55) 50%, transparent 100%);
+      position: absolute; inset: 0; pointer-events: none;
+      background: linear-gradient(to top, rgba(5,7,12,.96) 0%, rgba(5,7,12,.78) 55%, rgba(5,7,12,.25) 82%, transparent 100%);
     }
     #overlay-content {
-      position: relative; z-index: 1; display: flex; align-items: flex-end; gap: 20px;
-      padding: 56px 28px 24px;
+      position: relative; z-index: 1; display: flex; align-items: flex-end; gap: 18px;
+      padding: 56px 26px 12px;
     }
     #ov-poster {
-      width: 72px; height: 100px; border-radius: 8px; overflow: hidden;
-      border: 1px solid rgba(255,255,255,.12); flex-shrink: 0;
+      width: 68px; height: 96px; border-radius: 8px; overflow: hidden;
+      border: 1px solid rgba(255,255,255,.16); flex-shrink: 0;
       background: var(--surface); display: none;
     }
     #ov-poster img { width: 100%; height: 100%; object-fit: cover; }
     #ov-poster.visible { display: block; }
     #ov-info { flex: 1; min-width: 0; }
-    #ov-title { font-size: 22px; font-weight: 800; line-height: 1.2; margin-bottom: 3px;
-                text-shadow: 0 2px 8px rgba(0,0,0,.8); }
+    #ov-title { font-size: 20px; font-weight: 800; line-height: 1.2; margin-bottom: 3px;
+                text-shadow: 0 2px 8px rgba(0,0,0,.85); }
     #ov-dir   { font-size: 12px; color: var(--accent); font-weight: 600; margin-bottom: 4px; }
-    #ov-synopsis { font-size: 11px; color: #d1d5db; line-height: 1.5; max-width: 600px;
+    #ov-synopsis { font-size: 11px; color: #d1d5db; line-height: 1.45; max-width: 640px;
                    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
                    overflow: hidden; margin-bottom: 6px; }
     #ov-badges { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
     .badge { font-size: 9px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase;
              padding: 2px 7px; border-radius: 4px; }
-    .badge-type { background: rgba(6,182,212,.15); color: #67e8f9; border: 1px solid rgba(6,182,212,.3); }
-    .badge-year { color: #6b7280; font-family: monospace; font-size: 10px; }
+    .badge-type { background: rgba(6,182,212,.15); color: #67e8f9; border: 1px solid rgba(6,182,212,.35); }
+    .badge-year { color: #9ca3af; font-family: monospace; font-size: 10px; }
     /* Progress bar */
-    #ov-progress { width: 100%; height: 3px; background: rgba(255,255,255,.15); border-radius: 2px; overflow: hidden; }
+    #ov-progress { width: 100%; height: 4px; background: rgba(255,255,255,.18); border-radius: 2px; overflow: hidden; }
     #ov-progress-bar { height: 100%; background: var(--accent); width: 0%; transition: width 1s linear; }
 
-    /* CONTROLS */
+    /* DEDICATED CONTROL BAR (sits cleanly below metadata — always visible & easy to click) */
     #controls {
-      position: absolute; bottom: 0; left: 0; right: 0; z-index: 11;
-      display: flex; align-items: center; gap: 12px; padding: 8px 28px 20px;
-      opacity: 0; transition: opacity .3s; pointer-events: none;
+      position: relative; z-index: 2;
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      padding: 10px 26px 18px;
+      background: rgba(9, 11, 18, 0.72);
+      backdrop-filter: blur(8px);
+      border-top: 1px solid rgba(255,255,255,.08);
     }
-    #video-wrap:hover #controls { opacity: 1; pointer-events: all; }
     #controls button {
-      background: rgba(255,255,255,.12); border: none; color: #fff;
-      border-radius: 6px; padding: 7px 14px; font-size: 12px; font-weight: 600;
-      cursor: pointer; transition: background .15s;
+      display: inline-flex; align-items: center; gap: 6px;
+      background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.18);
+      color: #f8fafc; border-radius: 7px; padding: 8px 13px;
+      font-size: 12px; font-weight: 600; cursor: pointer;
+      transition: background .15s, border-color .15s, transform .1s;
+      white-space: nowrap;
     }
-    #controls button:hover { background: rgba(255,255,255,.22); }
-    #vol { -webkit-appearance: none; height: 4px; border-radius: 2px; background: rgba(255,255,255,.3); cursor: pointer; width: 80px; }
+    #controls button:hover { background: rgba(255,255,255,.26); border-color: rgba(255,255,255,.34); }
+    #controls button:active { transform: scale(.97); }
+    #controls button.active {
+      background: rgba(6,182,212,.25); border-color: rgba(6,182,212,.65); color: #67e8f9;
+    }
+    #vol-group { display: inline-flex; align-items: center; gap: 8px; }
+    #vol { -webkit-appearance: none; height: 5px; border-radius: 3px; background: rgba(255,255,255,.32); cursor: pointer; width: 88px; }
     #vol::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%; background: var(--accent); cursor: pointer; }
-    #qlabel { font-size: 11px; color: var(--muted); margin-left: auto; }
+    .ctrl-spacer { flex: 1; min-width: 8px; }
+    #qlabel { font-size: 11px; color: #9ca3af; font-family: monospace; }
+
+    /* POPUP MENUS FOR LANGUAGE (AUDIO) & SUBTITLES */
+    .menu-wrap { position: relative; display: inline-flex; }
+    .popup-menu {
+      position: absolute; bottom: calc(100% + 10px); right: 0; min-width: 195px;
+      background: rgba(15, 18, 28, 0.96); backdrop-filter: blur(12px);
+      border: 1px solid rgba(255,255,255,.18); border-radius: 10px;
+      padding: 6px; box-shadow: 0 12px 32px rgba(0,0,0,.75);
+      display: none; flex-direction: column; gap: 3px; z-index: 30;
+    }
+    .popup-menu.open { display: flex; }
+    .popup-title {
+      font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+      color: var(--accent); padding: 4px 10px 6px; border-bottom: 1px solid rgba(255,255,255,.08);
+      margin-bottom: 2px;
+    }
+    .popup-menu button.menu-opt {
+      width: 100%; justify-content: space-between; text-align: left;
+      background: transparent; border: 1px solid transparent;
+      padding: 7px 10px; font-size: 12px; font-weight: 500; border-radius: 6px;
+    }
+    .popup-menu button.menu-opt:hover { background: rgba(255,255,255,.12); border-color: transparent; }
+    .popup-menu button.menu-opt.selected {
+      background: rgba(6,182,212,.22); border-color: rgba(6,182,212,.45); color: #67e8f9; font-weight: 700;
+    }
+    .menu-empty { font-size: 11px; color: #9ca3af; padding: 6px 10px; }
+
+    /* AUTOPLAY UNMUTE BANNER (shown only when browser blocks unmuted autoplay) */
+    #unmute-banner {
+      position: absolute; top: 20px; left: 50%; transform: translateX(-50%);
+      z-index: 25; display: none; align-items: center; gap: 10px;
+      background: rgba(6, 182, 212, 0.92); color: #041016;
+      border: 1px solid rgba(255,255,255,.45); border-radius: 999px;
+      padding: 10px 22px; font-size: 13px; font-weight: 800; letter-spacing: .02em;
+      cursor: pointer; box-shadow: 0 10px 30px rgba(0,0,0,.6);
+      animation: pulse 1.8s ease-in-out infinite;
+    }
+    #unmute-banner.show { display: inline-flex; }
+
+    /* FIRST 2 MINUTES MOVIE INTRO CARD (Title + Description) */
+    #intro-card {
+      position: absolute; bottom: 26px; left: 26px; z-index: 12;
+      max-width: 480px; padding: 14px 18px; border-radius: 12px;
+      background: rgba(8, 10, 16, 0.82); backdrop-filter: blur(10px);
+      border: 1px solid rgba(255,255,255,.15); box-shadow: 0 14px 36px rgba(0,0,0,.65);
+      opacity: 0; transform: translateY(10px); pointer-events: none;
+      transition: opacity .5s ease, transform .5s ease;
+    }
+    #intro-card.show { opacity: 1; transform: translateY(0); }
+    #video-wrap.ui-visible #intro-card { opacity: 0; transform: translateY(10px); }
+    #intro-kicker { font-size: 10px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--accent); margin-bottom: 4px; font-family: monospace; }
+    #intro-title  { font-size: 19px; font-weight: 800; color: #fff; line-height: 1.2; margin-bottom: 5px; }
+    #intro-desc   { font-size: 12px; color: #d1d5db; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 
     /* INFO BAR */
     #infobar {
@@ -2858,10 +3423,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
 <div id="app">
   <div id="topbar">
     <div class="logo">
-      <svg viewBox="0 0 24 24" fill="none" stroke="#06b6d4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="3" y="3" width="18" height="18" rx="2"/>
-        <path d="M9 3v18M15 3v18M3 9h18M3 15h18"/>
-      </svg>
+      <img src="/api/favicon" alt="Szklana Skrzynka" style="width:24px;height:24px;object-fit:contain;border-radius:4px;" />
       <h1>Szklana Skrzynka</h1>
     </div>
     <div class="live-badge" id="live-badge"><div class="dot"></div> OFFLINE</div>
@@ -2878,7 +3440,15 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
       <div id="debug-detail"></div>
     </div>
 
-    <video id="player" autoplay playsinline></video>
+    <video id="player" autoplay playsinline crossorigin="anonymous"></video>
+
+    <button id="unmute-banner" onclick="unmuteNow()">🔇 Click anywhere to enable sound</button>
+
+    <div id="intro-card">
+      <div id="intro-kicker">NOW PLAYING</div>
+      <div id="intro-title"></div>
+      <div id="intro-desc"></div>
+    </div>
 
     <div id="overlay">
       <div id="overlay-grad"></div>
@@ -2892,13 +3462,32 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
           <div id="ov-progress"><div id="ov-progress-bar"></div></div>
         </div>
       </div>
-    </div>
 
-    <div id="controls">
-      <button id="btn-mute" onclick="toggleMute()">🔊</button>
-      <input id="vol" type="range" min="0" max="1" step="0.02" value="1" oninput="setVol(this.value)" />
-      <button onclick="toggleFs()">⛶ Fullscreen</button>
-      <span id="qlabel">HLS</span>
+      <div id="controls">
+        <button id="btn-play" onclick="togglePlay()" title="Play / Pause">⏸ Pause</button>
+        <button id="btn-sync" onclick="syncLive()" title="Jump to Live Edge">↻ Live</button>
+        <div id="vol-group">
+          <button id="btn-mute" onclick="toggleMute()" title="Mute / Unmute">🔊</button>
+          <input id="vol" type="range" min="0" max="1" step="0.02" value="1" oninput="setVol(this.value)" aria-label="Volume" />
+        </div>
+        <div class="ctrl-spacer"></div>
+        <div class="menu-wrap">
+          <button id="btn-audio" onclick="toggleMenu('audio-menu', event)" title="Audio Language">🌐 Audio</button>
+          <div id="audio-menu" class="popup-menu">
+            <div class="popup-title">Audio Language</div>
+            <div id="audio-menu-list"><div class="menu-empty">Original Audio</div></div>
+          </div>
+        </div>
+        <div class="menu-wrap">
+          <button id="btn-subs" onclick="toggleMenu('subs-menu', event)" title="Subtitles">💬 Subtitles</button>
+          <div id="subs-menu" class="popup-menu">
+            <div class="popup-title">Subtitles</div>
+            <div id="subs-menu-list"><button class="menu-opt selected" onclick="selectSubtitle(null)"><span>Off</span><span>✓</span></button></div>
+          </div>
+        </div>
+        <span id="qlabel">HLS</span>
+        <button id="btn-fs" onclick="toggleFs()" title="Fullscreen">⛶ Fullscreen</button>
+      </div>
     </div>
   </div>
 
@@ -2910,9 +3499,11 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
 </div>
 
 <script>
-  const STREAM  = 'http://127.0.0.1:8098/hls/stream.m3u8';
-  const API     = 'http://127.0.0.1:8098/api/now-playing';
-  const HLS_CDN = 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js';
+  const STREAM     = '/hls/stream.m3u8';
+  const API        = '/api/now-playing';
+  const SUB_API    = '/api/subtitle';
+  const AUDIO_API  = '/api/switch-audio';
+  const HLS_CDN    = 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js';
 
   const video    = document.getElementById('player');
   const spinner  = document.getElementById('spinner');
@@ -2983,18 +3574,56 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
     });
   }
 
+  /* ── Instant Autoplay with Sound + Graceful Browser Autoplay Fallback ── */
+  const unmuteBanner = document.getElementById('unmute-banner');
+  function hideUnmuteBanner() { unmuteBanner.classList.remove('show'); }
+  function unmuteNow() {
+    video.muted = false;
+    if (video.volume === 0) { video.volume = 1; document.getElementById('vol').value = '1'; }
+    document.getElementById('btn-mute').textContent = '🔊';
+    hideUnmuteBanner();
+    video.play().catch(() => {});
+  }
+  async function attemptAutoplay() {
+    // 1. Try immediate unmuted playback first
+    video.muted = false;
+    document.getElementById('btn-mute').textContent = '🔊';
+    try {
+      await video.play();
+      hideUnmuteBanner();
+      return;
+    } catch {
+      // 2. Browser blocked unmuted autoplay (no gesture yet) — start muted IMMEDIATELY
+      //    so video never freezes on frame 0, and show one-click unmute pill
+      video.muted = true;
+      document.getElementById('btn-mute').textContent = '🔇';
+      unmuteBanner.classList.add('show');
+      try { await video.play(); } catch {}
+    }
+  }
+  // Automatically unmute on the user's very first interaction anywhere in the tab
+  function onFirstUserGesture() {
+    if (unmuteBanner.classList.contains('show')) unmuteNow();
+  }
+  window.addEventListener('pointerdown', onFirstUserGesture, { passive: true });
+  window.addEventListener('keydown', onFirstUserGesture, { passive: true });
+
   /* ── Main init / retry ───────────────────────────── */
   async function initPlayer() {
     clearTimeout(retryTimer);
     playing = false;
     setState('loading');
 
+    // Safari / Apple WebKit supports native HLS directly — start immediately without waiting on CDN
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      startNative();
+      return;
+    }
+
     const ok = await loadHlsJs();
 
     if (ok && typeof Hls !== 'undefined' && Hls.isSupported()) {
       startWithHlsJs();
-    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      startNative();
     } else {
       setState('error', 'hls.js failed to load from CDN and this browser does not support native HLS. Please use Chrome, Firefox, or Safari and ensure you have internet access.');
     }
@@ -3006,12 +3635,16 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
     hls = new Hls({
       enableWorker: true,
       lowLatencyMode: false,
+      liveSyncDurationCount: 2,
+      liveMaxLatencyDurationCount: 6,
       backBufferLength: 30,
-      maxBufferLength: 60,
-      manifestLoadingTimeOut: 8000,
-      manifestLoadingMaxRetry: 0,   // We handle retries ourselves
-      levelLoadingTimeOut: 8000,
-      levelLoadingMaxRetry: 0,
+      maxBufferLength: 30,
+      manifestLoadingTimeOut: 6000,
+      manifestLoadingMaxRetry: 4,
+      manifestLoadingRetryDelay: 350,
+      levelLoadingTimeOut: 6000,
+      levelLoadingMaxRetry: 4,
+      fragLoadingMaxRetry: 4,
     });
 
     hls.loadSource(STREAM);
@@ -3020,7 +3653,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       retryCount = 0;
       setState('live');
-      video.play().catch(() => {});
+      attemptAutoplay();
     });
 
     hls.on(Hls.Events.ERROR, (_, d) => {
@@ -3060,7 +3693,7 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
     video.addEventListener('loadedmetadata', () => {
       retryCount = 0;
       setState('live');
-      video.play().catch(() => {});
+      attemptAutoplay();
     }, { once: true });
     video.addEventListener('error', () => {
       retryCount++;
@@ -3073,7 +3706,107 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
 
   function manualRetry() { retryCount = 0; initPlayer(); }
 
-  /* ── Controls ────────────────────────────────────── */
+  /* ── Controls, Overlay Visibility, Language & Subtitles ─── */
+  const videoWrap = document.getElementById('video-wrap');
+  let hideUiTimer = null;
+  let activeSubId = null;
+
+  function showControls(persist) {
+    videoWrap.classList.add('ui-visible');
+    videoWrap.classList.remove('cursor-hidden');
+    clearTimeout(hideUiTimer);
+    if (!persist && !video.paused && !anyMenuOpen()) {
+      hideUiTimer = setTimeout(() => {
+        if (!anyMenuOpen() && !video.paused) {
+          videoWrap.classList.remove('ui-visible');
+          videoWrap.classList.add('cursor-hidden');
+        }
+      }, 5000);
+    }
+  }
+  function anyMenuOpen() {
+    return document.querySelectorAll('.popup-menu.open').length > 0;
+  }
+  function closeMenus() {
+    document.querySelectorAll('.popup-menu.open').forEach(m => m.classList.remove('open'));
+  }
+  function toggleMenu(id, ev) {
+    ev.stopPropagation();
+    const target = document.getElementById(id);
+    const wasOpen = target.classList.contains('open');
+    closeMenus();
+    if (!wasOpen) {
+      target.classList.add('open');
+      showControls(true);
+    } else {
+      showControls(false);
+    }
+  }
+  videoWrap.addEventListener('mousemove', () => showControls(false));
+  videoWrap.addEventListener('touchstart', () => showControls(false), { passive: true });
+  // Clicking on the video (outside the overlay/controls) hides the overlay immediately
+  video.addEventListener('click', () => {
+    if (anyMenuOpen()) { closeMenus(); return; }
+    if (videoWrap.classList.contains('ui-visible')) {
+      clearTimeout(hideUiTimer);
+      videoWrap.classList.remove('ui-visible');
+    } else {
+      showControls(false);
+    }
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.menu-wrap')) closeMenus();
+    if (!e.target.closest('#overlay') && !e.target.closest('#unmute-banner') && e.target !== video) {
+      clearTimeout(hideUiTimer);
+      videoWrap.classList.remove('ui-visible');
+    }
+  });
+
+  function applySubtitleStyle(st) {
+    if (!st) return;
+    let tag = document.getElementById('sub-style-tag');
+    if (!tag) {
+      tag = document.createElement('style');
+      tag.id = 'sub-style-tag';
+      document.head.appendChild(tag);
+    }
+    const sizeMap = { small: '0.85em', medium: '1.1em', large: '1.45em', xl: '1.85em' };
+    const fs = sizeMap[st.size] || '1.1em';
+    const color = st.color || '#fde047';
+    const bg = st.bg_enabled !== false ? 'rgba(0,0,0,0.82)' : 'transparent';
+    const shadow = st.bg_enabled !== false
+      ? '0 1px 4px rgba(0,0,0,0.9)'
+      : '0 2px 6px #000, 0 0 12px #000, 1px 1px 2px #000, -1px -1px 2px #000';
+    tag.textContent = `video::cue { font-size: ${fs}; color: ${color}; background: ${bg}; text-shadow: ${shadow}; }`;
+
+    // Apply cue vertical line position for active text tracks
+    const lineVal = st.position === 'top' ? 2 : (st.position === 'lower_mid' ? 78 : -2);
+    for (let i = 0; i < video.textTracks.length; i++) {
+      const cues = video.textTracks[i].cues;
+      if (!cues) continue;
+      for (let j = 0; j < cues.length; j++) {
+        try { cues[j].line = lineVal; } catch {}
+      }
+    }
+  }
+  video.addEventListener('play',  () => { document.getElementById('btn-play').textContent = '⏸ Pause'; showControls(false); });
+  video.addEventListener('pause', () => { document.getElementById('btn-play').textContent = '▶ Play';  showControls(true); });
+
+  function togglePlay() {
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
+  }
+  function syncLive() {
+    if (hls && hls.liveSyncPosition) {
+      video.currentTime = hls.liveSyncPosition;
+      video.play().catch(() => {});
+    } else if (video.seekable && video.seekable.length > 0) {
+      video.currentTime = video.seekable.end(video.seekable.length - 1);
+      video.play().catch(() => {});
+    } else {
+      manualRetry();
+    }
+  }
   function toggleMute() {
     video.muted = !video.muted;
     document.getElementById('btn-mute').textContent = video.muted ? '🔇' : '🔊';
@@ -3084,11 +3817,99 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
     document.getElementById('btn-mute').textContent = parseFloat(v) === 0 ? '🔇' : '🔊';
   }
   function toggleFs() {
-    const el = document.getElementById('video-wrap');
     if (!document.fullscreenElement && !document.webkitFullscreenElement)
-      (el.requestFullscreen || el.webkitRequestFullscreen).call(el);
+      (videoWrap.requestFullscreen || videoWrap.webkitRequestFullscreen).call(videoWrap);
     else
       (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  }
+
+  function renderAudioMenu(d) {
+    const list = document.getElementById('audio-menu-list');
+    const btn  = document.getElementById('btn-audio');
+    const tracks = (d && Array.isArray(d.audio_tracks) && d.audio_tracks.length > 0)
+      ? d.audio_tracks
+      : [{ index: 0, label: 'Original Audio', lang: '' }];
+    const activeIdx = (d && typeof d.active_audio_track === 'number') ? d.active_audio_track : 0;
+    const activeTrack = tracks.find(t => t.index === activeIdx) || tracks[0];
+    btn.textContent = activeTrack && activeTrack.lang && activeTrack.lang !== 'und'
+      ? '🌐 ' + activeTrack.lang.toUpperCase()
+      : '🌐 Audio';
+    btn.classList.toggle('active', tracks.length > 1);
+    list.innerHTML = tracks.map(t => {
+      const sel = t.index === activeIdx;
+      return `<button class="menu-opt ${sel ? 'selected' : ''}" onclick="selectAudioTrack(${Number(t.index)})">
+        <span>${escapeHtml(t.label)}</span><span>${sel ? '✓' : ''}</span>
+      </button>`;
+    }).join('');
+  }
+
+  async function selectAudioTrack(idx) {
+    closeMenus();
+    try {
+      setState('loading', 'Switching audio language…');
+      const r = await fetch(`${AUDIO_API}?track=${encodeURIComponent(idx)}`, { cache: 'no-store' });
+      if (r.ok) {
+        setTimeout(() => { fetchInfo(); initPlayer(); }, 900);
+      } else {
+        setState('live');
+      }
+    } catch {
+      setState('live');
+    }
+  }
+
+  function renderSubtitleMenu(d) {
+    const list = document.getElementById('subs-menu-list');
+    const btn  = document.getElementById('btn-subs');
+    const subs = (d && Array.isArray(d.subtitles)) ? d.subtitles : [];
+    const activeSub = subs.find(s => s.id === activeSubId) || null;
+    if (activeSubId && !activeSub) {
+      selectSubtitle(null);
+    }
+    btn.textContent = activeSub ? ('💬 ' + activeSub.lang.toUpperCase()) : '💬 Subtitles';
+    btn.classList.toggle('active', !!activeSub);
+
+    let html = `<button class="menu-opt ${!activeSub ? 'selected' : ''}" onclick="selectSubtitle(null)">
+      <span>Off</span><span>${!activeSub ? '✓' : ''}</span>
+    </button>`;
+    if (subs.length === 0) {
+      html += `<div class="menu-empty">No subtitles available</div>`;
+    } else {
+      html += subs.map(s => {
+        const sel = s.id === activeSubId;
+        return `<button class="menu-opt ${sel ? 'selected' : ''}" onclick="selectSubtitle('${escapeHtml(s.id)}')">
+          <span>${escapeHtml(s.label)}</span><span>${sel ? '✓' : ''}</span>
+        </button>`;
+      }).join('');
+    }
+    list.innerHTML = html;
+  }
+
+  function selectSubtitle(subId) {
+    activeSubId = subId || null;
+    closeMenus();
+    // Remove existing track elements
+    video.querySelectorAll('track').forEach(t => t.remove());
+    if (activeSubId) {
+      const tr = document.createElement('track');
+      tr.kind = 'subtitles';
+      tr.label = 'Subtitles';
+      tr.src = `${SUB_API}?id=${encodeURIComponent(activeSubId)}&t=${Date.now()}`;
+      tr.default = true;
+      video.appendChild(tr);
+      tr.addEventListener('load', () => {
+        if (video.textTracks && video.textTracks.length > 0) {
+          video.textTracks[0].mode = 'showing';
+          if (nowPlaying && nowPlaying.sub_style) applySubtitleStyle(nowPlaying.sub_style);
+        }
+      });
+      setTimeout(() => {
+        for (let i = 0; i < video.textTracks.length; i++) {
+          video.textTracks[i].mode = 'showing';
+        }
+      }, 150);
+    }
+    renderSubtitleMenu(nowPlaying);
   }
 
   /* ── Now-playing info ────────────────────────────── */
@@ -3152,15 +3973,41 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
       document.getElementById('next-up').innerHTML  = d.next_title
         ? 'Up next: <span>' + escapeHtml(d.next_title) + (d.next_year ? ' (' + escapeHtml(d.next_year) + ')' : '') + '</span>'
         : '';
+
+      // Language, Subtitle menus, Subtitle Style & Intro Card content
+      renderAudioMenu(d);
+      renderSubtitleMenu(d);
+      if (d.sub_style) applySubtitleStyle(d.sub_style);
+
+      const kicker = ['NOW PLAYING', d.year ? String(d.year) : '', d.director ? ('Dir. ' + d.director) : ''].filter(Boolean).join(' · ');
+      document.getElementById('intro-kicker').textContent = kicker;
+      document.getElementById('intro-title').textContent = d.title || '';
+      const introDesc = (d.synopsis && d.synopsis !== 'Scanned local content') ? d.synopsis : '';
+      const introDescEl = document.getElementById('intro-desc');
+      introDescEl.textContent = introDesc;
+      introDescEl.style.display = introDesc ? '' : 'none';
     } catch {}
   }
 
-  // Update progress bar every second from now-playing metadata
+  // Show controls initially so buttons are immediately visible
+  showControls(false);
+
+  // Update progress bar & 2-minute movie intro card every second
   function updateProgress() {
-    if (!nowPlaying || !nowPlaying.duration || nowPlaying.duration <= 0) return;
+    if (!nowPlaying || !nowPlaying.duration || nowPlaying.duration <= 0) {
+      document.getElementById('intro-card').classList.remove('show');
+      return;
+    }
     const elapsed = (Date.now() / 1000) - nowPlaying.started_at + nowPlaying.position;
     const pct = Math.min(100, Math.max(0, (elapsed / nowPlaying.duration) * 100));
     document.getElementById('ov-progress-bar').style.width = pct.toFixed(2) + '%';
+
+    const introEl = document.getElementById('intro-card');
+    if (nowPlaying.title && elapsed >= 0 && elapsed < 120) {
+      introEl.classList.add('show');
+    } else {
+      introEl.classList.remove('show');
+    }
   }
 
   /* ── Clock ───────────────────────────────────────── */
@@ -3253,13 +4100,110 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                     return;
                 }
 
+                // Endpoint P4: /api/subtitle?id=<sub_id> — serves active item's subtitle as time-shifted WebVTT
+                if path == "/api/subtitle" {
+                    let sub_id_opt = raw_path.split('?').nth(1).and_then(|qs| {
+                        qs.split('&').find_map(|kv| {
+                            let mut parts = kv.splitn(2, '=');
+                            if parts.next() == Some("id") {
+                                parts.next().map(percent_decode_simple)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    let sub_path_opt = sub_id_opt.and_then(|id| {
+                        now_playing_sub_paths().lock().ok().and_then(|m| m.get(&id).cloned())
+                    });
+                    let offset_sec = now_playing_global()
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|info| info.position))
+                        .unwrap_or(0.0);
+                    match sub_path_opt.and_then(|p| std::fs::read_to_string(&p).ok()) {
+                        Some(raw_sub) => {
+                            let vtt = srt_to_webvtt_shifted(&raw_sub, offset_sec);
+                            let bytes = vtt.as_bytes();
+                            let headers = format!(
+                                "HTTP/1.1 200 OK\r\n\
+                                 Access-Control-Allow-Origin: {}\r\n\
+                                 Vary: Origin\r\n\
+                                 Content-Type: text/vtt; charset=utf-8\r\n\
+                                 Content-Length: {}\r\n\
+                                 Cache-Control: no-cache\r\n\
+                                 Connection: close\r\n\r\n",
+                                cors_origin, bytes.len()
+                            );
+                            let _ = stream.write_all(headers.as_bytes());
+                            if !is_head { let _ = stream.write_all(bytes); }
+                        }
+                        None => {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    return;
+                }
+
+                // Endpoint P5: /api/switch-audio?track=<index> — restarts live HLS transcode on selected audio track
+                if path == "/api/switch-audio" {
+                    let track_opt = raw_path.split('?').nth(1).and_then(|qs| {
+                        qs.split('&').find_map(|kv| {
+                            let mut parts = kv.splitn(2, '=');
+                            if parts.next() == Some("track") {
+                                parts.next().and_then(|v| v.parse::<usize>().ok())
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    let info_opt = now_playing_global().lock().ok().and_then(|g| g.clone());
+                    let handle_opt = player_app_handle().lock().ok().and_then(|h| h.clone());
+                    if let (Some(track_idx), Some(info), Some(app_h)) = (track_opt, info_opt, handle_opt) {
+                        let now_ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
+                        let elapsed = (now_ts - info.started_at + info.position).max(0.0);
+                        let fpath = info.file_path.clone();
+                        let ch_id = info.channel_id.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app_h.state::<TranscoderState>();
+                            let _ = start_transcode(
+                                app_h.clone(),
+                                state,
+                                fpath,
+                                elapsed,
+                                Some(track_idx),
+                                Some(ch_id),
+                                Some(true),
+                            ).await;
+                        });
+                        let body = format!(r#"{{"ok":true,"track":{}}}"#, track_idx);
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             Access-Control-Allow-Origin: {}\r\n\
+                             Vary: Origin\r\n\
+                             Content-Type: application/json\r\n\
+                             Content-Length: {}\r\n\
+                             Cache-Control: no-cache\r\n\
+                             Connection: close\r\n\r\n",
+                            cors_origin, body.len()
+                        );
+                        let _ = stream.write_all(headers.as_bytes());
+                        if !is_head { let _ = stream.write_all(body.as_bytes()); }
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    return;
+                }
+
                 // Endpoint 0: HLS Manifest (.m3u8) Proxy with path cleanup
                 if path.ends_with(".m3u8") {
                     let file_path = hls_dir.join("stream.m3u8");
                     match std::fs::read_to_string(&file_path) {
                         Ok(raw_m3u8) => {
                             let hls_dir_str = hls_dir.to_string_lossy().to_string();
-                            let clean_m3u8 = raw_m3u8.replace(&hls_dir_str, "http://127.0.0.1:8098/hls");
+                            let clean_m3u8 = raw_m3u8.replace(&hls_dir_str, "/hls");
                             let bytes = clean_m3u8.as_bytes();
                             let response_headers = format!(
                                 "HTTP/1.1 200 OK\r\n\
@@ -3975,6 +4919,81 @@ pub async fn get_genre_heatmap(pool: DbState<'_>) -> Result<Vec<serde_json::Valu
     }).collect();
 
     Ok(result)
+}
+
+/// Dynamically updates the native OS application icons — system tray, window/Alt-Tab
+/// switcher (Windows/Linux), and Dock/Cmd+Tab switcher (macOS) — to a celebration's
+/// themed half-logo PNG, or restores the original default icon when `png_bytes` is `None`.
+#[tauri::command]
+pub async fn set_app_theme_icon(
+    app: tauri::AppHandle,
+    png_bytes: Option<Vec<u8>>,
+) -> Result<(), String> {
+    // 0. Cache active icon bytes for the web player /api/favicon endpoint
+    if let Ok(mut guard) = active_theme_icon_bytes().lock() {
+        *guard = png_bytes.clone();
+    }
+
+    // 1. Update System Tray icon
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let tray_img = match &png_bytes {
+            Some(bytes) => tauri::image::Image::from_bytes(bytes)
+                .map_err(|e| format!("Invalid themed tray icon PNG: {}", e))?,
+            None => {
+                let default_bytes = include_bytes!("../icons/Szklana_Skryznka.png");
+                tauri::image::Image::from_bytes(default_bytes)
+                    .map_err(|e| format!("Failed to load default tray icon: {}", e))?
+            }
+        };
+        let _ = tray.set_icon(Some(tray_img));
+    }
+
+    // 2. Update Window / Alt-Tab / Taskbar icon (Windows & Linux)
+    for window in app.webview_windows().values() {
+        match &png_bytes {
+            Some(bytes) => {
+                if let Ok(win_img) = tauri::image::Image::from_bytes(bytes) {
+                    let _ = window.set_icon(win_img);
+                }
+            }
+            None => {
+                if let Some(default_icon) = app.default_window_icon() {
+                    let _ = window.set_icon(default_icon.clone());
+                }
+            }
+        }
+    }
+
+    // 3. Update macOS Dock & Cmd+Tab ("Alt-Tab") icon natively via NSApplication
+    #[cfg(target_os = "macos")]
+    {
+        let mac_bytes = png_bytes.clone();
+        let _ = app.run_on_main_thread(move || {
+            use objc2::AnyThread;
+            use objc2_app_kit::{NSApplication, NSImage};
+            use objc2_foundation::{MainThreadMarker, NSData};
+
+            if let Some(mtm) = MainThreadMarker::new() {
+                let ns_app = NSApplication::sharedApplication(mtm);
+                unsafe {
+                    match mac_bytes {
+                        Some(bytes) => {
+                            let ns_data = NSData::with_bytes(&bytes);
+                            if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
+                                ns_app.setApplicationIconImage(Some(&ns_img));
+                            }
+                        }
+                        None => {
+                            // Passing None restores the original bundle .icns icon
+                            ns_app.setApplicationIconImage(None);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

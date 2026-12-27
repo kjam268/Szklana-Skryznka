@@ -5,7 +5,7 @@ import {
   Tv, Film, CalendarDays, Database, BarChart3, Lightbulb,
   ChevronLeft, Settings, Bookmark
 } from "lucide-react";
-import { SEASONAL_THEMES, type SeasonalTheme } from "../themes/seasonalThemes";
+import { SEASONAL_THEMES, getSeasonalIconUrl, type SeasonalTheme } from "../themes/seasonalThemes";
 
 interface SidebarProps {
   activeTab: string;
@@ -137,7 +137,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
             title={isCollapsed ? "Expand Sidebar" : "Collapse Sidebar"}
           >
             <img
-              src="/app-icon.png"
+              src={getSeasonalIconUrl(activeSeasonalTheme?.id)}
               alt="App Icon"
               className="w-[30px] h-[30px] flex-shrink-0 rounded drop-shadow-[0_0_8px_rgba(6,182,212,0.4)] aspect-square object-contain hover:scale-[1.05] transition-transform"
             />
