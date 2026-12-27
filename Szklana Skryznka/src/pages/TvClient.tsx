@@ -7,6 +7,7 @@ import {
   DEFAULT_SUBTITLE_STYLE,
   loadSubtitleStyle,
   getSubtitleOverlayStyle,
+  renderFormattedSubtitle,
   type SubtitleStyleConfig,
 } from "../utils/subtitleStyle";
 import { useAppLanguage, t } from "../utils/i18n";
@@ -544,13 +545,13 @@ export const TvClient: React.FC = () => {
             </div>
           )}
 
-          {/* ON-SCREEN SUBTITLE OVERLAY (Respects user size, position, color & background settings) */}
+          {/* ON-SCREEN SUBTITLE OVERLAY (Respects user size, position, color, background & SRT tags) */}
           {activeCueText && (
             <div
               style={getSubtitleOverlayStyle(subStyle, { liftBottom: showControls && !!activeEntry })}
               className="absolute left-1/2 -translate-x-1/2 font-sans font-extrabold rounded-lg backdrop-blur-md pointer-events-none z-30 max-w-[85%] text-center leading-relaxed transition-all duration-300"
             >
-              {activeCueText}
+              {renderFormattedSubtitle(activeCueText)}
             </div>
           )}
 

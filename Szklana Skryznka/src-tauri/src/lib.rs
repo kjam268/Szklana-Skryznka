@@ -283,6 +283,7 @@ pub fn run() {
                     };
 
                     let mut watched_paths = HashSet::new();
+                    let mut startup_scan_done = false;
 
                     loop {
                         // 1. Fetch current scanned paths from database
@@ -301,8 +302,8 @@ pub fn run() {
                             let _ = watched_path_item_watcher.set_text(cleaned_paths);
 
                             let current_paths: HashSet<String> = paths_str.split(',')
-                                .map(|s| s.to_string())
-                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
                                 .collect();
 
                             // Watch new paths
@@ -314,6 +315,43 @@ pub fn run() {
                                             watched_paths.insert(path.clone());
                                             println!("FS Watcher: Watching new path: {}", path);
                                         }
+                                }
+                            }
+
+                            // Automatic startup scan: on first loop iteration after launch, scan all
+                            // configured directories in the background to pick up media added while closed.
+                            if !startup_scan_done && !current_paths.is_empty() {
+                                startup_scan_done = true;
+                                let startup_paths: Vec<String> = current_paths
+                                    .iter()
+                                    .filter(|p| std::path::Path::new(p.as_str()).exists())
+                                    .cloned()
+                                    .collect();
+                                if !startup_paths.is_empty() {
+                                    let app_clone = watcher_handle.clone();
+                                    let pool_clone = watcher_pool.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        // Brief delay so UI finishes booting smoothly first
+                                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                                        let in_progress: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'scan_in_progress'")
+                                            .fetch_optional(&pool_clone)
+                                            .await
+                                            .unwrap_or(None);
+                                        if in_progress.unwrap_or_default() == "true" {
+                                            return;
+                                        }
+                                        let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_in_progress', 'true')")
+                                            .execute(&pool_clone)
+                                            .await;
+                                        for dir_path in startup_paths {
+                                            tracing::info!("Startup Auto-Scan: scanning {}", dir_path);
+                                            let _ = scanner::scan_directory(&app_clone, &pool_clone, &dir_path).await;
+                                        }
+                                        let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_in_progress', 'false')")
+                                            .execute(&pool_clone)
+                                            .await;
+                                        let _ = app_clone.emit("library-updated", ());
+                                    });
                                 }
                             }
 

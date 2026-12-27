@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useLibraryStore, MediaItemDetails, MediaFile, useNotificationStore, useAnalysisStore } from "../store";
 import { Search, Film, Star, CheckCircle, XCircle, Upload, Trash2, FolderOpen, RefreshCw, Crown, ArrowUp, ArrowDown, SlidersHorizontal, CheckSquare, Square, Zap, X, ChevronDown, ChevronUp } from "lucide-react";
 import { useKeyboardShortcut } from "../hooks/useKeyboardShortcuts";
+import { useKeyBindings } from "../utils/keybindings";
 
 export const Library: React.FC = () => {
   const { 
@@ -12,6 +13,7 @@ export const Library: React.FC = () => {
   } = useLibraryStore();
   const showToast = useNotificationStore((state) => state.showToast);
   const activeProgress = useAnalysisStore((state) => state.activeProgress);
+  const keyBindings = useKeyBindings();
 
   const [selectedItem, setSelectedItem] = useState<MediaItemDetails | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -264,8 +266,8 @@ export const Library: React.FC = () => {
     setFilterMaxYear(libMaxYear);
   }, [libMinYear, libMaxYear]);
 
-  // Esc shortcut: clear search & filters
-  useKeyboardShortcut("Escape", useCallback(() => {
+  // Shortcut: clear search & filters
+  useKeyboardShortcut(keyBindings.clear_search, useCallback(() => {
     setSearchQuery("");
     clearFilters();
   }, [setSearchQuery, clearFilters]));

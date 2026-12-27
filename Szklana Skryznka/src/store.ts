@@ -401,21 +401,32 @@ export const useChannelStore = create<ChannelStore>((set, get) => ({
       console.error(e);
     }
   },
-  setActiveChannelId: (id) => set({ activeChannelId: id }),
+  setActiveChannelId: (id) => {
+    const prev = get().activeChannelId;
+    if (prev !== id) {
+      // Immediately clear previous channel's playoutState so channels never bleed into each other
+      set({ activeChannelId: id, playoutState: null });
+    }
+  },
   fetchPlayoutState: async (channelId, currentIso) => {
     set({ isLoading: true });
     try {
       const playoutState = await invoke<PlayoutState>("get_current_program", { channelId, currentTimeIso: currentIso });
+      // Drop stale response if user switched channels while this request was in flight
+      if (get().activeChannelId !== channelId) return;
       set({ playoutState, isLoading: false });
     } catch (e) {
       console.error(e);
-      set({ isLoading: false });
+      if (get().activeChannelId === channelId) {
+        set({ isLoading: false });
+      }
     }
   },
   createChannel: async (name, profileName) => {
     const channel = await invoke<Channel>("create_channel", { name, profileName });
     await get().fetchChannels();
-    set({ activeChannelId: channel.id });
+    // Switch cleanly to the brand-new channel with an empty playout state
+    set({ activeChannelId: channel.id, playoutState: null });
     return channel;
   },
   deleteChannel: async (channelId) => {
@@ -423,7 +434,7 @@ export const useChannelStore = create<ChannelStore>((set, get) => ({
     await get().fetchChannels();
     const { channels, activeChannelId } = get();
     if (activeChannelId === channelId && channels.length > 0) {
-      set({ activeChannelId: channels[0].id });
+      set({ activeChannelId: channels[0].id, playoutState: null });
     }
   },
 }));

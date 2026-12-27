@@ -1068,7 +1068,7 @@ pub async fn apply_template(
         let conflict: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM schedule_entries se \
              JOIN schedules s ON se.schedule_id = s.id \
-             WHERE s.channel_id = $1 AND se.start_time < $2 AND se.end_time > $3"
+             WHERE s.channel_id = $1 AND datetime(se.start_time) < datetime($2) AND datetime(se.end_time) > datetime($3)"
         )
         .bind(&channel_id)
         .bind(slot_end.to_rfc3339())
@@ -1430,8 +1430,8 @@ pub async fn get_schedule_entries(
          FROM schedule_entries se \
          JOIN schedules s ON se.schedule_id = s.id \
          JOIN media_items mi ON mi.id = se.media_item_id \
-         WHERE s.channel_id = $1 AND se.end_time >= $2 AND se.start_time <= $3 \
-         ORDER BY se.start_time ASC"
+         WHERE s.channel_id = $1 AND datetime(se.end_time) >= datetime($2) AND datetime(se.start_time) <= datetime($3) \
+         ORDER BY datetime(se.start_time) ASC"
     )
     .bind(&channel_id)
     .bind(start_time)
@@ -4946,7 +4946,7 @@ pub async fn add_watchlist_item_to_schedule(
     let latest_end: Option<String> = sqlx::query_scalar(
         "SELECT MAX(se.end_time) FROM schedule_entries se \
          JOIN schedules s ON se.schedule_id = s.id \
-         WHERE s.channel_id = $1 AND se.end_time > $2 AND se.end_time < $3"
+         WHERE s.channel_id = $1 AND datetime(se.end_time) > datetime($2) AND datetime(se.end_time) < datetime($3)"
     )
     .bind(&channel_id)
     .bind(after.to_rfc3339())

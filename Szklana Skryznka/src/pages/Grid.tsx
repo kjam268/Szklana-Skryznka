@@ -4,6 +4,7 @@ import { Calendar, ChevronLeft, ChevronRight, Menu, Search, X, Film, Radio, Layo
 import { useLibraryStore, useChannelStore, useNotificationStore, MediaItemDetails, useScheduleStore } from "../store";
 import { TemplatesPanel } from "../components/TemplatesPanel";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
+import { useKeyBindings } from "../utils/keybindings";
 
 
 export const Grid: React.FC = () => {
@@ -57,17 +58,25 @@ export const Grid: React.FC = () => {
   });
 
   const gridCellsRef = useRef<HTMLDivElement>(null);
+  const activeChannelRef = useRef<string>(channelId);
+  useEffect(() => {
+    activeChannelRef.current = channelId;
+    // Clear stale entries immediately on channel switch so previous channel's grid never lingers
+    setScheduleEntries([]);
+  }, [channelId]);
 
-  const fetchSchedule = async () => {
+  const fetchSchedule = async (targetChannelId: string = channelId) => {
     try {
       const startIso = startOfWeek.toISOString();
       const endOfWeek = new Date(startOfWeek.getTime() + 7 * 24 * 60 * 60 * 1000);
       const endIso = endOfWeek.toISOString();
       const data = await invoke<ScheduleEntryDetails[]>("get_schedule_entries", {
-        channelId,
+        channelId: targetChannelId,
         startTimeIso: startIso,
         endTimeIso: endIso,
       });
+      // Ignore stale response if user switched channels while fetch was in flight
+      if (activeChannelRef.current !== targetChannelId) return;
       setScheduleEntries(data);
     } catch (err) {
       console.error("Failed to fetch schedule entries:", err);
@@ -79,7 +88,7 @@ export const Grid: React.FC = () => {
     try {
       await invoke("delete_schedule_entry", { entryId });
       showToast("Deleted schedule entry", "success");
-      fetchSchedule();
+      fetchSchedule(channelId);
     } catch (err) {
       showToast(`Delete failed: ${err}`, "error");
       console.error("Failed to delete schedule entry:", err);
@@ -87,18 +96,22 @@ export const Grid: React.FC = () => {
   };
 
   useEffect(() => {
+    let cancelled = false;
     fetchChannels();
     // Ensure default channel is initialized in the DB before fetching/writing schedules
     invoke("get_channel_status")
       .then(() => {
+        if (cancelled) return;
         fetchItems();
-        fetchSchedule();
+        fetchSchedule(channelId);
       })
       .catch((err) => {
         console.error("Failed to initialize channel status:", err);
+        if (cancelled) return;
         fetchItems();
-        fetchSchedule();
+        fetchSchedule(channelId);
       });
+    return () => { cancelled = true; };
   }, [fetchItems, startOfWeek, channelId, fetchChannels]);
 
 
@@ -215,14 +228,14 @@ export const Grid: React.FC = () => {
 
   const [showTemplates, setShowTemplates] = useState(false);
 
-  // ── Keyboard shortcuts ────────────────────────────────────────────────────
+  const keyBindings = useKeyBindings();
+
+  // ── Keyboard shortcuts (customizable in Settings → Shortcuts) ─────────────
   useKeyboardShortcuts({
-    "ArrowLeft":  useCallback(() => handlePrevWeek(), [handlePrevWeek]),
-    "ArrowRight": useCallback(() => handleNextWeek(), [handleNextWeek]),
-    "t":          useCallback(() => handleResetToToday(), [handleResetToToday]),
-    "T":          useCallback(() => handleResetToToday(), [handleResetToToday]),
-    "l":          useCallback(() => setIsDrawerOpen(p => !p), []),
-    "L":          useCallback(() => setIsDrawerOpen(p => !p), []),
+    [keyBindings.grid_prev_week]:     useCallback(() => handlePrevWeek(), [handlePrevWeek]),
+    [keyBindings.grid_next_week]:     useCallback(() => handleNextWeek(), [handleNextWeek]),
+    [keyBindings.grid_today]:         useCallback(() => handleResetToToday(), [handleResetToToday]),
+    [keyBindings.grid_toggle_drawer]: useCallback(() => setIsDrawerOpen(p => !p), []),
   });
 
   return (

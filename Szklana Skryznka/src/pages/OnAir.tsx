@@ -8,10 +8,12 @@ import {
   Radio, Plus, Trash2, Copy, ExternalLink
 } from "lucide-react";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
+import { useKeyBindings } from "../utils/keybindings";
 import {
   DEFAULT_SUBTITLE_STYLE,
   loadSubtitleStyle,
   getSubtitleOverlayStyle,
+  renderFormattedSubtitle,
   type SubtitleStyleConfig,
 } from "../utils/subtitleStyle";
 
@@ -50,7 +52,6 @@ function parseSrtToCues(srtText: string): SubtitleCue[] {
       .slice(timeIdx + 1)
       .filter((l) => !/^\d+$/.test(l.trim()))
       .join("\n")
-      .replace(/<[^>]+>/g, "")
       .trim();
     if (textLines) {
       cues.push({ start, end, text: textLines });
@@ -259,6 +260,7 @@ export const OnAir: React.FC = () => {
           startTimeIso: startIso,
           endTimeIso: endIso,
         });
+        if (cancelled) return;
 
         fetched.sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
         setComingPrograms(fetched);
@@ -267,9 +269,11 @@ export const OnAir: React.FC = () => {
       }
     };
 
+    let cancelled = false;
+    setComingPrograms([]);
     fetchComing();
     const interval = setInterval(fetchComing, 15000);
-    return () => clearInterval(interval);
+    return () => { cancelled = true; clearInterval(interval); };
   }, [channels, activeChannelId, playoutState?.active_entry?.id]);
 
 
@@ -446,33 +450,22 @@ export const OnAir: React.FC = () => {
     }
   };
 
-  // ── Keyboard shortcuts ────────────────────────────────────────────────────
+  const keyBindings = useKeyBindings();
+
+  // ── Keyboard shortcuts (customizable in Settings → Shortcuts) ─────────────
   useKeyboardShortcuts({
-    " ": useCallback((e) => {
+    [keyBindings.toggle_mute]: useCallback((e) => {
       e.preventDefault();
       setIsMuted(m => !m);
     }, []),
-    "s": useCallback(() => {
-      // Cycle to next subtitle track (or off)
+    [keyBindings.cycle_subtitles]: useCallback(() => {
       if (subtitles.length === 0) return;
       const opts = ["off", ...subtitles.map(s => s.id)];
       const currentIdx = opts.indexOf(selectedSubtitleId);
       const next = opts[(currentIdx + 1) % opts.length];
       setSelectedSubtitleId(next);
     }, [subtitles, selectedSubtitleId]),
-    "S": useCallback(() => {
-      if (subtitles.length === 0) return;
-      const opts = ["off", ...subtitles.map(s => s.id)];
-      const currentIdx = opts.indexOf(selectedSubtitleId);
-      const next = opts[(currentIdx + 1) % opts.length];
-      setSelectedSubtitleId(next);
-    }, [subtitles, selectedSubtitleId]),
-    "a": useCallback(() => {
-      if (availableAudioTracks.length < 2) return;
-      const nextIdx = (selectedAudioTrackIdx + 1) % availableAudioTracks.length;
-      handleAudioTrackSelect(availableAudioTracks[nextIdx], nextIdx);
-    }, [availableAudioTracks, selectedAudioTrackIdx, handleAudioTrackSelect]),
-    "A": useCallback(() => {
+    [keyBindings.cycle_audio]: useCallback(() => {
       if (availableAudioTracks.length < 2) return;
       const nextIdx = (selectedAudioTrackIdx + 1) % availableAudioTracks.length;
       handleAudioTrackSelect(availableAudioTracks[nextIdx], nextIdx);
@@ -954,13 +947,13 @@ export const OnAir: React.FC = () => {
               </div>
             )}
 
-            {/* LIVE SUBTITLE ON-SCREEN DISPLAY (Respects Settings → Broadcast subtitle style) */}
+            {/* LIVE SUBTITLE ON-SCREEN DISPLAY (Respects Settings → Broadcast subtitle style & SRT tags) */}
             {activeCueText && monitorActive && (
               <div
                 style={getSubtitleOverlayStyle(subStyle, { compact: true })}
-                className="absolute left-1/2 -translate-x-1/2 font-sans font-bold rounded-lg backdrop-blur-md pointer-events-none z-40 max-w-[88%] text-center leading-relaxed whitespace-pre-line"
+                className="absolute left-1/2 -translate-x-1/2 font-sans font-bold rounded-lg backdrop-blur-md pointer-events-none z-40 max-w-[88%] text-center leading-relaxed"
               >
-                {activeCueText}
+                {renderFormattedSubtitle(activeCueText)}
               </div>
             )}
 

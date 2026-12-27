@@ -6,11 +6,11 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import {
   Settings2, Key, Radio, BookOpen, Info, Check, X,
-  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle, Palette, EyeOff, Sparkles, Film, Tv
+  RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle, Palette, EyeOff, Sparkles, Film, Tv,
+  Keyboard, FolderPlus, RotateCcw
 } from "lucide-react";
 import { useNotificationStore, useLibraryStore, useChannelStore } from "../store";
 import {
-  SEASONAL_THEMES,
   DEFAULT_STUDIO_PALETTE,
   resolveActiveSeasonalTheme,
   applySeasonalTheme,
@@ -32,8 +32,16 @@ import {
   t,
   type AppLanguage,
 } from "../utils/i18n";
+import {
+  KEY_BINDING_SPECS,
+  useKeyBindings,
+  saveKeyBindings,
+  resetKeyBindings,
+  formatKeyLabel,
+  type KeyBindingAction,
+} from "../utils/keybindings";
 
-type SettingsTab = "apis" | "broadcast" | "appearance" | "library" | "about";
+type SettingsTab = "apis" | "broadcast" | "appearance" | "shortcuts" | "library" | "about";
 interface AppSettings {
   tmdb_api_key: string; omdb_api_key: string; anilist_api_key: string; opensubtitles_api_key: string;
   hls_quality: string; default_subtitle_lang: string; default_audio_lang: string;
@@ -74,6 +82,9 @@ export const Settings: React.FC = () => {
     opensubtitles: "idle",
   });
   const [watchedPaths, setWatchedPaths] = useState<string[]>([]);
+  const [isScanningPaths, setIsScanningPaths] = useState(false);
+  const keyBindings = useKeyBindings();
+  const [capturingAction, setCapturingAction] = useState<KeyBindingAction | null>(null);
   const [isPurging, setIsPurging] = useState(false);
   const [confirmPurgeTarget, setConfirmPurgeTarget] = useState<"library" | "schedule" | "all_keep_settings" | "all" | null>(null);
   const [updateState, setUpdateState] = useState<"idle" | "checking" | "available" | "up-to-date" | "downloading" | "error">("idle");
@@ -85,6 +96,38 @@ export const Settings: React.FC = () => {
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!capturingAction) return;
+    const onKeyDown = async (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      // Ignore bare modifier keys
+      if (["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
+      if (e.key === "Escape" && capturingAction !== "clear_search") {
+        setCapturingAction(null);
+        return;
+      }
+      const newKey = e.key;
+      const conflict = KEY_BINDING_SPECS.find(
+        (spec) => spec.action !== capturingAction && keyBindings[spec.action].toLowerCase() === newKey.toLowerCase()
+      );
+      const next = { ...keyBindings, [capturingAction]: newKey };
+      setCapturingAction(null);
+      try {
+        await saveKeyBindings(next);
+        if (conflict) {
+          showToast(`Bound to ${formatKeyLabel(newKey)} (note: also used by "${conflict.label}")`, "info");
+        } else {
+          showToast(`Shortcut updated to ${formatKeyLabel(newKey)}`, "success");
+        }
+      } catch (err) {
+        showToast(`Failed to save shortcut: ${err}`, "error");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [capturingAction, keyBindings, showToast]);
 
   const handleCheckForUpdates = async () => {
     setUpdateState("checking");
@@ -209,6 +252,38 @@ export const Settings: React.FC = () => {
     } catch (e) { showToast(`Failed: ${e}`, "error"); }
   };
 
+  const handleAddWatchedFolder = async () => {
+    try {
+      const selected = await invoke<string | null>("select_directory");
+      if (!selected) return;
+      setIsScanningPaths(true);
+      showToast(`Scanning & watching: ${selected}`, "info");
+      await useLibraryStore.getState().scanLibrary(selected);
+      const updated = await invoke<string[]>("get_watched_paths").catch(() => []);
+      setWatchedPaths(updated);
+      showToast("Folder added — auto-scanned on startup & watched live", "success");
+    } catch (e) {
+      showToast(`Failed to add folder: ${e}`, "error");
+    } finally {
+      setIsScanningPaths(false);
+    }
+  };
+
+  const handleScanAllWatchedPaths = async () => {
+    if (watchedPaths.length === 0 || isScanningPaths) return;
+    setIsScanningPaths(true);
+    try {
+      for (const path of watchedPaths) {
+        await useLibraryStore.getState().scanLibrary(path);
+      }
+      showToast(`Rescanned ${watchedPaths.length} watched folder(s)`, "success");
+    } catch (e) {
+      showToast(`Scan failed: ${e}`, "error");
+    } finally {
+      setIsScanningPaths(false);
+    }
+  };
+
   const purgeDatabase = async (target: "library" | "schedule" | "all_keep_settings" | "all") => {
     setIsPurging(true);
     try {
@@ -237,6 +312,7 @@ export const Settings: React.FC = () => {
     { id: "apis" as SettingsTab,       label: t("tab_apis", uiLang).toUpperCase(),       icon: <Key size={12} /> },
     { id: "broadcast" as SettingsTab,  label: t("tab_broadcast", uiLang).toUpperCase(),  icon: <Radio size={12} /> },
     { id: "appearance" as SettingsTab, label: t("tab_appearance", uiLang).toUpperCase(), icon: <Palette size={12} /> },
+    { id: "shortcuts" as SettingsTab,  label: t("tab_shortcuts", uiLang).toUpperCase(),  icon: <Keyboard size={12} /> },
     { id: "library" as SettingsTab,    label: t("tab_library", uiLang).toUpperCase(),    icon: <BookOpen size={12} /> },
     { id: "about" as SettingsTab,      label: t("tab_about", uiLang).toUpperCase(),      icon: <Info size={12} /> },
   ];
@@ -542,10 +618,10 @@ export const Settings: React.FC = () => {
                       <div>
                         <p className="text-xs font-bold text-gray-200 uppercase tracking-wider flex items-center space-x-2">
                           <Sparkles size={13} className="text-accent" />
-                          <span>Global Cultural Celebration Themes</span>
+                          <span>Seasonal Celebration Themes</span>
                         </p>
                         <p className="text-[10px] text-gray-500 mt-1 leading-relaxed">
-                          Automatically adapts the studio palette on 20 celebrations from around the world. When multiple celebrations overlap on the same date, one is chosen randomly.
+                          Automatically adapts the studio palette on global celebrations throughout the year.
                         </p>
                       </div>
                       <button
@@ -560,56 +636,6 @@ export const Settings: React.FC = () => {
                         <EyeOff size={12} />
                         <span>{isHidden ? "THEMES HIDDEN (NORMAL)" : "HIDE SEASONAL THEMES"}</span>
                       </button>
-                    </div>
-
-                    <div className="pt-3 border-t border-gray-800/80 space-y-2">
-                      <label htmlFor="theme-selector-dropdown" className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider">
-                        ACTIVE THEME SELECTOR (PREVIEW &amp; TUNE)
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <select
-                          id="theme-selector-dropdown"
-                          value={mode}
-                          onChange={(e) => handleSeasonalThemeModeChange(e.target.value)}
-                          className="flex-1 bg-gray-950 border border-gray-700 hover:border-accent/50 focus:border-accent rounded px-3 py-2 text-[11px] font-mono text-gray-200 focus:outline-none transition-colors"
-                        >
-                          <optgroup label="Mode">
-                            <option value="auto">🗓️ Auto (Calendar — Random on Overlaps)</option>
-                            <option value="off">🖥️ Normal Studio Theme (Hide Seasonal Themes)</option>
-                          </optgroup>
-                          <optgroup label="All 20 Celebrations">
-                            {SEASONAL_THEMES.map((t) => (
-                              <option key={t.id} value={t.id}>
-                                {t.emoji} {t.name} — {t.region} ({t.dateLabel})
-                              </option>
-                            ))}
-                          </optgroup>
-                        </select>
-                        <button
-                          type="button"
-                          title="Previous celebration theme"
-                          onClick={() => {
-                            const idx = SEASONAL_THEMES.findIndex((t) => t.id === mode);
-                            const nextIdx = idx <= 0 ? SEASONAL_THEMES.length - 1 : idx - 1;
-                            handleSeasonalThemeModeChange(SEASONAL_THEMES[nextIdx].id);
-                          }}
-                          className="px-2.5 py-2 rounded bg-gray-900 border border-gray-700 hover:border-accent/50 text-[10px] font-bold text-gray-300 hover:text-accent transition-colors"
-                        >
-                          ◀
-                        </button>
-                        <button
-                          type="button"
-                          title="Next celebration theme"
-                          onClick={() => {
-                            const idx = SEASONAL_THEMES.findIndex((t) => t.id === mode);
-                            const nextIdx = idx < 0 || idx >= SEASONAL_THEMES.length - 1 ? 0 : idx + 1;
-                            handleSeasonalThemeModeChange(SEASONAL_THEMES[nextIdx].id);
-                          }}
-                          className="px-2.5 py-2 rounded bg-gray-900 border border-gray-700 hover:border-accent/50 text-[10px] font-bold text-gray-300 hover:text-accent transition-colors"
-                        >
-                          ▶
-                        </button>
-                      </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-800/80 text-[10px]">
@@ -649,77 +675,139 @@ export const Settings: React.FC = () => {
                       </span>
                     </div>
                   </div>
+                </div>
+              );
+            })()}
 
-                  {/* Preview / Pin Any Celebration */}
+            {activeTab === "shortcuts" && (
+              <div className="space-y-6 max-w-2xl">
+                <div className="flex items-center justify-between">
                   <div>
-                    <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-3">
-                      ALL 20 CELEBRATIONS — CLICK ANY TO PREVIEW OR PIN
+                    <p className="text-[10px] font-bold text-gray-300 uppercase tracking-wider flex items-center space-x-1.5">
+                      <Keyboard size={12} className="text-accent" />
+                      <span>KEYBOARD SHORTCUTS</span>
                     </p>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {SEASONAL_THEMES.map((t) => {
-                        const isSelected = mode === t.id;
-                        const isToday = matchingToday.some((m) => m.id === t.id);
+                    <p className="text-[10px] text-gray-500 mt-0.5">
+                      Click any shortcut key below, then press a new key on your keyboard to rebind it.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setCapturingAction(null);
+                      await resetKeyBindings();
+                      showToast("Shortcuts reset to defaults", "success");
+                    }}
+                    className="flex items-center space-x-1.5 px-3 py-1.5 rounded border border-gray-700 bg-gray-900 hover:border-accent/50 hover:text-accent text-[10px] font-bold text-gray-300 transition-colors"
+                  >
+                    <RotateCcw size={11} />
+                    <span>RESET TO DEFAULTS</span>
+                  </button>
+                </div>
+
+                {(["On Air", "The Grid", "General"] as const).map((category) => (
+                  <div key={category} className="space-y-2">
+                    <div className="text-[10px] font-bold text-gray-500 uppercase tracking-widest border-b border-gray-800 pb-1">
+                      {category}
+                    </div>
+                    <div className="space-y-1.5">
+                      {KEY_BINDING_SPECS.filter((s) => s.category === category).map((spec) => {
+                        const isCapturing = capturingAction === spec.action;
+                        const currentKey = keyBindings[spec.action];
+                        const isModified = currentKey !== spec.defaultKey;
                         return (
-                          <button
-                            key={t.id}
-                            type="button"
-                            onClick={() => handleSeasonalThemeModeChange(isSelected ? "auto" : t.id)}
-                            className={`p-3 rounded-lg border text-left transition-all ${
-                              isSelected
-                                ? "bg-accent/15 border-accent/60 text-gray-100"
-                                : "bg-panel/60 border-gray-800 text-gray-300 hover:border-gray-600"
+                          <div
+                            key={spec.action}
+                            className={`flex items-center justify-between p-2.5 rounded-lg border transition-colors ${
+                              isCapturing
+                                ? "bg-accent/10 border-accent"
+                                : "bg-gray-900/70 border-gray-800 hover:border-gray-700"
                             }`}
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center space-x-2 min-w-0">
-                                <img
-                                  src={getSeasonalIconUrl(t.id)}
-                                  alt={t.name}
-                                  className="w-6 h-6 shrink-0 object-contain"
-                                />
-                                <span className="text-[11px] font-bold truncate">{t.name}</span>
-                                {isToday && (
-                                  <span className="text-[8px] font-extrabold px-1.5 py-0.5 rounded bg-accent/20 text-accent border border-accent/40 uppercase">
-                                    TODAY
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center space-x-1 shrink-0">
-                                {t.palette.swatches.map((hex, i) => (
-                                  <span key={i} className="w-3 h-3 rounded-full border border-white/20" style={{ backgroundColor: hex }} />
-                                ))}
-                              </div>
+                            <div>
+                              <div className="text-xs font-bold text-gray-200">{spec.label}</div>
+                              {isModified && (
+                                <div className="text-[9px] text-gray-500 mt-0.5">
+                                  Default: {formatKeyLabel(spec.defaultKey)}
+                                </div>
+                              )}
                             </div>
-                            <div className="text-[9px] text-accent/80 mt-1">
-                              {t.region} · {t.dateLabel}
+                            <div className="flex items-center space-x-2">
+                              {isCapturing && (
+                                <button
+                                  type="button"
+                                  onClick={() => setCapturingAction(null)}
+                                  className="text-[10px] text-gray-400 hover:text-gray-200 px-2 py-1 rounded border border-gray-700"
+                                >
+                                  CANCEL
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setCapturingAction(isCapturing ? null : spec.action)}
+                                className={`min-w-[88px] px-3 py-1.5 rounded text-[11px] font-bold font-mono border transition-all text-center ${
+                                  isCapturing
+                                    ? "bg-accent text-background border-accent animate-pulse"
+                                    : "bg-gray-950 text-accent border-gray-700 hover:border-accent/60"
+                                }`}
+                              >
+                                {isCapturing ? "PRESS KEY…" : formatKeyLabel(currentKey)}
+                              </button>
                             </div>
-                            <div className="text-[9px] text-gray-500 mt-0.5 leading-relaxed">
-                              {t.shortBlurb}
-                            </div>
-                          </button>
+                          </div>
                         );
                       })}
                     </div>
                   </div>
-                </div>
-              );
-            })()}
+                ))}
+              </div>
+            )}
 
             {activeTab === "library" && (
               <div className="space-y-6 max-w-2xl">
                 <div>
                   <div className="flex items-center justify-between mb-2">
-                    <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">SCANNED DIRECTORIES</p>
-                    <span className="text-[9px] text-gray-600">{watchedPaths.length} path(s) watched</span>
+                    <div>
+                      <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">WATCHED &amp; AUTO-SCANNED DIRECTORIES</p>
+                      <p className="text-[9px] text-gray-500 mt-0.5">
+                        Automatically scanned on app startup &amp; monitored live by the OS for new or modified media files.
+                      </p>
+                    </div>
+                    <div className="flex items-center space-x-2 shrink-0">
+                      {watchedPaths.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleScanAllWatchedPaths}
+                          disabled={isScanningPaths}
+                          className="flex items-center space-x-1.5 px-2.5 py-1.5 rounded border border-gray-700 bg-gray-900 hover:border-accent/50 hover:text-accent text-[10px] font-bold text-gray-300 transition-colors disabled:opacity-50"
+                        >
+                          <RefreshCw size={11} className={isScanningPaths ? "animate-spin" : ""} />
+                          <span>{isScanningPaths ? "SCANNING…" : "SCAN ALL NOW"}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleAddWatchedFolder}
+                        disabled={isScanningPaths}
+                        className="flex items-center space-x-1.5 px-3 py-1.5 rounded bg-accent text-background hover:bg-accent/90 text-[10px] font-bold transition-colors disabled:opacity-50"
+                      >
+                        <FolderPlus size={12} />
+                        <span>ADD FOLDER</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between mb-2.5 px-2.5 py-1.5 rounded bg-emerald-950/30 border border-emerald-800/40 text-[9px] text-emerald-300">
+                    <span>● AUTO-SCAN ON STARTUP &amp; LIVE OS WATCHER ACTIVE</span>
+                    <span className="text-emerald-400/80">{watchedPaths.length} folder(s)</span>
                   </div>
                   {watchedPaths.length === 0 ? (
-                    <div className="text-xs text-gray-600 py-6 text-center border border-gray-800 rounded-lg">
-                      No directories configured. Add folders from the Library page.
+                    <div className="text-xs text-gray-500 py-6 text-center border border-gray-800 rounded-lg">
+                      No directories configured yet. Click <span className="text-accent font-bold">ADD FOLDER</span> above to start watching a media folder.
                     </div>
                   ) : watchedPaths.map(path => (
                     <div key={path} className="flex items-center justify-between p-2.5 mb-2 bg-gray-900 border border-gray-800 rounded-lg">
                       <span className="text-[10px] text-gray-300 font-mono truncate flex-1 mr-2">{path}</span>
-                      <button onClick={() => removePath(path)} className="shrink-0 text-rose-500/60 hover:text-rose-400 transition-colors">
+                      <button onClick={() => removePath(path)} className="shrink-0 text-rose-500/60 hover:text-rose-400 transition-colors" title="Remove watched folder">
                         <Trash2 size={12} />
                       </button>
                     </div>

@@ -76,8 +76,8 @@ pub async fn find_schedule_gaps(
     let entries: Vec<ScheduleEntry> = sqlx::query_as::<_, ScheduleEntry>(
         "SELECT se.* FROM schedule_entries se \
          JOIN schedules s ON se.schedule_id = s.id \
-         WHERE s.channel_id = $1 AND se.end_time > $2 AND se.start_time < $3 \
-         ORDER BY se.start_time ASC"
+         WHERE s.channel_id = $1 AND datetime(se.end_time) > datetime($2) AND datetime(se.start_time) < datetime($3) \
+         ORDER BY datetime(se.start_time) ASC"
     )
     .bind(channel_id)
     .bind(start_time)
@@ -110,11 +110,12 @@ pub async fn find_schedule_gaps(
     Ok(gaps)
 }
 
-/// Check rotation constraint details
-async fn get_last_airing(pool: &SqlitePool, media_item_id: &str) -> Option<DateTime<Utc>> {
+/// Check rotation constraint details scoped to the target channel
+async fn get_last_airing(pool: &SqlitePool, channel_id: &str, media_item_id: &str) -> Option<DateTime<Utc>> {
     let aired: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT aired_at FROM playback_history WHERE media_item_id = $1 ORDER BY aired_at DESC LIMIT 1"
+        "SELECT aired_at FROM playback_history WHERE channel_id = $1 AND media_item_id = $2 ORDER BY datetime(aired_at) DESC LIMIT 1"
     )
+    .bind(channel_id)
     .bind(media_item_id)
     .fetch_optional(pool)
     .await
@@ -263,8 +264,8 @@ pub async fn generate_auto_schedule(
                     score += 5.0;
                 }
 
-                // Rotation rules
-                let last_aired = get_last_airing(pool, &item.id).await;
+                // Rotation rules (scoped per channel)
+                let last_aired = get_last_airing(pool, channel_id, &item.id).await;
                 let mut days_since_aired = 999.0;
                 if let Some(la) = last_aired {
                     let diff = t.signed_duration_since(la);

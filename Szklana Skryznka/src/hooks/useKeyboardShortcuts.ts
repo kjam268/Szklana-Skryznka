@@ -27,7 +27,10 @@ export function useKeyboardShortcut(
       if (opts.ctrl !== undefined && e.ctrlKey !== opts.ctrl) return;
       if (opts.shift !== undefined && e.shiftKey !== opts.shift) return;
       if (opts.alt !== undefined && e.altKey !== opts.alt) return;
-      if (e.key === key) handlerRef.current(e);
+      const isAlpha = key.length === 1 && /^[a-zA-Z]$/.test(key);
+      if (isAlpha ? e.key.toLowerCase() === key.toLowerCase() : e.key === key) {
+        handlerRef.current(e);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -47,8 +50,20 @@ export function useKeyboardShortcuts(
       if (opts.ctrl !== undefined && e.ctrlKey !== opts.ctrl) return;
       if (opts.shift !== undefined && e.shiftKey !== opts.shift) return;
       if (opts.alt !== undefined && e.altKey !== opts.alt) return;
-      const handler = mapRef.current[e.key];
-      if (handler) handler(e);
+      const direct = mapRef.current[e.key];
+      if (direct) {
+        direct(e);
+        return;
+      }
+      if (e.key.length === 1) {
+        const lower = mapRef.current[e.key.toLowerCase()];
+        if (lower) {
+          lower(e);
+          return;
+        }
+        const upper = mapRef.current[e.key.toUpperCase()];
+        if (upper) upper(e);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

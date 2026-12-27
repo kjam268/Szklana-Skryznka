@@ -14,6 +14,7 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { SeasonalDecorations } from "./components/SeasonalDecorations";
 import { useNotificationStore } from "./store";
 import { useKeyboardShortcut } from "./hooks/useKeyboardShortcuts";
+import { useKeyBindings } from "./utils/keybindings";
 import { applySeasonalTheme, resolveActiveSeasonalTheme } from "./themes/seasonalThemes";
 import { Keyboard, X } from "lucide-react";
 
@@ -49,7 +50,8 @@ function App() {
   const dismissToast = useNotificationStore((state) => state.dismissToast);
 
   // Global ? shortcut — show cheatsheet
-  useKeyboardShortcut("?", () => setShowShortcuts(s => !s));
+  const keyBindings = useKeyBindings();
+  useKeyboardShortcut(keyBindings.show_shortcuts, () => setShowShortcuts(s => !s));
   useKeyboardShortcut("Escape", () => setShowShortcuts(false));
 
   // Apply seasonal celebration theme on startup and re-check periodically across midnight

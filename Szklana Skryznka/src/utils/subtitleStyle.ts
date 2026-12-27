@@ -1,5 +1,5 @@
+import React from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type React from "react";
 
 export type SubtitleSize = "small" | "medium" | "large" | "xl";
 export type SubtitlePosition = "bottom" | "lower_mid" | "top";
@@ -78,4 +78,92 @@ export function getSubtitleOverlayStyle(
       : "0 2px 6px rgba(0,0,0,0.98), 0 0 12px rgba(0,0,0,0.95), 1px 1px 2px #000, -1px -1px 2px #000",
     padding: cfg.bgEnabled ? (opts?.compact ? "4px 12px" : "8px 22px") : "2px 8px",
   };
+}
+
+const SAFE_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20})$/;
+
+/**
+ * Safely parses SRT / ASS subtitle formatting tags (`<i>`, `<b>`, `<u>`, `<font color="...">`,
+ * `{\i1}`, `{\b1}`, `{\u1}`, `<br>`, `\N`) into React elements without `dangerouslySetInnerHTML`.
+ */
+export function renderFormattedSubtitle(raw: string): React.ReactNode {
+  if (!raw) return null;
+
+  // Normalize ASS linebreaks & simple ASS style overrides into standard tags
+  const normalized = raw
+    .replace(/\\N|\\n/g, "\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/\{\\i1\}/gi, "<i>")
+    .replace(/\{\\i0\}/gi, "</i>")
+    .replace(/\{\\b1\}/gi, "<b>")
+    .replace(/\{\\b0\}/gi, "</b>")
+    .replace(/\{\\u1\}/gi, "<u>")
+    .replace(/\{\\u0\}/gi, "</u>")
+    .replace(/\{\\[^}]*\}/g, ""); // strip other ASS positioning tags like {\an8}
+
+  const lines = normalized.split("\n");
+  return lines.map((line, lineIdx) => {
+    let italic = false;
+    let bold = false;
+    let underline = false;
+    const colorStack: string[] = [];
+
+    const nodes: React.ReactNode[] = [];
+    const tokenRe = /(<\/?(?:i|b|u|font)(?:\s+[^>]*)?>|<[^>]+>)/gi;
+    let lastIdx = 0;
+    let m: RegExpExecArray | null;
+    let segIdx = 0;
+
+    const pushSegment = (text: string) => {
+      if (!text) return;
+      const color = colorStack.length > 0 ? colorStack[colorStack.length - 1] : undefined;
+      const style: React.CSSProperties = {};
+      if (italic) style.fontStyle = "italic";
+      if (bold) style.fontWeight = 900;
+      if (underline) style.textDecoration = "underline";
+      if (color) style.color = color;
+      if (Object.keys(style).length === 0) {
+        nodes.push(text);
+      } else {
+        nodes.push(
+          React.createElement("span", { key: `s-${lineIdx}-${segIdx++}`, style }, text)
+        );
+      }
+    };
+
+    while ((m = tokenRe.exec(line)) !== null) {
+      if (m.index > lastIdx) {
+        pushSegment(line.slice(lastIdx, m.index));
+      }
+      const tag = m[0];
+      const lower = tag.toLowerCase();
+      if (lower === "<i>") italic = true;
+      else if (lower === "</i>") italic = false;
+      else if (lower === "<b>") bold = true;
+      else if (lower === "</b>") bold = false;
+      else if (lower === "<u>") underline = true;
+      else if (lower === "</u>") underline = false;
+      else if (lower.startsWith("<font")) {
+        const cm = tag.match(/color\s*=\s*["']?([^"'\s>]+)["']?/i);
+        if (cm && SAFE_COLOR_RE.test(cm[1])) {
+          colorStack.push(cm[1]);
+        }
+      } else if (lower === "</font>") {
+        colorStack.pop();
+      }
+      // Any other unknown HTML tag is intentionally dropped safely
+      lastIdx = tokenRe.lastIndex;
+    }
+
+    if (lastIdx < line.length) {
+      pushSegment(line.slice(lastIdx));
+    }
+
+    return React.createElement(
+      React.Fragment,
+      { key: `l-${lineIdx}` },
+      lineIdx > 0 ? React.createElement("br") : null,
+      ...nodes
+    );
+  });
 }
