@@ -70,7 +70,9 @@ export const Grid: React.FC = () => {
 
   const fetchSchedule = async (targetChannelId: string = channelId) => {
     try {
-      const startIso = startOfWeek.toISOString();
+      // Include 24h before Monday 07:00 so overnight programs starting Sunday carry over into Monday morning
+      const queryStart = new Date(startOfWeek.getTime() - 24 * 60 * 60 * 1000);
+      const startIso = queryStart.toISOString();
       const endOfWeek = new Date(startOfWeek.getTime() + 7 * 24 * 60 * 60 * 1000);
       const endIso = endOfWeek.toISOString();
       const data = await invoke<ScheduleEntryDetails[]>("get_schedule_entries", {
@@ -192,7 +194,7 @@ export const Grid: React.FC = () => {
   };
 
   const getFallbackPosterUrl = (_itemId: string) => {
-    return "/no_poster42.png";
+    return "/no_poster_black.svg";
   };
 
   const getShowName = (title: string) => {
@@ -356,10 +358,15 @@ export const Grid: React.FC = () => {
                   dayStart.setHours(7, 0, 0, 0);
                   const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
 
-                  // Filter schedule entries that start on this day
+                  // Filter schedule entries that OVERLAP this broadcast day (07:00 -> next day 07:00),
+                  // so any program spilling past 06:30/07:00 also appears on the next day's morning slots!
                   const dayEntries = scheduleEntries.filter((details) => {
                     const entryStart = new Date(details.start_time);
-                    return entryStart >= dayStart && entryStart < dayEnd;
+                    const realEndMs = Math.max(
+                      new Date(details.end_time).getTime(),
+                      entryStart.getTime() + Math.max(details.duration, 60) * 1000
+                    );
+                    return entryStart.getTime() < dayEnd.getTime() && realEndMs > dayStart.getTime();
                   });
 
                   return (
@@ -397,9 +404,11 @@ export const Grid: React.FC = () => {
                         const cellEnd = new Date(dayStart.getTime() + (slotIdx + 1) * 30 * 60 * 1000);
                         const isCovered = dayEntries.some((entry) => {
                           const entryStart = new Date(entry.start_time);
-                          const durationSec = Math.max(entry.duration, 3960);
-                          const entryEnd = new Date(entryStart.getTime() + durationSec * 1000);
-                          return entryStart < cellEnd && entryEnd > cellStart;
+                          const entryEndMs = Math.max(
+                            new Date(entry.end_time).getTime(),
+                            entryStart.getTime() + Math.max(entry.duration, 60) * 1000
+                          );
+                          return entryStart.getTime() < cellEnd.getTime() && entryEndMs > cellStart.getTime();
                         });
 
                         return (
@@ -439,26 +448,33 @@ export const Grid: React.FC = () => {
 
                               const originId = e.dataTransfer.getData("originEntryId") || draggedOriginEntryId || draggedOriginEntryIdRef.current;
 
-                              // Smart conflict auto-resolution:
-                              // If there is an earlier movie on the same day that overlaps with targetTime,
-                              // snap targetTime to the end_time of that earlier movie (excluding the card being moved).
+                              // Smart conflict auto-resolution (including overnight continuations from the previous day):
                               const dayEntriesForDrop = scheduleEntries.filter((details) => {
                                 if (originId && details.id === originId) return false;
                                 const entryStart = new Date(details.start_time);
-                                return entryStart >= dayStart && entryStart < dayEnd;
+                                const entryEndMs = Math.max(
+                                  new Date(details.end_time).getTime(),
+                                  entryStart.getTime() + Math.max(details.duration, 60) * 1000
+                                );
+                                return entryStart.getTime() < dayEnd.getTime() && entryEndMs > dayStart.getTime();
                               });
 
                               const overlappingEarlier = dayEntriesForDrop.find((details) => {
                                 const entryStart = new Date(details.start_time);
-                                const durationSec = Math.max(details.duration, 3960);
-                                const entryEnd = new Date(entryStart.getTime() + durationSec * 1000);
-                                return entryStart <= targetTime && entryEnd > targetTime;
+                                const entryEndMs = Math.max(
+                                  new Date(details.end_time).getTime(),
+                                  entryStart.getTime() + Math.max(details.duration, 60) * 1000
+                                );
+                                return entryStart.getTime() <= targetTime.getTime() && entryEndMs > targetTime.getTime();
                               });
 
                               if (overlappingEarlier) {
                                 const entryStart = new Date(overlappingEarlier.start_time);
-                                const durationSec = Math.max(overlappingEarlier.duration, 3960);
-                                targetTime = new Date(entryStart.getTime() + durationSec * 1000);
+                                const entryEndMs = Math.max(
+                                  new Date(overlappingEarlier.end_time).getTime(),
+                                  entryStart.getTime() + Math.max(overlappingEarlier.duration, 60) * 1000
+                                );
+                                targetTime = new Date(entryEndMs);
                               }
 
                               try {
@@ -477,15 +493,17 @@ export const Grid: React.FC = () => {
 
                                 // Check if there is an overlap conflict with the newly scheduled media
                                 const draggedAsset = items.find(x => x.item.id === mediaItemId);
-                                const assetRuntimeSec = Math.max(draggedAsset?.item.runtime || 0, 3960);
+                                const assetRuntimeSec = Math.max(draggedAsset?.item.runtime || 0, 60);
                                 const targetEndTime = new Date(targetTime.getTime() + assetRuntimeSec * 1000);
 
                                 const hasConflictAfterDrop = dayEntriesForDrop.some((other) => {
                                   if (originId && other.id === originId) return false;
                                   const otherStart = new Date(other.start_time);
-                                  const otherDurationSec = Math.max(other.duration, 3960);
-                                  const otherEnd = new Date(otherStart.getTime() + otherDurationSec * 1000);
-                                  return (targetTime < otherEnd && targetEndTime > otherStart);
+                                  const otherEndMs = Math.max(
+                                    new Date(other.end_time).getTime(),
+                                    otherStart.getTime() + Math.max(other.duration, 60) * 1000
+                                  );
+                                  return (targetTime.getTime() < otherEndMs && targetEndTime.getTime() > otherStart.getTime());
                                 });
 
                                 if (hasConflictAfterDrop) {
@@ -544,8 +562,8 @@ export const Grid: React.FC = () => {
                         const isBottom = draggedOverCell.isBottomHalf;
                         const previewStartSlot = draggedOverCell.slotIdx + (isBottom ? 0.5 : 0);
                         const previewTopPx = previewStartSlot * 64;
-                        const previewDurationSec = Math.max(draggedAsset.item.runtime || 0, 3960);
-                        const previewHeightPx = (previewDurationSec / 1800) * 64;
+                        const previewDurationSec = Math.max(draggedAsset.item.runtime || 0, 60);
+                        const previewHeightPx = Math.min((previewDurationSec / 1800) * 64, (48 - previewStartSlot) * 64);
                         const previewStartTime = new Date(dayStart.getTime() + previewStartSlot * 30 * 60 * 1000);
                         const previewEndTime = new Date(previewStartTime.getTime() + previewDurationSec * 1000);
 
@@ -594,14 +612,26 @@ export const Grid: React.FC = () => {
                         );
                       })()}
 
-                      {/* Scheduled overlay cards */}
+                      {/* Scheduled overlay cards (with overnight multi-day rollover clamping across 07:00 boundary) */}
                       {dayEntries.map((details) => {
                         const entryStart = new Date(details.start_time);
-                        const startOffsetMs = entryStart.getTime() - dayStart.getTime();
+                        const entryEnd = new Date(
+                          Math.max(
+                            new Date(details.end_time).getTime(),
+                            entryStart.getTime() + Math.max(details.duration, 60) * 1000
+                          )
+                        );
+                        const isContinuedFromPrev = entryStart.getTime() < dayStart.getTime();
+                        const continuesToNext = entryEnd.getTime() > dayEnd.getTime();
+
+                        const clampedStartMs = Math.max(entryStart.getTime(), dayStart.getTime());
+                        const clampedEndMs = Math.min(entryEnd.getTime(), dayEnd.getTime());
+
+                        const startOffsetMs = clampedStartMs - dayStart.getTime();
                         const startSlot = startOffsetMs / (30 * 60 * 1000);
                         const topPx = startSlot * 64;
-                        const durationMinutes = Math.max((new Date(details.end_time).getTime() - entryStart.getTime()) / (60 * 1000), 66);
-                        const heightPx = (durationMinutes / 30) * 64;
+                        const visibleMinutes = Math.max((clampedEndMs - clampedStartMs) / (60 * 1000), 15);
+                        const heightPx = (visibleMinutes / 30) * 64;
                         
                         const slotHour = (7 + Math.floor(startSlot / 2)) % 24;
                         let cardStyle = "";
@@ -624,17 +654,18 @@ export const Grid: React.FC = () => {
                           return date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
                         };
 
-                        // Algorithm to calculate overlapping columns (sub-tracks)
-                        // Treat all items as taking at least 66 minutes (3960 seconds) for layout conflict separation
-                        const currentDurationSec = Math.max(details.duration, 3960);
-                        const currentEnd = new Date(entryStart.getTime() + currentDurationSec * 1000);
-
+                        // Calculate overlapping columns using clamped day slices (real duration, no 66-min inflation)
                         const overlaps = dayEntries.filter(other => {
                           if (other.id === details.id) return false;
-                          const otherStart = new Date(other.start_time);
-                          const otherDurationSec = Math.max(other.duration, 3960);
-                          const otherEnd = new Date(otherStart.getTime() + otherDurationSec * 1000);
-                          return (entryStart < otherEnd && currentEnd > otherStart);
+                          const oStart = Math.max(new Date(other.start_time).getTime(), dayStart.getTime());
+                          const oEnd = Math.min(
+                            Math.max(
+                              new Date(other.end_time).getTime(),
+                              new Date(other.start_time).getTime() + Math.max(other.duration, 60) * 1000
+                            ),
+                            dayEnd.getTime()
+                          );
+                          return clampedStartMs < oEnd && clampedEndMs > oStart;
                         });
 
                         const hasConflict = overlaps.length > 0;
@@ -643,7 +674,6 @@ export const Grid: React.FC = () => {
                         let leftPercent = 4;
                         let rightPercent = 4;
                         if (hasConflict) {
-                          // Sort all overlapping entries (including current one) by start_time, then ID
                           const group = [...overlaps, details].sort((a, b) => {
                             const aStart = new Date(a.start_time).getTime();
                             const bStart = new Date(b.start_time).getTime();
@@ -661,18 +691,19 @@ export const Grid: React.FC = () => {
 
                         return (
                           <div
-                            key={details.id}
-                            draggable={true}
+                            key={`${details.id}_${dayIdx}`}
+                            draggable={!isContinuedFromPrev}
                             style={{
                               position: "absolute",
                               top: `${topPx}px`,
                               height: `${heightPx}px`,
-                              minHeight: "140px",
+                              minHeight: "52px",
                               left: `${leftPercent}%`,
                               right: `${rightPercent}%`,
-                              WebkitUserDrag: "element"
+                              WebkitUserDrag: isContinuedFromPrev ? "none" : "element"
                             } as React.CSSProperties}
                             onDragStart={(e) => {
+                              if (isContinuedFromPrev) return;
                               draggedMediaItemIdRef.current = details.media_item_id;
                               draggedOriginEntryIdRef.current = details.id;
                               setDraggedItemId(details.media_item_id);
@@ -688,33 +719,47 @@ export const Grid: React.FC = () => {
                               setDraggedOriginEntryId(null);
                               setDraggedOverCell(null);
                             }}
-                            className={`z-10 rounded border p-2 flex flex-col items-center justify-start transition-all duration-200 select-none group/card text-center overflow-hidden cursor-grab active:cursor-grabbing ${cardStyle} ${
+                            className={`z-10 rounded border p-2 flex flex-col items-center justify-start transition-all duration-200 select-none group/card text-center overflow-hidden ${isContinuedFromPrev ? "cursor-default border-t-2 border-t-accent/70" : "cursor-grab active:cursor-grabbing"} ${cardStyle} ${
                               hasConflict ? "border-dashed border-red-500/80 shadow-[0_0_15px_rgba(239,68,68,0.25)]" : ""
                             }`}
                           >
+                            {isContinuedFromPrev && (
+                              <div className="w-full text-[7.5px] font-extrabold tracking-wider text-accent bg-accent/15 border border-accent/30 rounded px-1 py-0.5 mb-1 shrink-0">
+                                ↳ CONT. FROM PREV DAY
+                              </div>
+                            )}
                             {/* Poster thumbnail - enlarged and top-aligned */}
-                            <div className="w-full max-w-[100px] aspect-[2/3] bg-black/40 rounded overflow-hidden mb-1.5 border border-white/5 flex items-center justify-center shrink min-h-0 shadow-inner group-hover/card:border-white/20 transition-colors">
-                              <img
-                                src={(details.duration !== 0 && details.poster_path) ? getPosterUrl(details.poster_path) : getFallbackPosterUrl(details.media_item_id)}
-                                alt={details.item_title}
-                                className="w-full h-full object-contain"
-                              />
-                            </div>
+                            {heightPx >= 110 && (
+                              <div className="w-full max-w-[100px] aspect-[2/3] bg-black/40 rounded overflow-hidden mb-1.5 border border-white/5 flex items-center justify-center shrink min-h-0 shadow-inner group-hover/card:border-white/20 transition-colors">
+                                <img
+                                  src={(details.duration !== 0 && details.poster_path) ? getPosterUrl(details.poster_path) : getFallbackPosterUrl(details.media_item_id)}
+                                  alt={details.item_title}
+                                  className="w-full h-full object-contain"
+                                />
+                              </div>
+                            )}
 
                             {/* Details text - underneath */}
-                            <div className="w-full shrink-0 flex flex-col items-center space-y-1">
+                            <div className="w-full shrink-0 flex flex-col items-center space-y-0.5">
                               <span className="font-bold text-[10px] text-gray-100 line-clamp-2 leading-tight" title={details.item_title}>
                                 {details.item_title}
                               </span>
                               <span className="text-[8.5px] text-gray-400 font-mono block leading-none">
-                                {formatTimeStr(entryStart)} - {formatTimeStr(new Date(details.end_time))}
+                                {formatTimeStr(entryStart)} - {formatTimeStr(entryEnd)}
                               </span>
                               <span className="text-[8.5px] text-gray-300 font-mono block leading-none font-bold">
                                 {formatRuntime(details.duration)}
                               </span>
-                              <span className="text-[7.5px] uppercase tracking-wider bg-black/40 px-1.5 py-0.5 rounded font-bold text-accent/80 font-mono">
-                                {details.media_type}
-                              </span>
+                              {continuesToNext && (
+                                <span className="text-[7.5px] font-extrabold tracking-wider text-amber-300 bg-amber-500/15 border border-amber-500/30 rounded px-1 py-0.5">
+                                  CONT. NEXT DAY →
+                                </span>
+                              )}
+                              {heightPx >= 90 && (
+                                <span className="text-[7.5px] uppercase tracking-wider bg-black/40 px-1.5 py-0.5 rounded font-bold text-accent/80 font-mono">
+                                  {details.media_type}
+                                </span>
+                              )}
                             </div>
 
                             {/* Delete button */}

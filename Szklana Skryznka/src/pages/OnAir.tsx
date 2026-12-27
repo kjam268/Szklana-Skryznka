@@ -186,7 +186,7 @@ export const OnAir: React.FC = () => {
   };
 
   const getFallbackPosterUrl = (_itemId: string) => {
-    return "/no_poster42.png";
+    return "/no_poster_black.svg";
   };
 
   const isAudioOnly = activeEntry?.file_path

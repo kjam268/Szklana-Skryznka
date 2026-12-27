@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600" width="400" height="600">
+  <rect width="400" height="600" fill="#050508"/>
+  <rect x="18" y="18" width="364" height="564" rx="10" fill="none" stroke="#1e2230" stroke-width="2"/>
+  <g transform="translate(200,255)" stroke="#384152" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="-42" y="-32" width="84" height="64" rx="8"/>
+    <line x1="-22" y1="-32" x2="-22" y2="32"/>
+    <line x1="22" y1="-32" x2="22" y2="32"/>
+    <line x1="-42" y1="-12" x2="-22" y2="-12"/>
+    <line x1="-42" y1="12" x2="-22" y2="12"/>
+    <line x1="22" y1="-12" x2="42" y2="-12"/>
+    <line x1="22" y1="12" x2="42" y2="12"/>
+  </g>
+  <text x="200" y="340" text-anchor="middle" fill="#6b7280" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" letter-spacing="6">NO POSTER</text>
+  <text x="200" y="368" text-anchor="middle" fill="#374151" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="3">SZKLANA SKRZYNKA</text>
+</svg>

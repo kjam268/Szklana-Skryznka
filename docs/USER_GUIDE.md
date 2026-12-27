@@ -1,6 +1,6 @@
 # Szklana Skryznka — Exhaustive User Guide
 
-> **Version:** 0.8.0 · **Platforms:** macOS (Apple Silicon & Intel) & Windows (x64)  
+> **Version:** 0.9.6 · **Platforms:** macOS (Apple Silicon & Intel) & Windows (x64)  
 > **Website:** https://kjam268.github.io/Szklana-Skryznka/ · **Technical Guide:** [TECHNICAL_GUIDE.md](TECHNICAL_GUIDE.md)
 
 ---
@@ -79,7 +79,7 @@ Follow these 5 steps to go from fresh install to a live broadcasting station in 
 1. **Configure Metadata API Keys (Optional but Recommended)**
    - Open **Settings → METADATA APIS**.
    - Paste your free **TMDb API Key** (v3 key or v4 Bearer token) and click **TEST** → **SAVE**.
-   - Optionally add **OMDb** (for IMDb & Rotten Tomatoes scores), **AniList** (for anime), and **OpenSubtitles** (for one-click subtitle downloads).
+   - Optionally add **OMDb** (IMDb & Rotten Tomatoes scores), **TheTVDB v4** (documentaries, TV series & specials), **AniList** (anime), **OpenSubtitles** (one-click subtitle downloads), or plug in **any custom HTTPS JSON database** via the built-in **Custom Metadata Databases** builder (with starter presets, tooltips, 60-second tutorial, and live query tester).
 2. **Choose Broadcast Defaults**
    - Open **Settings → BROADCAST**.
    - Select your **HLS Transcode Quality** (`Standard` 1080p 3 Mbps is recommended for most machines; use `Low` on older hardware or `Passthrough` for native H.264/MP4 files).
@@ -138,7 +138,7 @@ The **On Air** screen is your master broadcast control room.
   - **HLS Transcode** (purple badge): Automatically invokes FFmpeg for `.mkv`, `.avi`, `.webm`, `.ts`, or when direct playout falls back, streaming HLS segments over `http://127.0.0.1:8098/hls/stream.m3u8`.
 - **Hover Controls**:
   - **Audio Track Selector** (`A` key): Lists all probed audio streams with language, channel layout (`Stereo`, `5.1`, `7.1`), and codec. Switching tracks mid-HLS stream restarts FFmpeg cleanly on the newly selected audio stream.
-  - **Subtitle Selector & Sync** (`S` key): Lists both external `.srt`/`.vtt` files and embedded subtitle tracks inside `.mkv`/`.mp4` containers. Includes **−250ms / 0ms / +250ms** live sync offset buttons.
+  - **Subtitle Selector & Confidence-Gated Auto-Sync** (`S` key): Lists both external `.srt`/`.vtt` files and embedded subtitle tracks inside `.mkv`/`.mp4` containers. Switching tracks automatically runs **Confidence-Gated Auto-Sync** (embedded MKV = `0 ms`, cached DB offset, Tier 1 embedded reference-track cross-correlation, or Tier 2 offline FFmpeg audio speech-activity correlation) and persists both auto-synced and manual **−250ms / 0ms / +250ms** offsets across On Air, TV Window, and the Browser Player.
   - **SYNC**: Forces an immediate seek/re-sync to the exact wall-clock schedule position.
   - **Fullscreen**: Expands the studio monitor to fullscreen.
   - **Pause Monitor (Stop Icon)**: Pauses *only* the local control-room preview element without stopping the shared HLS broadcast — your TV Window and Browser Player continue uninterrupted!
@@ -186,6 +186,7 @@ The **On Air** screen is your master broadcast control room.
   - Hovering the **top half** of a 30-minute cell schedules on the `:00` / `:30` mark.
   - Hovering the **bottom half** schedules on the `:15` / `:45` mark (15-minute precision).
   - A pulsing **Ghost Card Preview** shows the exact start/end times and duration block before you drop.
+- **Overnight Multi-Day Rollover**: Programs extending past the `06:30 / 07:00` broadcast-day boundary automatically render on both days — showing **`CONT. NEXT DAY →`** at the bottom of the starting day and **`↳ CONT. FROM PREV DAY`** across the appropriate morning slots of the following day, with full overlap protection on both days.
 - **Smart Conflict Auto-Resolution**: If you drop an item onto a time slot that overlaps an earlier program, The Grid automatically snaps your drop to start right when that earlier program ends.
 - **Move Scheduled Cards**: Drag any existing card on the grid to a new time slot or day.
 - **Conflict Layout**: If two programs genuinely overlap, they render side-by-side with a dashed red border so you can spot and resolve overlaps immediately.
@@ -234,7 +235,8 @@ The scanner infers media types from filenames automatically:
 - **Shorts**: Any file with a probed duration under 30 minutes (`< 1800s`) is automatically tagged `Shorts` and stripped of the `Movie` tag.
 
 ### Browsing, Filtering & Sorting
-- **Category Tabs**: `All`, `Movie`, `TV show`, `Documentary`, `Animation`, `Shorts`, `Favorites`, `Kids`, `Classic`, `Not Found`.
+- **Customizable Category Tabs & Red `Troubled` Tab**: Built-in tabs (`All`, `Movie`, `TV show`, `Documentary`, `Animation`, `Shorts`, `Favorites`, `Kids`, `Classic`, `Not Found`) can be shown, hidden, renamed, or extended with custom rules (tags, genres, max duration) in **Settings → Library & DB**. Whenever any media item has 0 duration, a missing/0-byte file, or a 0% verified quality score, a red **`TROUBLED (N)`** tab appears automatically and disappears as soon as all issues are resolved.
+- **Automatic Media Renaming & Offline Mode**: In **Settings → Library & DB**, standardize filenames on disk using presets (`Plex / Jellyfin`, `Broadcast Archive`, `Clean Dots`, `Type + Title`) or custom tokens with a live dry-run **Preview** (automatically renaming co-located `.srt`/`.vtt` subtitles), cache all remote artwork locally, and toggle **Offline / Air-Gapped Mode** for 100% internet-free operation.
 - **Advanced Filter Panel** (click **FILTERS**):
   - Multi-select **Genres**, **Resolutions** (`4K`, `1080p`, `720p`, `SD`), and **Codecs** (`H.265`, `H.264`, `AV1`, `VP9`, `Other`)
   - **Year Range** sliders

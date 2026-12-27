@@ -7,9 +7,16 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import {
   Settings2, Key, Radio, BookOpen, Info, Check, X,
   RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle, Palette, EyeOff, Sparkles, Film, Tv,
-  Keyboard, FolderPlus, RotateCcw, WifiOff, HardDriveDownload
+  Keyboard, FolderPlus, RotateCcw, WifiOff, HardDriveDownload, Filter, Plus, FileEdit
 } from "lucide-react";
+import {
+  DEFAULT_LIBRARY_FILTERS,
+  useLibraryFilters,
+  saveLibraryFilters,
+  type LibraryFilterConfig,
+} from "../utils/libraryFilters";
 import { useNotificationStore, useLibraryStore, useChannelStore } from "../store";
+import { CustomRestDbBuilder } from "../components/CustomRestDbBuilder";
 import {
   DEFAULT_STUDIO_PALETTE,
   resolveActiveSeasonalTheme,
@@ -43,7 +50,7 @@ import {
 
 type SettingsTab = "apis" | "broadcast" | "appearance" | "shortcuts" | "library" | "about";
 interface AppSettings {
-  tmdb_api_key: string; omdb_api_key: string; anilist_api_key: string; opensubtitles_api_key: string;
+  tmdb_api_key: string; omdb_api_key: string; thetvdb_api_key: string; anilist_api_key: string; opensubtitles_api_key: string;
   hls_quality: string; default_subtitle_lang: string; default_audio_lang: string;
   seasonal_theme_mode: string;
   sub_font_size: SubtitleSize;
@@ -65,7 +72,7 @@ export const Settings: React.FC = () => {
   const showToast = useNotificationStore(s => s.showToast);
   const [activeTab, setActiveTab] = useState<SettingsTab>("apis");
   const [settings, setSettings] = useState<AppSettings>({
-    tmdb_api_key: "", omdb_api_key: "", anilist_api_key: "", opensubtitles_api_key: "",
+    tmdb_api_key: "", omdb_api_key: "", thetvdb_api_key: "", anilist_api_key: "", opensubtitles_api_key: "",
     hls_quality: "standard", default_subtitle_lang: "en", default_audio_lang: "en",
     seasonal_theme_mode: "auto",
     sub_font_size: DEFAULT_SUBTITLE_STYLE.size,
@@ -77,12 +84,22 @@ export const Settings: React.FC = () => {
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState<Record<string, boolean>>({});
-  const [apiTest, setApiTest] = useState<Record<"tmdb" | "omdb" | "anilist" | "opensubtitles", "idle" | "testing" | "ok" | "fail">>({
+  const [apiTest, setApiTest] = useState<Record<"tmdb" | "omdb" | "thetvdb" | "anilist" | "opensubtitles", "idle" | "testing" | "ok" | "fail">>({
     tmdb: "idle",
     omdb: "idle",
+    thetvdb: "idle",
     anilist: "idle",
     opensubtitles: "idle",
   });
+  const libraryFilters = useLibraryFilters();
+  const [newFilterLabel, setNewFilterLabel] = useState("");
+  const [newFilterTags, setNewFilterTags] = useState("");
+  const [newFilterGenres, setNewFilterGenres] = useState("");
+  const [newFilterMaxMin, setNewFilterMaxMin] = useState("");
+  const [renameTemplate, setRenameTemplate] = useState("{Title} ({Year}).{ext}");
+  const [renamePreview, setRenamePreview] = useState<Array<{ file_id: string; old_name: string; new_name: string; status: string }>>([]);
+  const [isPreviewingRename, setIsPreviewingRename] = useState(false);
+  const [isApplyingRename, setIsApplyingRename] = useState(false);
   const [watchedPaths, setWatchedPaths] = useState<string[]>([]);
   const [isScanningPaths, setIsScanningPaths] = useState(false);
   const [isCachingArtwork, setIsCachingArtwork] = useState(false);
@@ -178,10 +195,11 @@ export const Settings: React.FC = () => {
   const loadSettings = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [all, tmdbKey, omdbKey, anilistKey, osKey, paths] = await Promise.all([
+      const [all, tmdbKey, omdbKey, tvdbKey, anilistKey, osKey, paths] = await Promise.all([
         invoke<Record<string, string>>("get_all_settings"),
         invoke<string | null>("get_setting", { key: "tmdb_api_key" }),
         invoke<string | null>("get_setting", { key: "omdb_api_key" }),
+        invoke<string | null>("get_setting", { key: "thetvdb_api_key" }),
         invoke<string | null>("get_setting", { key: "anilist_api_key" }),
         invoke<string | null>("get_setting", { key: "opensubtitles_api_key" }),
         invoke<string[]>("get_watched_paths"),
@@ -190,6 +208,7 @@ export const Settings: React.FC = () => {
       setSettings({
         tmdb_api_key: tmdbKey ?? "",
         omdb_api_key: omdbKey ?? "",
+        thetvdb_api_key: tvdbKey ?? "",
         anilist_api_key: anilistKey ?? "",
         opensubtitles_api_key: osKey ?? "",
         hls_quality: all["hls_quality"] ?? "standard",
@@ -220,7 +239,7 @@ export const Settings: React.FC = () => {
     finally { setIsSaving(s => ({ ...s, [key]: false })); }
   };
 
-  const testProvider = async (provider: "tmdb" | "omdb" | "anilist" | "opensubtitles", apiKey: string) => {
+  const testProvider = async (provider: "tmdb" | "omdb" | "thetvdb" | "anilist" | "opensubtitles", apiKey: string) => {
     setApiTest(prev => ({ ...prev, [provider]: "testing" }));
     try {
       const msg = await invoke<string>("test_api_key", { provider, apiKey });
@@ -232,7 +251,7 @@ export const Settings: React.FC = () => {
     }
   };
 
-  const renderTestButton = (provider: "tmdb" | "omdb" | "anilist" | "opensubtitles", apiKey: string, allowEmpty = false) => {
+  const renderTestButton = (provider: "tmdb" | "omdb" | "thetvdb" | "anilist" | "opensubtitles", apiKey: string, allowEmpty = false) => {
     const state = apiTest[provider];
     return (
       <button
@@ -402,6 +421,14 @@ export const Settings: React.FC = () => {
                   onChange={v => { setSettings(s => ({ ...s, omdb_api_key: v })); setApiTest(t => ({ ...t, omdb: "idle" })); }}
                   onSave={() => saveSetting("omdb_api_key", settings.omdb_api_key)} saving={!!isSaving["omdb_api_key"]}
                   extra={renderTestButton("omdb", settings.omdb_api_key)} />
+                <ApiKeyRow label="TheTVDB API Key (v4)" desc="TheTVDB — documentaries, TV series, specials & archival films"
+                  docsUrl="https://thetvdb.com/api-information"
+                  placeholder="Paste TheTVDB v4 Project API Key…"
+                  tooltip="Get a free personal v4 API key from thetvdb.com → Dashboard → API Keys. Used as an automatic metadata & poster fallback when TMDb doesn't cover a documentary or series."
+                  value={settings.thetvdb_api_key}
+                  onChange={v => { setSettings(s => ({ ...s, thetvdb_api_key: v })); setApiTest(t => ({ ...t, thetvdb: "idle" })); }}
+                  onSave={() => saveSetting("thetvdb_api_key", settings.thetvdb_api_key)} saving={!!isSaving["thetvdb_api_key"]}
+                  extra={renderTestButton("thetvdb", settings.thetvdb_api_key)} />
                 <ApiKeyRow label="AniList API Key" desc="Anime metadata, season/episode data, artwork (optional)"
                   docsUrl="https://anilist.co/settings/developer"
                   placeholder="Optional — leave blank for public anime lookups…"
@@ -418,6 +445,8 @@ export const Settings: React.FC = () => {
                   onChange={v => { setSettings(s => ({ ...s, opensubtitles_api_key: v })); setApiTest(t => ({ ...t, opensubtitles: "idle" })); }}
                   onSave={() => saveSetting("opensubtitles_api_key", settings.opensubtitles_api_key)} saving={!!isSaving["opensubtitles_api_key"]}
                   extra={renderTestButton("opensubtitles", settings.opensubtitles_api_key)} />
+
+                <CustomRestDbBuilder />
               </div>
             )}
 
@@ -892,6 +921,262 @@ export const Settings: React.FC = () => {
                     </div>
                   ))}
                 </div>
+                {/* LIBRARY FILTERS EDITOR */}
+                <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center space-x-2">
+                      <Filter size={13} className="text-accent" />
+                      <div>
+                        <p className="text-[11px] font-bold text-gray-200 uppercase tracking-wider">LIBRARY FILTERS &amp; TABS</p>
+                        <p className="text-[10px] text-gray-500">Show, hide, rename, or create custom category filters in the Library bar.</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await saveLibraryFilters(DEFAULT_LIBRARY_FILTERS);
+                        showToast("Library filters reset to defaults", "info");
+                      }}
+                      className="flex items-center space-x-1 text-[10px] font-bold text-gray-400 hover:text-accent border border-gray-800 hover:border-accent/40 rounded px-2 py-1"
+                    >
+                      <RotateCcw size={10} /><span>RESET</span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {libraryFilters.map((f) => (
+                      <div key={f.id} className="flex items-center justify-between bg-gray-900/70 border border-gray-800 rounded px-2.5 py-1.5 text-[10px] gap-2">
+                        <label className="flex items-center space-x-2 cursor-pointer shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={f.enabled}
+                            disabled={f.id === "All"}
+                            onChange={async (e) => {
+                              const next = libraryFilters.map((x) =>
+                                x.id === f.id ? { ...x, enabled: e.target.checked } : x
+                              );
+                              await saveLibraryFilters(next);
+                            }}
+                            className="accent-cyan-400"
+                          />
+                        </label>
+                        <input
+                          type="text"
+                          value={f.label}
+                          disabled={f.id === "All"}
+                          onChange={async (e) => {
+                            const next = libraryFilters.map((x) =>
+                              x.id === f.id ? { ...x, label: e.target.value } : x
+                            );
+                            await saveLibraryFilters(next);
+                          }}
+                          className="bg-transparent text-gray-200 font-bold focus:outline-none focus:text-accent flex-1 min-w-0"
+                        />
+                        <span className="text-[9px] text-gray-500 truncate max-w-[180px]">
+                          {f.kind === "custom"
+                            ? [
+                                f.tags?.length ? `tags:${f.tags.join(",")}` : "",
+                                f.genres?.length ? `genres:${f.genres.join(",")}` : "",
+                                f.maxDurationMin ? `≤${f.maxDurationMin}m` : "",
+                              ].filter(Boolean).join(" · ") || "custom"
+                            : f.kind}
+                        </span>
+                        {!f.builtIn && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await saveLibraryFilters(libraryFilters.filter((x) => x.id !== f.id));
+                              showToast(`Removed filter "${f.label}"`, "info");
+                            }}
+                            className="text-gray-500 hover:text-rose-400 p-0.5"
+                            title="Delete custom filter"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Add Custom Filter */}
+                  <div className="pt-2 border-t border-gray-800/80 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <input
+                      type="text"
+                      placeholder="Filter name (e.g. Short Docs)"
+                      value={newFilterLabel}
+                      onChange={(e) => setNewFilterLabel(e.target.value)}
+                      className="bg-gray-900 border border-gray-800 rounded px-2 py-1.5 text-[10px] text-gray-200 focus:outline-none focus:border-accent"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Tags (comma-sep)"
+                      value={newFilterTags}
+                      onChange={(e) => setNewFilterTags(e.target.value)}
+                      className="bg-gray-900 border border-gray-800 rounded px-2 py-1.5 text-[10px] text-gray-200 focus:outline-none focus:border-accent"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Genres (comma-sep)"
+                      value={newFilterGenres}
+                      onChange={(e) => setNewFilterGenres(e.target.value)}
+                      className="bg-gray-900 border border-gray-800 rounded px-2 py-1.5 text-[10px] text-gray-200 focus:outline-none focus:border-accent"
+                    />
+                    <div className="flex space-x-1">
+                      <input
+                        type="number"
+                        min={0}
+                        placeholder="Max min"
+                        value={newFilterMaxMin}
+                        onChange={(e) => setNewFilterMaxMin(e.target.value)}
+                        className="w-20 bg-gray-900 border border-gray-800 rounded px-2 py-1.5 text-[10px] text-gray-200 focus:outline-none focus:border-accent"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const label = newFilterLabel.trim();
+                          if (!label) {
+                            showToast("Enter a filter name first", "error");
+                            return;
+                          }
+                          const parseList = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
+                          const nextFilter: LibraryFilterConfig = {
+                            id: `custom_${Date.now()}`,
+                            label,
+                            enabled: true,
+                            builtIn: false,
+                            kind: "custom",
+                            tags: parseList(newFilterTags),
+                            genres: parseList(newFilterGenres),
+                            maxDurationMin: newFilterMaxMin ? Number(newFilterMaxMin) : null,
+                          };
+                          await saveLibraryFilters([...libraryFilters, nextFilter]);
+                          setNewFilterLabel("");
+                          setNewFilterTags("");
+                          setNewFilterGenres("");
+                          setNewFilterMaxMin("");
+                          showToast(`Created filter "${label}"`, "success");
+                        }}
+                        className="flex-1 flex items-center justify-center space-x-1 bg-accent/15 hover:bg-accent hover:text-background border border-accent/40 text-accent text-[10px] font-bold px-2 py-1.5 rounded transition-colors"
+                      >
+                        <Plus size={11} /><span>ADD</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* AUTOMATIC MEDIA RENAMING */}
+                <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
+                  <div className="flex items-center space-x-2">
+                    <FileEdit size={13} className="text-accent" />
+                    <div>
+                      <p className="text-[11px] font-bold text-gray-200 uppercase tracking-wider">AUTOMATIC MEDIA RENAMING</p>
+                      <p className="text-[10px] text-gray-500">Standardize filenames on disk &amp; sync co-located `.srt` subtitles using a naming template.</p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { name: "Plex / Jellyfin", tpl: "{Title} ({Year}).{ext}" },
+                      { name: "Broadcast Archive", tpl: "[{Year}] {Title} [{Resolution} {Codec}].{ext}" },
+                      { name: "Clean Dots", tpl: "{Title}.{Year}.{Resolution}.{ext}" },
+                      { name: "Type + Title", tpl: "[{MediaType}] {Title} ({Year}).{ext}" },
+                    ].map((preset) => (
+                      <button
+                        key={preset.name}
+                        type="button"
+                        onClick={() => { setRenameTemplate(preset.tpl); setRenamePreview([]); }}
+                        className={`text-[9px] font-bold px-2.5 py-1 rounded border transition-colors ${
+                          renameTemplate === preset.tpl
+                            ? "bg-accent/15 border-accent/40 text-accent"
+                            : "bg-gray-900 border-gray-800 text-gray-400 hover:text-gray-200"
+                        }`}
+                      >
+                        {preset.name}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex space-x-2">
+                    <input
+                      type="text"
+                      value={renameTemplate}
+                      onChange={(e) => { setRenameTemplate(e.target.value); setRenamePreview([]); }}
+                      placeholder="{Title} ({Year}).{ext}"
+                      className="flex-1 bg-gray-900 border border-gray-800 rounded px-3 py-1.5 text-[11px] font-mono text-gray-200 focus:outline-none focus:border-accent"
+                    />
+                    <button
+                      type="button"
+                      disabled={isPreviewingRename || !renameTemplate.trim()}
+                      onClick={async () => {
+                        setIsPreviewingRename(true);
+                        try {
+                          const list = await invoke<Array<{ file_id: string; old_name: string; new_name: string; status: string }>>(
+                            "preview_auto_rename_media",
+                            { template: renameTemplate }
+                          );
+                          setRenamePreview(list);
+                          const readyCount = list.filter((x) => x.status === "ready").length;
+                          showToast(`Preview ready: ${readyCount} file(s) will be renamed`, "info");
+                        } catch (e) {
+                          showToast(`Preview failed: ${e}`, "error");
+                        } finally {
+                          setIsPreviewingRename(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 border border-gray-700 text-gray-200 text-[10px] font-bold rounded transition-colors disabled:opacity-40"
+                    >
+                      {isPreviewingRename ? "PREVIEWING…" : "PREVIEW"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isApplyingRename || renamePreview.filter((x) => x.status === "ready").length === 0}
+                      onClick={async () => {
+                        setIsApplyingRename(true);
+                        try {
+                          const res = await invoke<{ renamed: number; skipped: number; failed: number }>(
+                            "apply_auto_rename_media",
+                            { template: renameTemplate }
+                          );
+                          showToast(`Renamed ${res.renamed} file(s) (${res.skipped} skipped, ${res.failed} failed)`, "success");
+                          setRenamePreview([]);
+                          await useLibraryStore.getState().fetchItems(true);
+                        } catch (e) {
+                          showToast(`Rename failed: ${e}`, "error");
+                        } finally {
+                          setIsApplyingRename(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 bg-accent/15 hover:bg-accent hover:text-background border border-accent/40 text-accent text-[10px] font-bold rounded transition-colors disabled:opacity-40"
+                    >
+                      {isApplyingRename ? "RENAMING…" : `APPLY (${renamePreview.filter((x) => x.status === "ready").length})`}
+                    </button>
+                  </div>
+
+                  <p className="text-[9px] text-gray-500">
+                    Tokens: <code className="text-gray-400">{"{Title}"}</code> <code className="text-gray-400">{"{Year}"}</code> <code className="text-gray-400">{"{Resolution}"}</code> <code className="text-gray-400">{"{Codec}"}</code> <code className="text-gray-400">{"{MediaType}"}</code> <code className="text-gray-400">{"{ext}"}</code>
+                  </p>
+
+                  {renamePreview.length > 0 && (
+                    <div className="max-h-40 overflow-y-auto bg-gray-950 border border-gray-800 rounded p-2 space-y-1 text-[9.5px] font-mono">
+                      {renamePreview.filter((x) => x.status !== "unchanged").slice(0, 50).map((item) => (
+                        <div key={item.file_id} className="flex items-center justify-between gap-2 border-b border-gray-900 pb-1">
+                          <span className="text-gray-500 truncate flex-1">{item.old_name}</span>
+                          <span className="text-accent shrink-0">→</span>
+                          <span className="text-gray-200 truncate flex-1">{item.new_name}</span>
+                          <span className={`text-[8px] font-bold uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                            item.status === "ready" ? "bg-emerald-500/15 text-emerald-400"
+                              : item.status === "conflict" ? "bg-amber-500/15 text-amber-400"
+                              : "bg-rose-500/15 text-rose-400"
+                          }`}>{item.status}</span>
+                        </div>
+                      ))}
+                      {renamePreview.filter((x) => x.status !== "unchanged").length === 0 && (
+                        <p className="text-emerald-400 text-center py-1">All library files already match this naming template.</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div className="bg-rose-950/20 border border-rose-900/40 rounded-lg p-4 space-y-3">
                   <div className="flex items-start space-x-2">
                     <AlertTriangle size={14} className="text-rose-400 shrink-0 mt-0.5" />
@@ -989,7 +1274,7 @@ export const Settings: React.FC = () => {
                   <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-3">
                     {[["Application","Szklana Skryznka"],["Version",`v${appVersion} (${__GIT_SHA__})`],["Framework","Tauri 2 · Rust · React"],
                       ["Database","SQLite (sqlx)"],["Streaming","FFmpeg HLS + WebKit Playout"],
-                      ["Subtitles","OpenSubtitles.org API"],["Metadata","TMDb · OMDb · AniList"]].map(([label, value]) => (
+                      ["Subtitles","OpenSubtitles.com API"],["Metadata","TMDb · OMDb · TheTVDB · AniList · TVmaze"]].map(([label, value]) => (
                       <div key={label} className="flex items-center justify-between text-[10px]">
                         <span className="text-gray-500 font-bold">{label}</span>
                         <span className="text-gray-300 font-mono">{value}</span>

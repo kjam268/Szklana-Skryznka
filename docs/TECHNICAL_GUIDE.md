@@ -1,6 +1,6 @@
 # Szklana Skryznka — Exhaustive Technical Guide
 
-> **Version:** 0.8.0 · **Architecture:** Tauri 2 (Rust 2021) + React 19 + TypeScript 5.8 + SQLite (`sqlx 0.8`) + FFmpeg  
+> **Version:** 0.9.6 · **Architecture:** Tauri 2 (Rust 2021) + React 19 + TypeScript 5.8 + SQLite (`sqlx 0.8`) + Async Tokio + FFmpeg  
 > **Website:** https://kjam268.github.io/Szklana-Skryznka/ · **User Guide:** [USER_GUIDE.md](USER_GUIDE.md)
 
 ---
@@ -112,18 +112,26 @@ Szklana Skryznka/                          # Repository root
         ├── Cargo.toml                     # Rust dependencies (Tauri 2, sqlx, updater, process)
         ├── tauri.conf.json                # App metadata, bundle config, updater endpoints
         ├── capabilities/default.json      # Permissions for ["main", "tv-client"]
-        ├── migrations/                    # 7 timestamped SQLite migrations
+        ├── migrations/                    # 11 timestamped SQLite migrations (WAL + indexes + sync_offset_ms)
+        ├── assets/
+        │   ├── hls.min.js                 # Locally bundled pinned hls.js (zero external CDN)
+        │   └── player.html                # Offline-capable LAN Web Player UI
         ├── binaries/                      # Bundled FFmpeg sidecar binary
         └── src/
             ├── main.rs                    # Binary entrypoint → szklana_skryznka_lib::run()
             ├── lib.rs                     # Setup, tray, watchers, workers, command handler
-            ├── db.rs                      # SQLite pool init, migrations, 100k movie seed
+            ├── db.rs                      # SQLite pool init (WAL, 64MB cache, 256MB mmap), migrations, seed
             ├── models.rs                  # Serde + sqlx::FromRow structs
-            ├── commands.rs                # 60+ #[tauri::command] handlers + HTTP server
+            ├── commands.rs                # Core IPC handlers (library, schedules, settings, renamer, custom DB tester)
+            ├── transcoder.rs              # Async Tokio FFmpeg HLS transcoder (HW H.264, -accurate_seek, setsid/killpg)
+            ├── hls_server.rs              # Async Tokio TcpListener HTTP/HLS server (port 8098, tokio::io::copy, CSRF/Host guards)
+            ├── subtitles.rs               # SRT→WebVTT shifting, singleflight MKV extraction, confidence-gated Auto-Sync
+            ├── os_icons.rs                # Dynamic native tray, window & macOS Dock/Cmd+Tab theme icons
+            ├── secrets.rs                 # Sensitive API credential storage helpers
             ├── playout.rs                 # Real-time PlayoutState computation
-            ├── scheduler.rs               # ChannelProfile rules & gap-fill generator
-            ├── scanner.rs                 # Filesystem walk, filename parser, APIs, dedup
-            └── media_engine.rs            # FFprobe JSON, EBU R128, frame metrics, VQS
+            ├── scheduler.rs               # ChannelProfile rules & atomic transactional gap-fill generator
+            ├── scanner.rs                 # Single-pass walk, OnceLock regexes, per-type routing, candidate scorer, Custom REST, dedup
+            └── media_engine.rs            # FFprobe JSON + bundled ffmpeg -i fallback, EBU R128, frame metrics, unified VQS
 ```
 
 ---
@@ -163,6 +171,10 @@ Database path:
 | `20260621040000_quality_score_done.sql` | Adds `quality_score_done` flag to `media_files`. |
 | `20260621050000_analysis_jobs.sql` | Creates `analysis_jobs` queue table + status/file indexes. |
 | `20260901000000_suggestion_watchlists.sql` | Creates `suggestion_watchlists` table (`all_movie_id UNIQUE`). |
+| `20261225000000_perf_indexes.sql` | Adds composite schedule & media lookup indexes. |
+| `20261227000000_audit_v4_indexes.sql` | Adds audit v4 query & dedup indexes. |
+| `20261227010000_perf_v1_indexes.sql` | Adds performance v1 covering indexes (`media_files`, `schedule_entries`, `subtitles`, `media_tags`). |
+| `20261227020000_subtitle_sync_offset.sql` | Adds `subtitles.sync_offset_ms` for persisted confidence-gated Auto-Sync & manual offsets. |
 
 Runtime schema extensions in `db.rs` (`add_column_if_missing`):
 - `media_files`: `audio_tracks`, `embedded_subtitles`, `color_space`, `color_transfer`, `color_primaries`, `video_profile`, `video_level`, `audio_sample_rate`, `ebur128_loudness`, `vmaf_score`.
@@ -206,6 +218,11 @@ All commands are registered in `src-tauri/src/lib.rs` and implemented in `src-ta
 | `import_subtitle` | `media_item_id`, `language`, `subtitle_type`, `file_path` | `String` | Inserts external subtitle association. |
 | `select_subtitle_file` | — | `Option<String>` | Native file picker filtered to `.srt`, `.vtt`, `.ass`, `.ssa`. |
 | `search_opensubtitles` | `item_id: String` | `Vec<OpenSubtitlesResult>` | Queries OpenSubtitles v1 API (or returns structured mocks when unconfigured). |
+| `auto_sync_subtitle` | `subtitle_id`, `file_path`, `force_recompute?` | `AutoSyncResult` | Confidence-gated 2-tier Auto-Sync (embedded = `0ms`, cached DB, Tier 1 ref track `z >= 4.5`, Tier 2 FFmpeg `silencedetect` VAD `z >= 4.0`). |
+| `save_subtitle_offset` | `subtitle_id`, `offset_ms` | `()` | Persists manual subtitle sync offset to `subtitles.sync_offset_ms`. |
+| `preview_auto_rename_media` / `apply_auto_rename_media` | `template: String` | Preview list / summary | Dry-run preview and safe same-directory media + co-located `.srt`/`.vtt` renaming. |
+| `test_custom_rest_provider` | `provider`, `sample_query` | Preview JSON | SSRF-guarded HTTPS-only tester for user-defined Custom REST/JSON metadata databases. |
+| `cache_all_remote_artwork` | — | Summary JSON | Downloads all remote posters/backdrops into `<AppData>/posters/` for Offline Mode. |
 | `download_opensubtitles` | `media_item_id`, `file_id`, `language` | `String` | Downloads SRT next to video file and inserts DB record. |
 
 ### Channels, Scheduling & Templates

@@ -249,6 +249,7 @@ pub async fn download_poster_locally(app: &tauri::AppHandle, remote_path: &str) 
         "https://static.tvmaze.com/",
         "https://cdn.myanimelist.net/",
         "https://s4.anilist.co/",
+        "https://artworks.thetvdb.com/",
     ];
     if !allowed_hosts.iter().any(|prefix| url.starts_with(prefix)) {
         return None;
@@ -296,19 +297,33 @@ pub async fn download_poster_locally(app: &tauri::AppHandle, remote_path: &str) 
     None
 }
 
-/// Fetch IMDb and Rotten Tomatoes ratings dynamically from OMDb API
+/// Fetch IMDb and Rotten Tomatoes ratings dynamically from OMDb API (supports exact `imdb_id` cross-link)
 pub async fn fetch_omdb_ratings(
     title: &str,
     year: Option<i32>,
     api_key: &str,
 ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    fetch_omdb_ratings_with_id(title, year, None, api_key).await
+}
+
+pub async fn fetch_omdb_ratings_with_id(
+    title: &str,
+    year: Option<i32>,
+    imdb_id_hint: Option<&str>,
+    api_key: &str,
+) -> Option<(Option<String>, Option<String>, Option<String>)> {
     let client = get_http_client();
-    let mut req = client.get("https://www.omdbapi.com/")
-        .query(&[("apikey", api_key), ("t", title)]);
+    let mut req = if let Some(id) = imdb_id_hint.filter(|s| s.starts_with("tt")) {
+        client.get("https://www.omdbapi.com/").query(&[("apikey", api_key), ("i", id)])
+    } else {
+        client.get("https://www.omdbapi.com/").query(&[("apikey", api_key), ("t", title)])
+    };
         
     let year_str = year.map(|y| y.to_string());
-    if let Some(ref y) = year_str {
-        req = req.query(&[("y", y)]);
+    if imdb_id_hint.is_none() {
+        if let Some(ref y) = year_str {
+            req = req.query(&[("y", y)]);
+        }
     }
 
     if let Ok(res) = req.send().await {
@@ -332,6 +347,403 @@ pub async fn fetch_omdb_ratings(
     None
 }
 
+/// Multi-signal TMDb candidate scorer: ranks candidates by normalized title/original_title overlap,
+/// release year proximity, poster presence, and vote count instead of blindly picking `results[0]`.
+pub(crate) fn score_tmdb_candidate(candidate: &Value, query: &str, target_year: Option<i32>) -> f64 {
+    let norm = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let q_norm = norm(query);
+    let q_tokens: std::collections::HashSet<&str> = q_norm.split_whitespace().collect();
+
+    let mut best_title_score = 0.0_f64;
+    for key in ["title", "name", "original_title", "original_name"] {
+        if let Some(raw) = candidate[key].as_str() {
+            let c_norm = norm(raw);
+            if c_norm.is_empty() {
+                continue;
+            }
+            if c_norm == q_norm {
+                best_title_score = best_title_score.max(60.0);
+            } else {
+                let c_tokens: std::collections::HashSet<&str> = c_norm.split_whitespace().collect();
+                let inter = q_tokens.intersection(&c_tokens).count() as f64;
+                let union = q_tokens.union(&c_tokens).count().max(1) as f64;
+                let jaccard = inter / union;
+                best_title_score = best_title_score.max(jaccard * 50.0);
+            }
+        }
+    }
+
+    let mut year_score = 0.0_f64;
+    if let Some(ty) = target_year {
+        let cand_year = candidate["release_date"]
+            .as_str()
+            .or_else(|| candidate["first_air_date"].as_str())
+            .and_then(|d| d.get(0..4))
+            .and_then(|y| y.parse::<i32>().ok());
+        if let Some(cy) = cand_year {
+            let diff = (cy - ty).abs();
+            year_score = match diff {
+                0 => 40.0,
+                1 => 20.0,
+                2 => 5.0,
+                _ => -15.0,
+            };
+        }
+    }
+
+    let poster_bonus = if candidate["poster_path"].as_str().is_some() { 5.0 } else { 0.0 };
+    let votes = candidate["vote_count"].as_f64().unwrap_or(0.0);
+    let pop_bonus = (votes + 1.0).ln().min(8.0);
+
+    best_title_score + year_score + poster_bonus + pop_bonus
+}
+
+/// Native AniList GraphQL lookup for Anime & Animation (works without an API key; optional Bearer token).
+pub async fn fetch_anilist_metadata(title: &str, api_key: Option<&str>) -> Option<OnlineMetadata> {
+    let q = title.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let query = r#"
+        query ($search: String) {
+            Media(search: $search, type: ANIME) {
+                title { romaji english }
+                description(asHtml: false)
+                averageScore
+                duration
+                genres
+                coverImage { large }
+                bannerImage
+            }
+        }
+    "#;
+    let client = get_http_client();
+    let mut req = client
+        .post("https://graphql.anilist.co")
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .json(&serde_json::json!({ "query": query, "variables": { "search": q } }));
+    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {}", k));
+    }
+    let res = req.send().await.ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let body: Value = res.json().await.ok()?;
+    let m = body.get("data")?.get("Media")?;
+    if m.is_null() {
+        return None;
+    }
+    let raw_desc = m["description"].as_str().unwrap_or("No description available.");
+    // Strip basic HTML tags AniList occasionally leaves in descriptions
+    static RE_HTML: OnceLock<regex::Regex> = OnceLock::new();
+    let re_html = RE_HTML.get_or_init(|| regex::Regex::new(r"<[^>]+>").unwrap());
+    let synopsis = re_html.replace_all(raw_desc, "").trim().to_string();
+    let rating = m["averageScore"].as_f64().map(|s| s / 10.0).unwrap_or(7.5);
+    let runtime = m["duration"].as_i64().filter(|&d| d > 0).map(|d| (d * 60) as i32);
+    let poster_path = m["coverImage"]["large"].as_str().map(|s| s.to_string());
+    let backdrop_path = m["bannerImage"].as_str().map(|s| s.to_string());
+    let genres = m["genres"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+
+    Some(OnlineMetadata {
+        synopsis: if synopsis.is_empty() { "No description available.".to_string() } else { synopsis },
+        rating,
+        poster_path,
+        backdrop_path,
+        directors: Vec::new(),
+        cast: Vec::new(),
+        genres,
+        runtime,
+        rt_score: None,
+        imdb_score: Some(format!("{:.1}", rating)),
+        imdb_id: None,
+    })
+}
+
+/// User-configured Custom REST/JSON metadata database (configured in Settings → API Keys).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomRestProvider {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub media_types: Vec<String>,
+    pub url_template: String,
+    #[serde(default)]
+    pub auth_header_name: String,
+    #[serde(default)]
+    pub auth_header_value: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub results_path: String,
+    #[serde(default)]
+    pub title_path: String,
+    #[serde(default)]
+    pub synopsis_path: String,
+    #[serde(default)]
+    pub poster_path: String,
+    #[serde(default)]
+    pub poster_prefix: String,
+    #[serde(default)]
+    pub rating_path: String,
+}
+
+/// SSRF guard for user-defined REST providers: requires HTTPS and rejects loopback/private hosts.
+pub(crate) fn validate_custom_rest_url(raw_url: &str) -> Result<(), String> {
+    let trimmed = raw_url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("Custom database URL must start with https://".to_string());
+    }
+    let after_scheme = &trimmed["https://".len()..];
+    let host_port = after_scheme.split('/').next().unwrap_or("");
+    let host = host_port
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or(host_port)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host == "::1"
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+        || host.starts_with("0.")
+    {
+        return Err("Custom database URL cannot target localhost or private network addresses".to_string());
+    }
+    if let Some(rest) = host.strip_prefix("172.") {
+        if let Some(second) = rest.split('.').next().and_then(|n| n.parse::<u8>().ok()) {
+            if (16..=31).contains(&second) {
+                return Err("Custom database URL cannot target private 172.16.0.0/12 addresses".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Simple dot-path JSON extractor supporting nested object keys and numeric array indices (e.g. `data.items.0.title`).
+pub(crate) fn extract_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Some(root);
+    }
+    let mut cur = root;
+    for part in trimmed.split('.') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(arr) = cur.as_array() {
+            let idx = p.parse::<usize>().ok()?;
+            cur = arr.get(idx)?;
+        } else {
+            cur = cur.get(p)?;
+        }
+    }
+    Some(cur)
+}
+
+/// Queries a user-defined Custom REST/JSON metadata database and maps the first matching result.
+pub async fn fetch_custom_rest_metadata(
+    provider: &CustomRestProvider,
+    query: &str,
+    year: Option<i32>,
+) -> Result<(String, OnlineMetadata), String> {
+    let year_str = year.map(|y| y.to_string()).unwrap_or_default();
+    let url = provider
+        .url_template
+        .replace("{query}", &urlencode(query.trim()))
+        .replace("{year}", &year_str)
+        .replace("{api_key}", &urlencode(provider.api_key.trim()));
+    validate_custom_rest_url(&url)?;
+
+    let client = get_http_client();
+    let mut req = client.get(&url).header("Accept", "application/json");
+    if !provider.auth_header_name.trim().is_empty() && !provider.auth_header_value.trim().is_empty() {
+        let hdr_val = provider
+            .auth_header_value
+            .replace("{api_key}", provider.api_key.trim());
+        req = req.header(provider.auth_header_name.trim(), hdr_val);
+    }
+
+    let res = req.send().await.map_err(|e| format!("Network error: {}", e.without_url()))?;
+    if !res.status().is_success() {
+        return Err(format!("HTTP {} from {}", res.status().as_u16(), provider.name));
+    }
+    let body: Value = res.json().await.map_err(|e| format!("Invalid JSON response: {}", e))?;
+
+    let container = extract_json_path(&body, &provider.results_path)
+        .ok_or_else(|| format!("Results path '{}' not found in JSON", provider.results_path))?;
+    let first = if let Some(arr) = container.as_array() {
+        arr.first().ok_or_else(|| "No results returned".to_string())?
+    } else {
+        container
+    };
+
+    let matched_title = extract_json_path(first, &provider.title_path)
+        .and_then(|v| v.as_str())
+        .unwrap_or(query)
+        .to_string();
+
+    let synopsis = extract_json_path(first, &provider.synopsis_path)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "No description available.".to_string());
+
+    let poster_path = extract_json_path(first, &provider.poster_path)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            if s.starts_with("http://") || s.starts_with("https://") || provider.poster_prefix.is_empty() {
+                s.to_string()
+            } else {
+                format!("{}{}", provider.poster_prefix.trim_end_matches('/'), s)
+            }
+        });
+
+    let rating = extract_json_path(first, &provider.rating_path)
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())))
+        .unwrap_or(7.0);
+
+    Ok((
+        matched_title,
+        OnlineMetadata {
+            synopsis,
+            rating,
+            poster_path,
+            backdrop_path: None,
+            directors: Vec::new(),
+            cast: Vec::new(),
+            genres: Vec::new(),
+            runtime: None,
+            rt_score: None,
+            imdb_score: Some(format!("{:.1}", rating)),
+            imdb_id: None,
+        },
+    ))
+}
+
+/// Fetch metadata from TheTVDB v4 API (great for documentaries, TV series, and archival films).
+/// Caches the bearer token in-memory per API key for fast repeat queries.
+pub async fn fetch_thetvdb_metadata(
+    title: &str,
+    year: Option<i32>,
+    media_type: &str,
+    api_key: &str,
+) -> Option<OnlineMetadata> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+
+    static TVDB_TOKEN: OnceLock<std::sync::Mutex<Option<(String, String)>>> = OnceLock::new();
+    let token_cache = TVDB_TOKEN.get_or_init(|| std::sync::Mutex::new(None));
+    let client = get_http_client();
+
+    let mut bearer = token_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|(k, tok)| if k == key { Some(tok.clone()) } else { None }));
+
+    if bearer.is_none() {
+        let login_res = client
+            .post("https://api4.thetvdb.com/v4/login")
+            .json(&serde_json::json!({ "apikey": key }))
+            .send()
+            .await
+            .ok()?;
+        if !login_res.status().is_success() {
+            return None;
+        }
+        let login_json: Value = login_res.json().await.ok()?;
+        let tok = login_json["data"]["token"].as_str()?.to_string();
+        if let Ok(mut g) = token_cache.lock() {
+            *g = Some((key.to_string(), tok.clone()));
+        }
+        bearer = Some(tok);
+    }
+
+    let tok = bearer?;
+    let tvdb_type = if media_type == "TVShow" || media_type == "Episode" || media_type == "Anime" {
+        "series"
+    } else {
+        "movie"
+    };
+    let (cleaned_title, extracted_year) = clean_filename(title);
+    let q = if cleaned_title.trim().is_empty() { title.trim() } else { cleaned_title.trim() };
+    let eff_year = year.or(extracted_year);
+
+    let mut url = format!(
+        "https://api4.thetvdb.com/v4/search?query={}&type={}",
+        urlencode(q),
+        tvdb_type
+    );
+    if let Some(y) = eff_year {
+        url.push_str(&format!("&year={}", y));
+    }
+
+    let res = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", tok))
+        .send()
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let parsed: Value = res.json().await.ok()?;
+    let arr = parsed["data"].as_array()?;
+    let first = arr.first()?;
+
+    let synopsis = first["overview"]
+        .as_str()
+        .unwrap_or("No description available.")
+        .to_string();
+    let poster_path = first["image_url"]
+        .as_str()
+        .or_else(|| first["thumbnail"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let genres = first["genres"]
+        .as_array()
+        .map(|g| g.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+
+    Some(OnlineMetadata {
+        synopsis,
+        rating: 7.0,
+        poster_path,
+        backdrop_path: None,
+        directors: Vec::new(),
+        cast: Vec::new(),
+        genres,
+        runtime: None,
+        rt_score: None,
+        imdb_score: None,
+        imdb_id: None,
+    })
+}
+
 /// Fetch metadata from TMDB if API key is present, otherwise fallback to TVmaze, Jikan, or high quality mock data
 pub async fn fetch_online_metadata(
     title: &str,
@@ -342,10 +754,12 @@ pub async fn fetch_online_metadata(
 ) -> OnlineMetadata {
     let mut metadata = fetch_raw_online_metadata(title, year, media_type, api_key).await;
 
-    // Get ratings from OMDB if key is configured
+    // Get ratings from OMDB if key is configured (prefer exact imdb_id cross-link from TMDb to avoid wrong-remake matches)
     if let Some(ref o_key) = omdb_key {
         if !o_key.trim().is_empty() {
-            if let Some((imdb_score, rt_score, imdb_id)) = fetch_omdb_ratings(title, year, o_key).await {
+            if let Some((imdb_score, rt_score, imdb_id)) =
+                fetch_omdb_ratings_with_id(title, year, metadata.imdb_id.as_deref(), o_key).await
+            {
                 if let Some(score) = imdb_score {
                     metadata.imdb_score = Some(score);
                 }
@@ -477,21 +891,16 @@ async fn fetch_raw_online_metadata(
                             if let Ok(parsed) = res.json::<Value>().await {
                                 if let Some(results) = parsed["results"].as_array() {
                                     if !results.is_empty() {
-                                        let chosen = if let Some(ey) = effective_year {
-                                            let ey_str = ey.to_string();
-                                            results
-                                                .iter()
-                                                .find(|r| {
-                                                    r["release_date"]
-                                                        .as_str()
-                                                        .or_else(|| r["first_air_date"].as_str())
-                                                        .map(|d| d.starts_with(&ey_str))
-                                                        .unwrap_or(false)
-                                                })
-                                                .unwrap_or(&results[0])
-                                        } else {
-                                            &results[0]
-                                        };
+                                        // Multi-signal candidate scoring over top 5 results (title similarity + year + poster + votes)
+                                        let chosen = results
+                                            .iter()
+                                            .take(5)
+                                            .max_by(|a, b| {
+                                                let sa = score_tmdb_candidate(a, &q_text, effective_year);
+                                                let sb = score_tmdb_candidate(b, &q_text, effective_year);
+                                                sa.total_cmp(&sb)
+                                            })
+                                            .unwrap_or(&results[0]);
                                         let id = chosen["id"].as_i64().unwrap_or(0);
                                         if id > 0 {
                                             resolved_id = Some((query_type.to_string(), id, Some(chosen.clone())));
@@ -945,55 +1354,55 @@ pub async fn extract_metadata(path: &Path) -> ExtractedFileMetadata {
                             }
                         }
                     }
-    } else {
-        // Fallback: heuristic based on file size and filename tags if ffprobe is completely missing or empty
-        if let Ok(meta) = fs::metadata(path) {
-            let size = meta.len();
-            let name_lower = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
-            
-            // Heuristic resolution
-            if name_lower.contains("4k") || name_lower.contains("2160p") {
-                resolution = "4K".to_string();
-                video_bitrate = Some(35_000_000);
-                video_codec = "hevc".to_string();
-            } else if name_lower.contains("720p") {
-                resolution = "720p".to_string();
-                video_bitrate = Some(4_000_000);
-            } else {
-                resolution = "1080p".to_string();
-                video_bitrate = Some(8_000_000);
-            }
-
-            if name_lower.contains("hevc") || name_lower.contains("h265") || name_lower.contains("x265") {
-                video_codec = "hevc".to_string();
-            }
-            if name_lower.contains("10bit") || name_lower.contains("hdr") {
-                video_codec = format!("{}-10bit", video_codec);
-            }
-
-            // Estimate duration based on size
-            let is_episode = name_lower.contains("s0") || name_lower.contains("s1") || name_lower.contains("e0") || name_lower.contains("e1") || size < 600_000_000;
-            
-            if is_episode {
-                // TV episodes average ~1.5 Mbps (187,500 bytes/sec)
-                let estimated_dur = (size / 187_500) as i32;
-                if estimated_dur > 0 {
-                    duration = estimated_dur;
-                }
-            } else {
-                // Movies average ~2.78 Mbps (347,500 bytes/sec)
-                let estimated_dur = (size / 347_500) as i32;
-                if estimated_dur > 0 {
-                    duration = estimated_dur;
-                }
-            }
-
-            // If we have size and estimated duration, calculate a realistic bitrate
-            if size > 0 && duration > 0 {
-                let bps = (size * 8) / (duration as u64);
-                video_bitrate = Some(bps as i64);
-            }
+    } else if let Ok(univ) = crate::media_engine::probe_universal_media(&path_str).await {
+        // Bundled `ffmpeg -i` fallback when `ffprobe` is not installed — reads exact container duration & streams
+        if univ.container.duration_sec > 0.0 {
+            duration = univ.container.duration_sec.round() as i32;
+        } else {
+            duration = 0;
         }
+        if univ.container.bitrate > 0 {
+            video_bitrate = Some(univ.container.bitrate);
+        }
+        if let Some(v) = univ.video_streams.first() {
+            video_codec = v.codec_name.clone();
+            video_profile = v.profile.clone();
+            video_level = v.level;
+            frame_rate = Some(v.frame_rate);
+            color_space = v.color_space.clone();
+            color_transfer = v.color_transfer.clone();
+            color_primaries = v.color_primaries.clone();
+            resolution = if v.height >= 2000 {
+                "4K".to_string()
+            } else if v.height >= 1000 {
+                "1080p".to_string()
+            } else if v.height >= 680 {
+                "720p".to_string()
+            } else if v.height > 0 {
+                format!("{}p", v.height)
+            } else {
+                "unknown".to_string()
+            };
+        }
+        if let Some(a) = univ.audio_streams.first() {
+            audio_codec = a.codec_name.clone();
+            audio_channels = Some(a.channels as i32);
+            audio_language = Some(a.language.clone());
+            audio_sample_rate = format!("{} Hz", a.sample_rate);
+        }
+        for a in &univ.audio_streams {
+            audio_tracks.push(format!("{} ({})", a.language, a.codec_name));
+        }
+        for s in &univ.subtitle_streams {
+            embedded_subtitles.push(format!("{} ({})", s.language, s.codec_name));
+        }
+    } else {
+        // Neither ffprobe nor bundled ffmpeg could read the file: mark duration = 0 so it surfaces in the "Troubled" tab
+        // instead of inventing a fake bitrate-estimated duration (which caused 10h+ estimates on high-bitrate BluRay episodes).
+        duration = 0;
+        resolution = "unknown".to_string();
+        video_codec = "unknown".to_string();
+        audio_codec = "unknown".to_string();
     }
 
     let audio_tracks_str = if audio_tracks.is_empty() { None } else { Some(audio_tracks.join(", ")) };
@@ -2275,6 +2684,35 @@ mod scanner_tests {
         let (title, year) = clean_filename("Charlie Chaplin City Lights1931 Brrip   Yify");
         assert_eq!(title, "Charlie Chaplin City Lights");
         assert_eq!(year, Some(1931));
+    }
+
+    #[test]
+    fn candidate_scorer_prefers_exact_title_and_year_match() {
+        let exact = serde_json::json!({
+            "title": "City Lights",
+            "release_date": "1931-02-01",
+            "poster_path": "/abc.jpg",
+            "vote_count": 2000
+        });
+        let wrong_remake = serde_json::json!({
+            "title": "City Lights Documentary",
+            "release_date": "2019-05-01",
+            "poster_path": "/xyz.jpg",
+            "vote_count": 50
+        });
+        assert!(score_tmdb_candidate(&exact, "City Lights", Some(1931)) > score_tmdb_candidate(&wrong_remake, "City Lights", Some(1931)));
+    }
+
+    #[test]
+    fn custom_rest_url_guard_and_json_path_work() {
+        assert!(validate_custom_rest_url("https://api.tvmaze.com/search/shows?q=twin").is_ok());
+        assert!(validate_custom_rest_url("http://api.tvmaze.com/search").is_err());
+        assert!(validate_custom_rest_url("https://127.0.0.1:8098/api").is_err());
+        assert!(validate_custom_rest_url("https://192.168.1.5/api").is_err());
+        assert!(validate_custom_rest_url("https://localhost/api").is_err());
+
+        let sample = serde_json::json!({ "data": [{ "show": { "name": "Twin Peaks" } }] });
+        assert_eq!(extract_json_path(&sample, "data.0.show.name").and_then(|v| v.as_str()), Some("Twin Peaks"));
     }
 
     #[cfg(unix)]

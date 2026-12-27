@@ -71,11 +71,12 @@
 
 | Area | Highlights |
 |---|---|
-| **3-Stream Synchronized Broadcast** | 10-bit-safe (`yuv420p`) FFmpeg HLS pipeline (`Low` / `Standard` / `High` / `Passthrough`) with `-readrate 1 -readrate_initial_burst 12 -readrate_catchup 1.5`, `temp_file` atomic manifests, locally bundled `hls.min.js` (100% offline), live multi-language audio switching (`POST` CSRF-protected), embedded MKV + external SRT/VTT subtitles with rich tag rendering (`<i>`, `<b>`, `<u>`, `<font>`) and global **Subtitle Appearance** settings (size, position, color, background), 2-minute movie intro card, and unified auto-hiding overlay across **On Air**, **TV Client**, and **Web/LAN Player**. |
-| **5-Stage Priority Background Engine** | **Stage 0:** Concurrent online metadata backfill → **Stage 1:** Pass 1 `ffprobe` / bundled `ffmpeg` metadata → **Stage 2:** Pass 2 low-resource EBU R128 loudness + 5-keyframe sharpness scoring → **Stage 3 (Idle, Opt-In):** Legacy-codec → 10-bit AV1 (`libsvtav1`) conversion with duration verification & rollback safety → **Stage 4 (Idle):** Automated EN + FR best-subtitle fetcher using OpenSubtitles `moviehash` + weighted scoring with 12h quota backoff. |
-| **Unified 0–100% Quality Scoring (VQS)** | Benchmarked against a 4K 10-bit HDR + lossless surround reference (Video 75% + Audio 25%). **Pass 1** displays a transparent dashed tier-colored badge; **Pass 2** upgrades to a solid 7-tier color-scaled badge with a clean **Video Score / Audio Score** hover tooltip. |
-| **The Grid (7-Day EPG)** | Rolling Monday–Sunday 07:00–07:00 broadcast timeline, strict multi-channel isolation, 15-minute snap increments, smart overlap auto-resolution, conflict side-by-side layout, reusable **Schedule Templates**, slide-out Library drawer. |
-| **Media Library & Watched Folders** | Automatic startup scan + live OS filesystem watcher (`notify`) configurable directly in **Settings → Library & DB**, symlink-safe traversal, automatic TV show season/episode grouping, 10 category tabs + multi-facet filters, bulk actions, **★ AUTO EN / ★ AUTO FR** one-click OpenSubtitles best-match download, custom poster picker. |
+| **3-Stream Synchronized Broadcast** | 10-bit-safe (`yuv420p`) FFmpeg HLS pipeline (`Low` / `Standard` / `High` / `Passthrough`) with hardware H.264 acceleration (`VideoToolbox` / `NVENC` / `QSV` / `MediaFoundation`), `-accurate_seek`, `-readrate 1 -readrate_initial_burst 12 -readrate_catchup 1.5`, `temp_file` atomic manifests, async Tokio HTTP/HLS server (`:8098`), locally bundled `hls.min.js` (100% offline), live multi-language audio switching (`POST` CSRF-protected), embedded MKV + external SRT/VTT subtitles with **Confidence-Gated Auto-Sync** (reference track + audio VAD + persisted SQLite offsets), rich tag rendering (`<i>`, `<b>`, `<u>`, `<font>`), global **Subtitle Appearance** settings, 2-minute movie intro card, and unified auto-hiding overlay across **On Air**, **TV Client**, and **Web/LAN Player**. |
+| **Smart Per-Type Metadata & Custom DBs** | Multi-signal candidate scoring (title/original-title similarity + year + votes), direct **TMDb URL/ID** paste support, automatic per-type database routing (**TMDb**, **TheTVDB v4**, **OMDb** via exact `imdb_id`, **AniList**, **TVmaze**), plus a built-in **Custom REST/JSON Database Builder** with starter presets, tooltips, 60-second tutorial, and live query tester in **Settings → API Keys**. |
+| **5-Stage Priority Background Engine** | **Stage 0:** Concurrent online metadata backfill → **Stage 1:** Pass 1 `ffprobe` / bundled `ffmpeg` exact duration & stream metadata → **Stage 2:** Pass 2 low-resource EBU R128 loudness + 5-keyframe sharpness scoring → **Stage 3 (Idle, Opt-In):** Legacy-codec → 10-bit AV1 (`libsvtav1`) conversion with duration verification & rollback safety → **Stage 4 (Idle):** Automated EN + FR best-subtitle fetcher using OpenSubtitles `moviehash` + weighted scoring with 12h quota backoff. |
+| **Unified 0–100% Quality Scoring (VQS)** | Benchmarked against a 4K 10-bit HDR + lossless surround reference (Video 75% + Audio 25%), synced automatically between card badges and the Metadata Inspector. |
+| **The Grid (7-Day EPG & Rollover)** | Rolling Monday–Sunday 07:00–07:00 broadcast timeline with **multi-day overnight rollover** (programs extending past 06:30/07:00 carry over onto the next day's morning slots with continuation badges), strict multi-channel isolation, 15-minute snap increments, smart overlap auto-resolution, conflict side-by-side layout, reusable **Schedule Templates**, and slide-out Library drawer. |
+| **Media Library, Custom Filters & Renamer** | Automatic startup scan + live OS filesystem watcher (`notify`), **customizable Library tabs & filters** in Settings, auto-hiding red **`Troubled`** tab for 0-duration or broken files, **Automatic Media Renaming** with presets (`Plex / Jellyfin`, `Broadcast Archive`, `Clean Dots`) + dry-run preview + co-located `.srt` syncing, black `"NO POSTER"` fallback, TV show season/episode grouping, bulk actions, and **★ AUTO EN / ★ AUTO FR** subtitle downloads. |
 | **20 Global Cultural Themes & Icons** | Automatic calendar-driven studio palettes with full-bleed background artwork, animated particles, and **full-theme icons** across sidebar, favicon, system tray, Dock & Alt-Tab (active only during the celebration). Random selection on overlapping dates, rich cultural essays + curated movies/series/books/sources in **Settings → About**, and **Hide Seasonal Themes** toggle in **Settings → Appearance**. |
 | **Settings, i18n & Custom Shortcuts** | **English / Français** interface language switcher, interactive **Settings → Shortcuts** key rebinding (with reset to defaults), backend **TEST** buttons for all 4 APIs (TMDb v3/v4, OMDb, AniList, OpenSubtitles), credential tooltips, **Subtitle Appearance** live preview, atomic 4-target database purge, and Git-bound version display (`v0.9.6`). |
 | **Discovery, Analytics & Bulk Editor** | Offline 100k reference movie catalog, Genre Affinity suggestions weighted by play counts, Acquisition Watchlist, **Genre Affinity Heatmap** (7-day × top 15 genres), Duplicate Checksum/Title audit, and AG Grid spreadsheet with live autosave + CSV import/export. |
@@ -187,5 +188,38 @@ See the **[Technical Guide — Auto-Updater & Release Engineering](docs/TECHNICA
 ---
 
 ## License
+
+---
+
+## Metadata & Subtitle Databases
+
+Szklana Skryznka integrates with the following community and open media databases (all optional — works 100% offline once your library & artwork are cached):
+
+<p align="center">
+  <a href="https://www.themoviedb.org/"><img src="https://www.themoviedb.org/assets/2/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg" alt="TMDb" height="28" /></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://thetvdb.com/"><img src="https://thetvdb.com/images/logo.svg" alt="TheTVDB" height="28" /></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://www.omdbapi.com/"><img src="https://img.shields.io/badge/OMDb-IMDb_%26_Rotten_Tomatoes-F5C518?style=for-the-badge&logo=imdb&logoColor=black" alt="OMDb" height="28" /></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://anilist.co/"><img src="https://img.shields.io/badge/AniList-Anime_Metadata-02A9FF?style=for-the-badge&logo=anilist&logoColor=white" alt="AniList" height="28" /></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://www.tvmaze.com/"><img src="https://img.shields.io/badge/TVmaze-TV_Series-3C948B?style=for-the-badge" alt="TVmaze" height="28" /></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://www.opensubtitles.com/"><img src="https://img.shields.io/badge/OpenSubtitles-Multi--Language_Subtitles-111827?style=for-the-badge" alt="OpenSubtitles" height="28" /></a>
+</p>
+
+| Database | Role in Szklana Skryznka | API Key |
+| :--- | :--- | :--- |
+| **[TMDb](https://www.themoviedb.org/)** | Primary movies, documentaries & TV metadata, posters, backdrops, cast & directors | Free v3/v4 key |
+| **[TheTVDB](https://thetvdb.com/)** | TV series, docuseries, specials & archival film fallback (v4 API) | Free v4 key |
+| **[OMDb](https://www.omdbapi.com/)** | IMDb ratings, Rotten Tomatoes Tomatometer scores & IMDb IDs | Free key |
+| **[AniList](https://anilist.co/)** | Anime metadata, seasons & artwork | Optional (public) |
+| **[TVmaze](https://www.tvmaze.com/)** | Zero-key fallback for TV shows & episodes | Not required |
+| **[OpenSubtitles.com](https://www.opensubtitles.com/)** | MovieHash-ranked multi-language subtitle search & auto-download | Free Consumer key |
+
+<sub>*This product uses the TMDb API and TheTVDB API but is not endorsed or certified by TMDb or TheTVDB.*</sub>
+
+---
 
 MIT © 2026 — See [LICENSE](LICENSE) for full details.

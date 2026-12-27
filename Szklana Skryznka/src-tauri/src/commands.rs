@@ -869,12 +869,15 @@ pub async fn create_schedule(
         .map_err(|e| e.to_string())?
         .with_timezone(&Utc);
 
-    // Fetch media item runtime
-    let runtime: i32 = sqlx::query_scalar("SELECT runtime FROM media_items WHERE id = $1")
-        .bind(&media_item_id)
-        .fetch_one(&*pool)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Fetch authoritative duration: prefer physical probed media_files.duration over approximate media_items.runtime
+    let runtime: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF((SELECT MAX(duration) FROM media_files WHERE media_item_id = $1), 0), runtime, 0) \
+         FROM media_items WHERE id = $1"
+    )
+    .bind(&media_item_id)
+    .fetch_one(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
 
     let end_time = start_time + Duration::seconds(runtime as i64);
 
@@ -1538,6 +1541,25 @@ pub async fn test_api_key(provider: String, api_key: String) -> Result<String, S
                 Ok("AniList public API reachable (no key required)".to_string())
             }
         }
+        "thetvdb" => {
+            if key.is_empty() {
+                return Err("TheTVDB API key is empty".to_string());
+            }
+            let res = client
+                .post("https://api4.thetvdb.com/v4/login")
+                .header("Accept", "application/json")
+                .json(&serde_json::json!({ "apikey": key }))
+                .send()
+                .await
+                .map_err(|e| format!("Network error: {}", e.without_url()))?;
+            let status = res.status();
+            let body: serde_json::Value = res.json().await.unwrap_or_default();
+            if status.is_success() && body["data"]["token"].as_str().is_some() {
+                Ok("TheTVDB v4 API key valid".to_string())
+            } else {
+                Err(format!("TheTVDB rejected key (HTTP {})", status.as_u16()))
+            }
+        }
         "opensubtitles" => {
             if key.is_empty() {
                 return Err("OpenSubtitles API key is empty".to_string());
@@ -1736,17 +1758,89 @@ pub async fn refresh_item_metadata(app: tauri::AppHandle, pool: DbState<'_>, ite
     .await
     .map_err(|e| format!("Failed to find media item: {}", e))?;
 
-    // 2. Fetch TMDb and OMDb API Keys (OS Keychain with SQLite fallback)
+    // 2. Fetch TMDb, OMDb, TheTVDB, and AniList API Keys
     let api_key = crate::secrets::get_secret(&pool, "tmdb_api_key").await;
     let omdb_key = crate::secrets::get_secret(&pool, "omdb_api_key").await;
+    let tvdb_key = crate::secrets::get_secret(&pool, "thetvdb_api_key").await;
+    let anilist_key = crate::secrets::get_secret(&pool, "anilist_api_key").await;
 
-    // 3. Fetch online metadata
+    // 3. Per-Type Optimal Metadata Routing
     let query_title = match &search_override {
         Some(over) if !over.trim().is_empty() => over.trim().to_string(),
         _ => item.title.clone(),
     };
     let query_year = if search_override.is_some() { None } else { item.year };
-    let mut online = crate::scanner::fetch_online_metadata(&query_title, query_year, &item.media_type, api_key.clone(), omdb_key.clone()).await;
+
+    // 3a. For Anime, try native AniList GraphQL first (richest anime metadata & artwork)
+    let mut online = if item.media_type == "Anime" {
+        if let Some(ani) = crate::scanner::fetch_anilist_metadata(&query_title, anilist_key.as_deref()).await {
+            ani
+        } else {
+            crate::scanner::fetch_online_metadata(&query_title, query_year, &item.media_type, api_key.clone(), omdb_key.clone()).await
+        }
+    } else {
+        crate::scanner::fetch_online_metadata(&query_title, query_year, &item.media_type, api_key.clone(), omdb_key.clone()).await
+    };
+
+    // 3b. For Documentaries missed by TMDb movie search, also check TMDb TV (BBC/Arte/PBS specials & docuseries)
+    if online.poster_path.is_none() && item.media_type == "Documentary" {
+        let tv_doc = crate::scanner::fetch_online_metadata(&query_title, query_year, "TVShow", api_key.clone(), omdb_key.clone()).await;
+        if tv_doc.poster_path.is_some() {
+            online = tv_doc;
+        }
+    }
+
+    // 3c. Fallback to TheTVDB v4 when configured and still missing poster (ideal for documentaries & TV series)
+    if online.poster_path.is_none() {
+        if let Some(ref tk) = tvdb_key {
+            if let Some(tvdb_meta) = crate::scanner::fetch_thetvdb_metadata(&query_title, query_year, &item.media_type, tk).await {
+                if online.poster_path.is_none() {
+                    online.poster_path = tvdb_meta.poster_path;
+                }
+                if online.synopsis.is_empty() || online.synopsis == "No description available." {
+                    online.synopsis = tvdb_meta.synopsis;
+                }
+                if online.genres.is_empty() {
+                    online.genres = tvdb_meta.genres;
+                }
+            }
+        }
+    }
+
+    // 3d. Fallback to user-configured Custom REST/JSON Databases (from Settings → API Keys)
+    if online.poster_path.is_none() {
+        let custom_raw: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM settings WHERE key = 'custom_metadata_providers'"
+        )
+        .fetch_optional(&*pool)
+        .await
+        .unwrap_or(None);
+        if let Some(raw_json) = custom_raw {
+            if let Ok(providers) = serde_json::from_str::<Vec<crate::scanner::CustomRestProvider>>(&raw_json) {
+                for p in providers.into_iter().filter(|p| p.enabled) {
+                    let type_ok = p.media_types.is_empty()
+                        || p.media_types.iter().any(|mt| mt.eq_ignore_ascii_case("All") || mt.eq_ignore_ascii_case(&item.media_type));
+                    if !type_ok {
+                        continue;
+                    }
+                    if let Ok((_matched_title, custom_meta)) = crate::scanner::fetch_custom_rest_metadata(&p, &query_title, query_year).await {
+                        if custom_meta.poster_path.is_some() || (!custom_meta.synopsis.is_empty() && custom_meta.synopsis != "No description available.") {
+                            if online.poster_path.is_none() {
+                                online.poster_path = custom_meta.poster_path;
+                            }
+                            if online.synopsis.is_empty() || online.synopsis == "No description available." {
+                                online.synopsis = custom_meta.synopsis;
+                            }
+                            if online.rating <= 0.0 {
+                                online.rating = custom_meta.rating;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Fallback logic from scanner
     if online.poster_path.is_none() && item.media_type == "Movie" {
@@ -1784,7 +1878,23 @@ pub async fn refresh_item_metadata(app: tauri::AppHandle, pool: DbState<'_>, ite
 
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
-    if let Some(online_rt) = online.runtime {
+    // Preserve authoritative physical file duration from media_files; only fall back to online.runtime if file duration is 0
+    let probed_duration: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(duration), 0) FROM media_files WHERE media_item_id = $1"
+    )
+    .bind(&item_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .unwrap_or(None)
+    .unwrap_or(0);
+
+    let effective_runtime = if probed_duration > 0 {
+        Some(probed_duration)
+    } else {
+        online.runtime.filter(|&rt| rt > 0)
+    };
+
+    if let Some(rt_val) = effective_runtime {
         sqlx::query(
             "UPDATE media_items SET original_title = $1, synopsis = $2, rating = $3, poster_path = $4, backdrop_path = $5, runtime = $6, updated_at = $7, rt_score = $8, imdb_score = $9 \
              WHERE id = $10"
@@ -1794,7 +1904,7 @@ pub async fn refresh_item_metadata(app: tauri::AppHandle, pool: DbState<'_>, ite
         .bind(online.rating)
         .bind(&final_poster)
         .bind(&online.backdrop_path)
-        .bind(online_rt)
+        .bind(rt_val)
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(&online.rt_score)
         .bind(&online.imdb_score)
@@ -3064,6 +3174,243 @@ pub async fn cache_all_remote_artwork(
         "cached_posters": cached_posters,
         "cached_backdrops": cached_backdrops,
         "failed": failed
+    }))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RenamePreviewItem {
+    pub file_id: String,
+    pub old_path: String,
+    pub new_path: String,
+    pub old_name: String,
+    pub new_name: String,
+    pub status: String, // "ready" | "unchanged" | "conflict" | "missing"
+}
+
+fn sanitize_filename_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            _ if c.is_control() => ' ',
+            _ => c,
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_media_filename(
+    template: &str,
+    title: &str,
+    year: Option<i32>,
+    resolution: &str,
+    codec: &str,
+    media_type: &str,
+    ext: &str,
+) -> String {
+    let safe_title = sanitize_filename_segment(title);
+    let year_str = year.map(|y| y.to_string()).unwrap_or_default();
+    let res_norm = if resolution.contains("2160") || resolution.eq_ignore_ascii_case("4K") {
+        "4K"
+    } else if resolution.contains("1080") {
+        "1080p"
+    } else if resolution.contains("720") {
+        "720p"
+    } else if !resolution.trim().is_empty() {
+        resolution.trim()
+    } else {
+        ""
+    };
+    let codec_norm = {
+        let lc = codec.to_lowercase();
+        if lc.contains("hevc") || lc.contains("265") { "HEVC" }
+        else if lc.contains("av1") { "AV1" }
+        else if lc.contains("264") || lc.contains("avc") { "H264" }
+        else if lc.contains("vp9") { "VP9" }
+        else { codec.trim() }
+    };
+
+    let mut out = template.to_string();
+    out = out.replace("{Title}", &safe_title);
+    out = out.replace("{Year}", &year_str);
+    out = out.replace("{Resolution}", res_norm);
+    out = out.replace("{Codec}", codec_norm);
+    out = out.replace("{MediaType}", &sanitize_filename_segment(media_type));
+    out = out.replace("{ext}", ext);
+
+    for empty in ["()", "[]", "( )", "[ ]", "[] ", "() "] {
+        out = out.replace(empty, "");
+    }
+    let out = sanitize_filename_segment(&out);
+    let out = out.replace(" .", ".").replace("..", ".");
+    let trimmed = out.trim().trim_end_matches('.').to_string();
+    if ext.is_empty() || trimmed.to_lowercase().ends_with(&format!(".{}", ext.to_lowercase())) {
+        trimmed
+    } else {
+        format!("{}.{}", trimmed, ext)
+    }
+}
+
+#[tauri::command]
+pub async fn preview_auto_rename_media(
+    window: tauri::WebviewWindow,
+    pool: DbState<'_>,
+    template: String,
+) -> Result<Vec<RenamePreviewItem>, String> {
+    require_main_window(&window)?;
+    let tpl = template.trim();
+    if tpl.is_empty() {
+        return Err("Naming template cannot be empty".to_string());
+    }
+
+    let rows = sqlx::query(
+        "SELECT mf.id, mf.file_path, mf.resolution, mf.video_codec, mi.title, mi.year, mi.media_type \
+         FROM media_files mf JOIN media_items mi ON mi.id = mf.media_item_id \
+         ORDER BY mi.title ASC"
+    )
+    .fetch_all(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut planned_targets = std::collections::HashSet::new();
+    let mut items = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        let file_id: String = row.get("id");
+        let old_path: String = row.get("file_path");
+        let resolution: String = row.try_get::<String, _>("resolution").unwrap_or_default();
+        let codec: String = row.try_get::<String, _>("video_codec").unwrap_or_default();
+        let title: String = row.get("title");
+        let year: Option<i32> = row.get("year");
+        let media_type: String = row.get("media_type");
+
+        let p = std::path::Path::new(&old_path);
+        let old_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+        let new_name = format_media_filename(tpl, &title, year, &resolution, &codec, &media_type, &ext);
+        let new_path_buf = p.parent().map(|dir| dir.join(&new_name)).unwrap_or_else(|| std::path::PathBuf::from(&new_name));
+        let new_path = new_path_buf.to_string_lossy().to_string();
+
+        let status = if !p.exists() {
+            "missing".to_string()
+        } else if old_name == new_name {
+            "unchanged".to_string()
+        } else if new_path_buf.exists() || !planned_targets.insert(new_path.clone()) {
+            "conflict".to_string()
+        } else {
+            "ready".to_string()
+        };
+
+        items.push(RenamePreviewItem {
+            file_id,
+            old_path,
+            new_path,
+            old_name,
+            new_name,
+            status,
+        });
+    }
+
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn apply_auto_rename_media(
+    window: tauri::WebviewWindow,
+    pool: DbState<'_>,
+    template: String,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let preview = preview_auto_rename_media(window, pool.clone(), template).await?;
+
+    let mut renamed = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+
+    for item in preview {
+        if item.status != "ready" {
+            skipped += 1;
+            continue;
+        }
+        let old_p = std::path::Path::new(&item.old_path);
+        let new_p = std::path::Path::new(&item.new_path);
+
+        if std::fs::rename(old_p, new_p).is_err() {
+            failed += 1;
+            continue;
+        }
+
+        if sqlx::query("UPDATE media_files SET file_path = $1 WHERE id = $2")
+            .bind(&item.new_path)
+            .bind(&item.file_id)
+            .execute(&*pool)
+            .await
+            .is_err()
+        {
+            let _ = std::fs::rename(new_p, old_p);
+            failed += 1;
+            continue;
+        }
+
+        // Rename co-located external subtitles sharing the old file stem and update subtitles.file_path
+        if let (Some(parent), Some(old_stem), Some(new_stem)) = (
+            old_p.parent(),
+            old_p.file_stem().and_then(|s| s.to_str()),
+            new_p.file_stem().and_then(|s| s.to_str()),
+        ) {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let sp = entry.path();
+                    if !sp.is_file() {
+                        continue;
+                    }
+                    let ext = sp.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                    if !matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa") {
+                        continue;
+                    }
+                    let fname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if let Some(rest) = fname.strip_prefix(old_stem) {
+                        let new_sub_path = parent.join(format!("{}{}", new_stem, rest));
+                        if !new_sub_path.exists() && std::fs::rename(&sp, &new_sub_path).is_ok() {
+                            let old_sub_str = sp.to_string_lossy().to_string();
+                            let new_sub_str = new_sub_path.to_string_lossy().to_string();
+                            let _ = sqlx::query("UPDATE subtitles SET file_path = $1 WHERE file_path = $2")
+                                .bind(&new_sub_str)
+                                .bind(&old_sub_str)
+                                .execute(&*pool)
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        renamed += 1;
+    }
+
+    Ok(serde_json::json!({
+        "renamed": renamed,
+        "skipped": skipped,
+        "failed": failed
+    }))
+}
+
+/// Tests a user-configured Custom REST/JSON metadata database against a sample title
+/// and returns the mapped preview (title, synopsis, poster, rating) for immediate verification in Settings.
+#[tauri::command]
+pub async fn test_custom_rest_provider(
+    window: tauri::WebviewWindow,
+    provider: crate::scanner::CustomRestProvider,
+    sample_query: String,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let q = if sample_query.trim().is_empty() { "City Lights" } else { sample_query.trim() };
+    let (matched_title, meta) = crate::scanner::fetch_custom_rest_metadata(&provider, q, None).await?;
+    Ok(serde_json::json!({
+        "title": matched_title,
+        "synopsis": meta.synopsis,
+        "poster_path": meta.poster_path,
+        "rating": meta.rating,
     }))
 }
 

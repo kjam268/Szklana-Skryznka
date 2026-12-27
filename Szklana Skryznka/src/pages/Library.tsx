@@ -5,6 +5,12 @@ import { useLibraryStore, MediaItemDetails, MediaFile, useNotificationStore, use
 import { Search, Film, Star, CheckCircle, XCircle, Upload, Trash2, FolderOpen, RefreshCw, Crown, ArrowUp, ArrowDown, SlidersHorizontal, CheckSquare, Square, Zap, X, ChevronDown, ChevronUp } from "lucide-react";
 import { useKeyboardShortcut } from "../hooks/useKeyboardShortcuts";
 import { useKeyBindings } from "../utils/keybindings";
+import {
+  useLibraryFilters,
+  matchesLibraryFilter,
+  isTroubledItem,
+  TROUBLED_TAB_ID,
+} from "../utils/libraryFilters";
 
 export const Library: React.FC = () => {
   const { 
@@ -14,6 +20,7 @@ export const Library: React.FC = () => {
   const showToast = useNotificationStore((state) => state.showToast);
   const activeProgress = useAnalysisStore((state) => state.activeProgress);
   const keyBindings = useKeyBindings();
+  const libraryFilters = useLibraryFilters();
 
   const [selectedItem, setSelectedItem] = useState<MediaItemDetails | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -672,6 +679,15 @@ export const Library: React.FC = () => {
   // Defer search input so typing stays responsive even across 15,000+ items
   const deferredSearchQuery = useDeferredValue(searchQuery);
 
+  const troubledCount = useMemo(() => items.filter(isTroubledItem).length, [items]);
+
+  // If the user was viewing "Troubled" and all troubled items are fixed/removed, auto-switch back to "All"
+  useEffect(() => {
+    if (selectedTab === TROUBLED_TAB_ID && troubledCount === 0) {
+      setSelectedTab("All");
+    }
+  }, [selectedTab, troubledCount]);
+
   // Filter items based on search query, tab filter, AND advanced filter panel (memoized)
   const filteredItems = useMemo(() => {
     const q = deferredSearchQuery.toLowerCase();
@@ -683,17 +699,9 @@ export const Library: React.FC = () => {
 
       if (!titleMatch) return false;
 
-      let tagMatch = false;
-      if (selectedTab === "All") {
-        tagMatch = true;
-      } else if (selectedTab === "Not Found") {
-        const poster = details.item.poster_path;
-        const hasPoster = Boolean(poster && poster.trim().length > 0);
-        tagMatch = !hasPoster;
-      } else {
-        tagMatch = details.tags.includes(selectedTab);
+      if (!matchesLibraryFilter(details, selectedTab, libraryFilters)) {
+        return false;
       }
-      if (!tagMatch) return false;
 
       // Advanced filters
       if (filterGenres.size > 0) {
@@ -737,6 +745,7 @@ export const Library: React.FC = () => {
     items,
     deferredSearchQuery,
     selectedTab,
+    libraryFilters,
     filterGenres,
     filterMinYear,
     filterMaxYear,
@@ -885,7 +894,14 @@ export const Library: React.FC = () => {
     });
   }, [filteredItems, sortBy, sortDirection]);
 
-  const libraryTabs = ["All", "Movie", "TV show", "Documentary", "Animation", "Shorts", "Favorites", "Kids", "Classic", "Not Found"];
+  const visibleLibraryTabs = useMemo(() => {
+    const enabled = libraryFilters.filter((f) => f.enabled);
+    const tabs = enabled.map((f) => ({ id: f.id, label: f.label }));
+    if (troubledCount > 0) {
+      tabs.push({ id: TROUBLED_TAB_ID, label: `Troubled (${troubledCount})` });
+    }
+    return tabs;
+  }, [libraryFilters, troubledCount]);
 
   const getPosterUrl = (path?: string) => {
     if (!path) return "";
@@ -896,7 +912,7 @@ export const Library: React.FC = () => {
   };
 
   const getFallbackPosterUrl = (_itemId: string) => {
-    return "/no_poster42.png";
+    return "/no_poster_black.svg";
   };
 
   return (
@@ -1167,18 +1183,23 @@ export const Library: React.FC = () => {
             </div>
           )}
           <div className="flex space-x-1.5 overflow-x-auto w-full scrollbar-none">
-              {libraryTabs.map((tab) => {
-                const isNotFound = tab === "Not Found";
+              {visibleLibraryTabs.map((tab) => {
+                const isNotFound = tab.id === "Not Found";
+                const isTroubled = tab.id === TROUBLED_TAB_ID;
                 let btnStyle = "";
                 
-                if (selectedTab === tab) {
-                  if (isNotFound) {
+                if (selectedTab === tab.id) {
+                  if (isTroubled) {
+                    btnStyle = "bg-red-500/25 text-red-400 border border-red-500/60 font-bold shadow-[0_0_12px_rgba(239,68,68,0.28)]";
+                  } else if (isNotFound) {
                     btnStyle = "bg-amber-500/15 text-amber-500 border border-amber-500/30 font-bold shadow-[0_0_10px_rgba(245,158,11,0.15)]";
                   } else {
                     btnStyle = "bg-accent/15 text-accent border border-accent/30 font-bold";
                   }
                 } else {
-                  if (isNotFound) {
+                  if (isTroubled) {
+                    btnStyle = "bg-red-950/20 border border-red-500/40 text-red-400/90 hover:text-red-300 hover:bg-red-950/40";
+                  } else if (isNotFound) {
                     btnStyle = "bg-amber-950/5 border border-amber-950/20 text-amber-500/60 hover:text-amber-400 hover:bg-amber-950/15";
                   } else {
                     btnStyle = "bg-panel border border-gray-800 text-gray-400 hover:text-gray-200";
@@ -1187,15 +1208,15 @@ export const Library: React.FC = () => {
 
                 return (
                   <button
-                    key={tab}
+                    key={tab.id}
                     onClick={() => {
-                      setSelectedTab(tab);
+                      setSelectedTab(tab.id);
                       setSelectedShow(null);
                       setSelectedSeason(null);
                     }}
                     className={`text-xs px-3 py-2 rounded-lg font-mono transition-all whitespace-nowrap ${btnStyle}`}
                   >
-                    {tab.toUpperCase()}
+                    {tab.label.toUpperCase()}
                   </button>
                 );
               })}

@@ -1000,13 +1000,15 @@ pub fn run() {
                                     .unwrap_or(None);
 
                                     if let Some(item_id) = item_id {
-                                        let _ = sqlx::query(
-                                            "UPDATE media_items SET runtime = $1 WHERE id = $2 AND (runtime = 0 OR runtime IS NULL)"
-                                        )
-                                        .bind(meta.duration)
-                                        .bind(&item_id)
-                                        .execute(&worker_pool)
-                                        .await;
+                                        if meta.duration > 0 {
+                                            let _ = sqlx::query(
+                                                "UPDATE media_items SET runtime = $1 WHERE id = $2"
+                                            )
+                                            .bind(meta.duration)
+                                            .bind(&item_id)
+                                            .execute(&worker_pool)
+                                            .await;
+                                        }
 
                                         let _ = scanner::check_and_clean_tags(&worker_pool, &item_id).await;
                                     }
@@ -1504,7 +1506,12 @@ pub fn run() {
             // Seasonal Theme Native Icons (Tray + Alt-Tab + macOS Dock/Cmd+Tab)
             os_icons::set_app_theme_icon,
             // Offline / Air-Gapped Mode artwork cacher
-            commands::cache_all_remote_artwork
+            commands::cache_all_remote_artwork,
+            // Automatic Media Renaming (preview + apply)
+            commands::preview_auto_rename_media,
+            commands::apply_auto_rename_media,
+            // Custom REST/JSON Metadata Database tester
+            commands::test_custom_rest_provider
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

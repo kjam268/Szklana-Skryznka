@@ -237,7 +237,7 @@ export const TvClient: React.FC = () => {
     return convertFileSrc(path);
   };
 
-  const getFallbackPosterUrl = (_itemId: string) => "/no_poster42.png";
+  const getFallbackPosterUrl = (_itemId: string) => "/no_poster_black.svg";
 
   // Helper: build human-readable label for an audio stream
   const buildAudioLabel = (track: AudioStreamInfo): string => {
