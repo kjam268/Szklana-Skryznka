@@ -15,20 +15,56 @@ pub fn find_ffprobe() -> &'static str {
 }
 
 pub fn find_ffmpeg() -> &'static str {
-    let alt_paths = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", "ffmpeg"];
-    for p in alt_paths {
-        if (std::path::Path::new(p).exists() || p == "ffmpeg")
-            && std::process::Command::new(p)
-                .arg("-version")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok()
-        {
-            return p;
-        }
-    }
-    "ffmpeg"
+    static RESOLVED_FFMPEG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RESOLVED_FFMPEG
+        .get_or_init(|| {
+            let bundled_name = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                "binaries/ffmpeg-aarch64-apple-darwin"
+            } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+                "binaries/ffmpeg-x86_64-apple-darwin"
+            } else if cfg!(target_os = "windows") {
+                "binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
+            } else {
+                "binaries/ffmpeg"
+            };
+
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                // Production macOS .app: Contents/MacOS/app -> Contents/Resources/binaries/ffmpeg-*
+                if let Some(macos_dir) = exe.parent() {
+                    candidates.push(macos_dir.join(bundled_name));
+                    if let Some(contents_dir) = macos_dir.parent() {
+                        candidates.push(contents_dir.join("Resources").join(bundled_name));
+                    }
+                    // Dev build: src-tauri/target/debug/app -> src-tauri/binaries/ffmpeg-*
+                    if let Some(src_tauri) = macos_dir.parent().and_then(|p| p.parent()) {
+                        candidates.push(src_tauri.join(bundled_name));
+                    }
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join(bundled_name));
+                candidates.push(cwd.join("src-tauri").join(bundled_name));
+            }
+            for sys in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"] {
+                candidates.push(std::path::PathBuf::from(sys));
+            }
+
+            for c in candidates {
+                if c.exists()
+                    && std::process::Command::new(&c)
+                        .arg("-version")
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok()
+                {
+                    return c.to_string_lossy().to_string();
+                }
+            }
+            "ffmpeg".to_string()
+        })
+        .as_str()
 }
 
 /// Apply low OS scheduling priority to background FFmpeg processes so foreground apps
@@ -648,8 +684,165 @@ pub async fn extract_thumbnail_frame(file_path: &str, timestamp_sec: f64) -> Res
     Ok(out_file.to_string_lossy().to_string())
 }
 
+/// Lightweight stream prober using bundled `ffmpeg -i` stderr when `ffprobe` is not
+/// installed on the system. Reliably discovers video, audio, and embedded MKV/MP4 subtitle streams.
+async fn probe_universal_via_ffmpeg(file_path: &str) -> Result<UniversalMediaInfo, String> {
+    let exe = find_ffmpeg();
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.kill_on_drop(true);
+    cmd.args(["-hide_banner", "-nostdin", "-i", file_path]);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| "ffmpeg probe timed out".to_string())?
+        .map_err(|e| format!("Failed to execute bundled ffmpeg ({}): {}", exe, e))?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut duration_sec = 0.0_f64;
+    let mut bitrate = 0_i64;
+    let mut video_streams = Vec::new();
+    let mut audio_streams = Vec::new();
+    let mut subtitle_streams = Vec::new();
+    let mut sub_idx: usize = 0;
+
+    let dur_re = regex::Regex::new(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)").ok();
+    let br_re = regex::Regex::new(r"bitrate:\s*(\d+)\s*kb/s").ok();
+    let stream_re = regex::Regex::new(
+        r"Stream #0:(\d+)(?:\(([^)]+)\))?(?:\[[^\]]+\])?:\s*(Video|Audio|Subtitle):\s*([a-zA-Z0-9_]+)(.*)"
+    ).ok();
+    let dim_re = regex::Regex::new(r"\b(\d{3,4})x(\d{3,4})\b").ok();
+    let hz_re = regex::Regex::new(r"(\d+)\s*Hz").ok();
+
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some(ref re) = dur_re {
+            if let Some(cap) = re.captures(trimmed) {
+                let h: f64 = cap[1].parse().unwrap_or(0.0);
+                let m: f64 = cap[2].parse().unwrap_or(0.0);
+                let s: f64 = cap[3].parse().unwrap_or(0.0);
+                duration_sec = h * 3600.0 + m * 60.0 + s;
+            }
+        }
+        if let Some(ref re) = br_re {
+            if let Some(cap) = re.captures(trimmed) {
+                bitrate = cap[1].parse::<i64>().unwrap_or(0) * 1000;
+            }
+        }
+        if let Some(ref re) = stream_re {
+            if let Some(cap) = re.captures(trimmed) {
+                let abs_idx: usize = cap[1].parse().unwrap_or(0);
+                let lang = cap.get(2).map(|m| m.as_str().to_lowercase()).unwrap_or_else(|| "und".to_string());
+                let kind = &cap[3];
+                let codec = cap[4].to_lowercase();
+                let rest = cap.get(5).map(|m| m.as_str()).unwrap_or("");
+                let is_default = rest.contains("(default)");
+                let is_forced = rest.contains("(forced)");
+
+                match kind {
+                    "Video" => {
+                        let (w, h) = dim_re
+                            .as_ref()
+                            .and_then(|r| r.captures(rest))
+                            .map(|c| (c[1].parse().unwrap_or(1920), c[2].parse().unwrap_or(1080)))
+                            .unwrap_or((1920, 1080));
+                        video_streams.push(VideoStreamInfo {
+                            index: abs_idx,
+                            codec_name: codec.clone(),
+                            codec_long_name: codec,
+                            profile: "unknown".to_string(),
+                            level: 0,
+                            width: w,
+                            height: h,
+                            bit_depth: if rest.contains("10le") { 10 } else { 8 },
+                            frame_rate: 23.976,
+                            color_space: "unknown".to_string(),
+                            color_transfer: "unknown".to_string(),
+                            color_primaries: "unknown".to_string(),
+                            is_hdr: false,
+                        });
+                    }
+                    "Audio" => {
+                        let sr = hz_re
+                            .as_ref()
+                            .and_then(|r| r.captures(rest))
+                            .and_then(|c| c[1].parse().ok())
+                            .unwrap_or(48000);
+                        let (channels, layout) = if rest.contains("7.1") {
+                            (8, "7.1".to_string())
+                        } else if rest.contains("5.1") {
+                            (6, "5.1".to_string())
+                        } else if rest.contains("mono") {
+                            (1, "mono".to_string())
+                        } else {
+                            (2, "stereo".to_string())
+                        };
+                        audio_streams.push(AudioStreamInfo {
+                            index: abs_idx,
+                            codec_name: codec.clone(),
+                            codec_long_name: codec,
+                            sample_rate: sr,
+                            channels,
+                            channel_layout: layout,
+                            language: lang,
+                            bitrate: 0,
+                            title: None,
+                            is_default,
+                        });
+                    }
+                    "Subtitle" => {
+                        subtitle_streams.push(SubtitleStreamInfo {
+                            index: abs_idx,
+                            subtitle_stream_index: sub_idx,
+                            codec_name: codec,
+                            language: lang,
+                            title: None,
+                            is_default,
+                            is_forced,
+                        });
+                        sub_idx += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let size_bytes = std::fs::metadata(file_path).map(|m| m.len() as i64).unwrap_or(0);
+    let ext = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("unknown")
+        .to_lowercase();
+
+    Ok(UniversalMediaInfo {
+        file_path: file_path.to_string(),
+        is_valid: !video_streams.is_empty() || !audio_streams.is_empty(),
+        container: ContainerInfo {
+            format_name: ext.clone(),
+            format_long_name: ext,
+            duration_sec,
+            size_bytes,
+            bitrate,
+            start_time: 0.0,
+        },
+        video_streams,
+        audio_streams,
+        subtitle_streams,
+        metadata: MediaFileMetadata {
+            title: None,
+            encoder: None,
+            creation_time: None,
+            writing_library: None,
+            custom_tags: std::collections::HashMap::new(),
+        },
+    })
+}
+
 pub async fn probe_universal_media(file_path: &str) -> Result<UniversalMediaInfo, String> {
-    let raw_meta = run_ffprobe_json(file_path).await?;
+    let raw_meta = match run_ffprobe_json(file_path).await {
+        Ok(v) => v,
+        Err(_) => return probe_universal_via_ffmpeg(file_path).await,
+    };
 
     let format_obj = raw_meta.get("format");
     let streams_arr = raw_meta.get("streams").and_then(|s| s.as_array());

@@ -658,6 +658,79 @@ pub async fn get_subtitles(pool: DbState<'_>, media_item_id: String) -> Result<V
         .map_err(|e| e.to_string())
 }
 
+/// Reads a subtitle file safely, supporting UTF-8 (with optional BOM) as well as
+/// legacy ISO-8859-1 / Windows-1252 encoded `.srt` files without failing.
+fn read_subtitle_file_tolerant(path: &std::path::Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let raw = e.into_bytes();
+            Ok(raw.into_iter().map(|b| b as char).collect())
+        }
+    }
+}
+
+fn is_text_subtitle_codec(codec: &str) -> bool {
+    let c = codec.trim().to_lowercase();
+    matches!(
+        c.as_str(),
+        "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text" | "utf8" | "ttml" | "microdvd" | "jacosub" | "sami"
+    )
+}
+
+/// Extracts an embedded text subtitle stream (`0:s:<idx>`) from an MKV/MP4 container
+/// using FFmpeg with a 45s timeout (needed for multi-GB BluRay MKVs) and caches the
+/// result on disk so repeat reads across OnAir, TvClient, and Web Player are instant.
+async fn extract_embedded_subtitle_cached(path: &str, idx: usize) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(path.as_bytes());
+    hasher.update(file_size.to_le_bytes());
+    hasher.update(idx.to_le_bytes());
+    let cache_key = format!("{:x}", hasher.finalize());
+
+    let cache_dir = std::env::temp_dir().join("szklana_sub_cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let cache_file = cache_dir.join(format!("{}.srt", &cache_key[..24]));
+
+    if cache_file.exists() {
+        if let Ok(cached) = std::fs::read_to_string(&cache_file) {
+            if !cached.trim().is_empty() {
+                return Ok(cached);
+            }
+        }
+    }
+
+    let ffmpeg = crate::media_engine::find_ffmpeg();
+    for fmt in ["srt", "webvtt"] {
+        let mut cmd = tokio::process::Command::new(&ffmpeg);
+        cmd.kill_on_drop(true);
+        cmd.args([
+            "-v", "error",
+            "-nostdin",
+            "-y",
+            "-i", path,
+            "-map", &format!("0:s:{}", idx),
+            "-f", fmt,
+            "-",
+        ]);
+
+        let output_res = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output()).await;
+        if let Ok(Ok(output)) = output_res {
+            if output.status.success() && !output.stdout.is_empty() {
+                let text = String::from_utf8_lossy(&output.stdout).to_string();
+                let _ = std::fs::write(&cache_file, &text);
+                return Ok(text);
+            }
+        }
+    }
+
+    Err(format!("Could not extract text subtitle stream 0:s:{} from {}", idx, path))
+}
+
 #[tauri::command]
 pub async fn get_media_subtitles(
     pool: DbState<'_>,
@@ -686,10 +759,13 @@ pub async fn get_media_subtitles(
         });
     }
 
-    // 2. Discover embedded subtitle tracks in media file if provided
+    // 2. Discover text-based embedded subtitle tracks in media file (.mkv, .mp4, etc.)
     if let Some(ref path) = file_path {
         if let Ok(info) = crate::media_engine::probe_universal_media(path).await {
             for sub_stream in info.subtitle_streams.iter() {
+                if !is_text_subtitle_codec(&sub_stream.codec_name) {
+                    continue;
+                }
                 let lang = if sub_stream.language.is_empty() || sub_stream.language == "und" {
                     format!("Track {}", sub_stream.subtitle_stream_index + 1)
                 } else {
@@ -702,7 +778,7 @@ pub async fn get_media_subtitles(
                     id: format!("embedded_{}", sub_stream.subtitle_stream_index),
                     media_item_id: media_item_id.clone(),
                     language: lang.clone(),
-                    label: format!("{} — {} (Embedded{}{})", lang.to_uppercase(), codec.to_uppercase(), title_suffix, forced_tag),
+                    label: format!("{} — {} (MKV/Embedded{}{})", lang.to_uppercase(), codec.to_uppercase(), title_suffix, forced_tag),
                     subtitle_type: "embedded".to_string(),
                     file_path: Some(path.clone()),
                     track_index: Some(sub_stream.subtitle_stream_index),
@@ -731,7 +807,7 @@ pub async fn read_subtitle_content(
                 .await
             {
                 if std::path::Path::new(&sub.file_path).exists() {
-                    return std::fs::read_to_string(&sub.file_path).map_err(|e| e.to_string());
+                    return read_subtitle_file_tolerant(std::path::Path::new(&sub.file_path));
                 }
             }
         }
@@ -743,7 +819,7 @@ pub async fn read_subtitle_content(
         if p.exists() {
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
             if ext == "srt" || ext == "vtt" || ext == "sub" {
-                return std::fs::read_to_string(p).map_err(|e| e.to_string());
+                return read_subtitle_file_tolerant(p);
             }
 
             // 3. If file is a video container (.mkv, .mp4, etc.) and an embedded track index is requested
@@ -758,27 +834,7 @@ pub async fn read_subtitle_content(
             });
 
             if let Some(idx) = stream_idx {
-                let ffmpeg = crate::media_engine::find_ffmpeg();
-                let mut cmd = tokio::process::Command::new(ffmpeg);
-                cmd.kill_on_drop(true);
-                cmd.args([
-                    "-v", "error",
-                    "-nostdin",
-                    "-threads", "2",
-                    "-y",
-                    "-i", path,
-                    "-map", &format!("0:s:{}", idx),
-                    "-f", "srt",
-                    "-"
-                ]);
-
-                let output_res = tokio::time::timeout(std::time::Duration::from_secs(6), cmd.output()).await;
-                if let Ok(Ok(output)) = output_res {
-                    if output.status.success() && !output.stdout.is_empty() {
-                        return String::from_utf8(output.stdout)
-                            .map_err(|e| format!("Invalid UTF-8 in extracted subtitle: {}", e));
-                    }
-                }
+                return extract_embedded_subtitle_cached(path, idx).await;
             }
         }
     }
@@ -2597,14 +2653,19 @@ pub async fn start_transcode(
     let segment_path_pattern = hls_dir.join("stream-%05d.ts").to_string_lossy().to_string();
     let m3u8_path_str = m3u8_path.to_string_lossy().to_string();
 
-    // 6. Build ffmpeg args — -re paces encoding to 1.0x real-time broadcast speed so all 3
-    //    clients (OnAir, TV Client, Web/LAN Player) stay locked to the live EPG clock and ffmpeg
-    //    does not race to EOF and exit early. -ss BEFORE -i gives instant keyframe seeking.
+    // 6. Build ffmpeg args — `-readrate 1 -readrate_initial_burst 12 -readrate_catchup 1.5`
+    //    burst-encodes the first 12s at full speed to build a healthy buffer immediately,
+    //    paces at 1.0x real-time, and catches up at 1.5x after any CPU spike so 10-bit anime
+    //    MKVs (e.g. BluRay) never stall or jump backward. `-pix_fmt yuv420p` guarantees 8-bit
+    //    browser/WebKit compatibility even when the source MKV is 10-bit H.264/HEVC.
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-nostdin".into(),
+        "-fflags".into(), "+genpts".into(),
         "-threads".into(), "4".into(),
-        "-re".into(),
+        "-readrate".into(), "1".into(),
+        "-readrate_initial_burst".into(), "12".into(),
+        "-readrate_catchup".into(), "1.5".into(),
         "-ss".into(), format!("{:.3}", start_time_sec),
         "-i".into(), file_path.clone(),
     ];
@@ -2622,24 +2683,30 @@ pub async fn start_transcode(
         "low" => {
             args.extend([
                 "-c:v".into(), "libx264".into(),
-                "-preset".into(), "veryfast".into(),
+                "-pix_fmt".into(), "yuv420p".into(),
+                "-profile:v".into(), "high".into(),
+                "-preset".into(), "superfast".into(),
                 "-b:v".into(), "1500k".into(),
-                "-g".into(), "48".into(),
-                "-keyint_min".into(), "48".into(),
+                "-maxrate".into(), "2000k".into(),
+                "-bufsize".into(), "4000k".into(),
+                "-g".into(), "96".into(),
+                "-keyint_min".into(), "96".into(),
                 "-sc_threshold".into(), "0".into(),
-                "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
                 "-vf".into(), "scale=-2:720".into(),
             ]);
         }
         "high" => {
             args.extend([
                 "-c:v".into(), "libx264".into(),
-                "-preset".into(), "veryfast".into(),
+                "-pix_fmt".into(), "yuv420p".into(),
+                "-profile:v".into(), "high".into(),
+                "-preset".into(), "superfast".into(),
                 "-b:v".into(), "6000k".into(),
-                "-g".into(), "48".into(),
-                "-keyint_min".into(), "48".into(),
+                "-maxrate".into(), "7500k".into(),
+                "-bufsize".into(), "15000k".into(),
+                "-g".into(), "96".into(),
+                "-keyint_min".into(), "96".into(),
                 "-sc_threshold".into(), "0".into(),
-                "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
             ]);
             if is_4k {
                 args.extend(["-vf".into(), "scale=-2:1080".into()]);
@@ -2647,14 +2714,20 @@ pub async fn start_transcode(
         }
         _ => {
             // "standard" (default)
+            let target_br = if is_4k { "4500k" } else { "3200k" };
+            let max_br = if is_4k { "6000k" } else { "4200k" };
+            let buf_sz = if is_4k { "12000k" } else { "8400k" };
             args.extend([
                 "-c:v".into(), "libx264".into(),
-                "-preset".into(), "veryfast".into(),
-                "-b:v".into(), if is_4k { "4000k".into() } else { "3000k".into() },
-                "-g".into(), "48".into(),
-                "-keyint_min".into(), "48".into(),
+                "-pix_fmt".into(), "yuv420p".into(),
+                "-profile:v".into(), "high".into(),
+                "-preset".into(), "superfast".into(),
+                "-b:v".into(), target_br.into(),
+                "-maxrate".into(), max_br.into(),
+                "-bufsize".into(), buf_sz.into(),
+                "-g".into(), "96".into(),
+                "-keyint_min".into(), "96".into(),
                 "-sc_threshold".into(), "0".into(),
-                "-x264-params".into(), "threads=4:lookahead_threads=2".into(),
             ]);
             if is_4k {
                 args.extend(["-vf".into(), "scale=-2:1080".into()]);
@@ -2666,12 +2739,13 @@ pub async fn start_transcode(
         "-b:a".into(), "128k".into(),
         "-ac".into(), "2".into(),
         "-ar".into(), "44100".into(),
+        "-avoid_negative_ts".into(), "make_zero".into(),
         "-f".into(), "hls".into(),
-        "-hls_time".into(), "2".into(),
-        "-hls_list_size".into(), "15".into(),
-        "-hls_delete_threshold".into(), "10".into(),
+        "-hls_time".into(), "4".into(),
+        "-hls_list_size".into(), "20".into(),
+        "-hls_delete_threshold".into(), "12".into(),
         // temp_file: atomic stream.m3u8 rename prevents partial reads across concurrent clients
-        // delete_segments + delete_threshold: bounds disk usage while keeping 10 extra segments for slow LAN clients
+        // delete_segments + delete_threshold: 80s live window + 12 extra segments prevents 404 stalls
         "-hls_flags".into(), "split_by_time+independent_segments+delete_segments+temp_file".into(),
         "-hls_segment_filename".into(), segment_path_pattern,
         m3u8_path_str,
@@ -2847,6 +2921,29 @@ pub async fn start_transcode(
                             sub_list.push(NowPlayingSubtitle {
                                 id: s.id,
                                 lang: s.language,
+                                label,
+                            });
+                        }
+                    }
+                    // Also include text-based embedded MKV/MP4 subtitle streams for the web browser player
+                    if let Some(ref info) = media_info {
+                        for sub_stream in &info.subtitle_streams {
+                            if !is_text_subtitle_codec(&sub_stream.codec_name) {
+                                continue;
+                            }
+                            let idx = sub_stream.subtitle_stream_index;
+                            let sub_id = format!("embedded_{}", idx);
+                            let lang = if sub_stream.language.is_empty() || sub_stream.language == "und" {
+                                format!("track{}", idx + 1)
+                            } else {
+                                sub_stream.language.clone()
+                            };
+                            let title_suffix = sub_stream.title.as_ref().map(|t| format!(" — {}", t)).unwrap_or_default();
+                            let label = format!("{} (MKV{})", lang.to_uppercase(), title_suffix);
+                            sub_map.insert(sub_id.clone(), format!("embedded::{}::{}", idx, file_path));
+                            sub_list.push(NowPlayingSubtitle {
+                                id: sub_id,
+                                lang,
                                 label,
                             });
                         }
@@ -4155,7 +4252,17 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                         .ok()
                         .and_then(|g| g.as_ref().map(|info| info.position))
                         .unwrap_or(0.0);
-                    match sub_path_opt.and_then(|p| std::fs::read_to_string(&p).ok()) {
+                    let raw_sub_opt: Option<String> = sub_path_opt.and_then(|p| {
+                        if let Some(rest) = p.strip_prefix("embedded::") {
+                            let mut parts = rest.splitn(2, "::");
+                            let idx = parts.next()?.parse::<usize>().ok()?;
+                            let vid_path = parts.next()?.to_string();
+                            tauri::async_runtime::block_on(extract_embedded_subtitle_cached(&vid_path, idx)).ok()
+                        } else {
+                            read_subtitle_file_tolerant(std::path::Path::new(&p)).ok()
+                        }
+                    });
+                    match raw_sub_opt {
                         Some(raw_sub) => {
                             let vtt = srt_to_webvtt_shifted(&raw_sub, offset_sec);
                             let bytes = vtt.as_bytes();
