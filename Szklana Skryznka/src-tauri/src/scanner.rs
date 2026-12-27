@@ -35,13 +35,15 @@ fn parse_frame_rate(fr_str: &str) -> Option<f64> {
 }
 
 pub fn urlencode(s: &str) -> String {
-    s.chars().map(|c| {
-        if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '~' {
-            c.to_string()
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
         } else {
-            format!("%{:02X}", c as u32)
+            out.push_str(&format!("%{:02X}", b));
         }
-    }).collect()
+    }
+    out
 }
 
 fn get_http_client() -> reqwest::Client {
@@ -235,6 +237,17 @@ pub async fn download_poster_locally(app: &tauri::AppHandle, remote_path: &str) 
         format!("https://image.tmdb.org/t/p/w500/{}", remote_path)
     };
 
+    // Allowlist trusted HTTPS poster hosts to prevent SSRF
+    let allowed_hosts = [
+        "https://image.tmdb.org/",
+        "https://static.tvmaze.com/",
+        "https://cdn.myanimelist.net/",
+        "https://s4.anilist.co/",
+    ];
+    if !allowed_hosts.iter().any(|prefix| url.starts_with(prefix)) {
+        return None;
+    }
+
     // Prepare destination path in app_data_dir/posters/
     let app_dir = app.path().app_data_dir().ok()?;
     let posters_dir = app_dir.join("posters");
@@ -248,11 +261,28 @@ pub async fn download_poster_locally(app: &tauri::AppHandle, remote_path: &str) 
 
     info!("Downloading remote poster: {} -> {:?}", url, destination_path);
 
-    // Fetch and write the file
+    // Fetch with status, MIME, and 10 MB size guard
     let client = get_http_client();
     if let Ok(res) = client.get(&url).send().await {
+        if !res.status().is_success() {
+            return None;
+        }
+        let is_image = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.to_ascii_lowercase().starts_with("image/"))
+            .unwrap_or(false);
+        if !is_image {
+            return None;
+        }
+        if let Some(len) = res.content_length() {
+            if len > 10 * 1024 * 1024 {
+                return None;
+            }
+        }
         if let Ok(bytes) = res.bytes().await {
-            if std::fs::write(&destination_path, bytes).is_ok() {
+            if !bytes.is_empty() && bytes.len() <= 10 * 1024 * 1024 && std::fs::write(&destination_path, bytes).is_ok() {
                 return Some(destination_path.to_string_lossy().to_string());
             }
         }
@@ -633,14 +663,26 @@ pub struct ScannedSubtitle {
     pub subtitle_type: String,
 }
 
-/// Recursively find files in a directory matching specific extensions
+/// Recursively find files in a directory matching specific extensions.
+/// Skips symlinks and caps recursion depth at 64 to prevent circular-symlink stack overflows.
 pub fn walk_dir(dir: &Path, extensions: &[&str], files: &mut Vec<PathBuf>) {
+    walk_dir_bounded(dir, extensions, files, 0);
+}
+
+fn walk_dir_bounded(dir: &Path, extensions: &[&str], files: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 64 {
+        return;
+    }
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue; };
+            if ft.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() {
-                walk_dir(&path, extensions, files);
-            } else if path.is_file() {
+            if ft.is_dir() {
+                walk_dir_bounded(&path, extensions, files, depth + 1);
+            } else if ft.is_file() {
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                     if extensions.contains(&ext.to_lowercase().as_str()) {
                         files.push(path);
@@ -766,10 +808,13 @@ pub async fn extract_metadata(path: &Path) -> ExtractedFileMetadata {
                     if let Some(streams) = parsed["streams"].as_array() {
                         let mut width = 0;
                         let mut height = 0;
+                        let mut found_primary_video = false;
                         for stream in streams {
                             let codec_type = stream["codec_type"].as_str().unwrap_or("");
                             let codec_name = stream["codec_name"].as_str().unwrap_or("unknown");
-                            if codec_type == "video" {
+                            let is_attached_pic = stream["disposition"]["attached_pic"].as_i64().unwrap_or(0) == 1;
+                            if codec_type == "video" && !is_attached_pic && !found_primary_video {
+                                found_primary_video = true;
                                 video_codec = codec_name.to_string();
                                 width = stream["width"].as_i64().unwrap_or(0);
                                 height = stream["height"].as_i64().unwrap_or(0);
@@ -1237,11 +1282,33 @@ pub async fn run_checksum_deduplication(pool: &SqlitePool) -> Result<(), Box<dyn
                     .await?;
 
                     if remaining_files_count == 0 {
-                        info!("Checksum Deduplication: Deleting orphaned duplicate media item {}", other_item_id);
+                        info!("Checksum Deduplication: Migrating relations and deleting orphaned duplicate media item {}", other_item_id);
+                        let mut tx = pool.begin().await?;
+                        let _ = sqlx::query("UPDATE subtitles SET media_item_id = $1 WHERE media_item_id = $2")
+                            .bind(&primary_item_id)
+                            .bind(&other_item_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        let _ = sqlx::query("UPDATE schedule_entries SET media_item_id = $1 WHERE media_item_id = $2")
+                            .bind(&primary_item_id)
+                            .bind(&other_item_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        let _ = sqlx::query("UPDATE playback_history SET media_item_id = $1 WHERE media_item_id = $2")
+                            .bind(&primary_item_id)
+                            .bind(&other_item_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        let _ = sqlx::query("UPDATE watchlists SET media_item_id = $1 WHERE media_item_id = $2")
+                            .bind(&primary_item_id)
+                            .bind(&other_item_id)
+                            .execute(&mut *tx)
+                            .await?;
                         sqlx::query("DELETE FROM media_items WHERE id = $1")
                             .bind(&other_item_id)
-                            .execute(pool)
+                            .execute(&mut *tx)
                             .await?;
+                        tx.commit().await?;
                     }
                 } else {
                     // Files belong to the same item, keep only the best quality one
@@ -1257,9 +1324,12 @@ pub async fn run_checksum_deduplication(pool: &SqlitePool) -> Result<(), Box<dyn
     Ok(())
 }
 
-async fn merge_duplicate_item_ids(pool: &SqlitePool, item_ids: Vec<String>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if item_ids.len() <= 1 {
-        return Ok(());
+async fn merge_duplicate_item_ids(pool: &SqlitePool, item_ids: Vec<String>) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    if item_ids.is_empty() {
+        return Ok(String::new());
+    }
+    if item_ids.len() == 1 {
+        return Ok(item_ids[0].clone());
     }
 
     // Find the best media item from the list (the one whose media file has the highest quality score)
@@ -1281,59 +1351,77 @@ async fn merge_duplicate_item_ids(pool: &SqlitePool, item_ids: Vec<String>) -> R
         }
     }
 
-    // Move files/subtitles to best_item_id and delete duplicate records
+    // Atomically migrate all foreign-key relations to best_item_id and delete duplicate records
+    let mut tx = pool.begin().await?;
     for id in &item_ids {
         if id == &best_item_id {
             continue;
         }
 
-        let _ = sqlx::query("UPDATE media_files SET media_item_id = $1 WHERE media_item_id = $2")
+        sqlx::query("UPDATE media_files SET media_item_id = $1 WHERE media_item_id = $2")
             .bind(&best_item_id)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
 
-        let _ = sqlx::query("UPDATE subtitles SET media_item_id = $1 WHERE media_item_id = $2")
+        sqlx::query("UPDATE subtitles SET media_item_id = $1 WHERE media_item_id = $2")
             .bind(&best_item_id)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
 
-        // Reassign schedule entries and playback history before deleting duplicate item
-        let _ = sqlx::query("UPDATE schedule_entries SET media_item_id = $1 WHERE media_item_id = $2")
+        sqlx::query("UPDATE schedule_entries SET media_item_id = $1 WHERE media_item_id = $2")
             .bind(&best_item_id)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
 
-        let _ = sqlx::query("UPDATE playback_history SET media_item_id = $1 WHERE media_item_id = $2")
+        sqlx::query("UPDATE playback_history SET media_item_id = $1 WHERE media_item_id = $2")
             .bind(&best_item_id)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
 
-        let _ = sqlx::query("DELETE FROM media_genres WHERE media_item_id = $1").bind(id).execute(pool).await?;
-        let _ = sqlx::query("DELETE FROM media_tags WHERE media_item_id = $1").bind(id).execute(pool).await?;
-        let _ = sqlx::query("DELETE FROM media_actors WHERE media_item_id = $1").bind(id).execute(pool).await?;
-        let _ = sqlx::query("DELETE FROM media_items WHERE id = $1").bind(id).execute(pool).await?;
+        sqlx::query("UPDATE watchlists SET media_item_id = $1 WHERE media_item_id = $2")
+            .bind(&best_item_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("INSERT OR IGNORE INTO media_directors (media_item_id, director_id) SELECT $1, director_id FROM media_directors WHERE media_item_id = $2")
+            .bind(&best_item_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM media_directors WHERE media_item_id = $1").bind(id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM media_genres WHERE media_item_id = $1").bind(id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM media_tags WHERE media_item_id = $1").bind(id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM media_actors WHERE media_item_id = $1").bind(id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM media_items WHERE id = $1").bind(id).execute(&mut *tx).await?;
     }
+    tx.commit().await?;
 
-    Ok(())
+    Ok(best_item_id)
 }
 
 pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("Running second-layer database de-duplication pass...");
 
-    // 1. Group duplicates by poster_path
+    // 1. Group duplicate Movies ONLY by local poster_path (never merge Episodes/TVShows/Anime that share series artwork,
+    //    and never merge on remote fallback poster URLs).
     let duplicate_posters: Vec<String> = sqlx::query_scalar(
-        "SELECT poster_path FROM media_items WHERE poster_path IS NOT NULL AND poster_path != '' GROUP BY poster_path HAVING COUNT(*) > 1"
+        "SELECT poster_path FROM media_items \
+         WHERE media_type = 'Movie' AND poster_path IS NOT NULL AND poster_path != '' \
+         AND poster_path NOT LIKE 'http%' \
+         GROUP BY poster_path HAVING COUNT(*) > 1"
     )
     .fetch_all(pool)
     .await?;
 
     for poster in duplicate_posters {
         let items = sqlx::query(
-            "SELECT id FROM media_items WHERE poster_path = $1"
+            "SELECT id FROM media_items WHERE media_type = 'Movie' AND poster_path = $1"
         )
         .bind(&poster)
         .fetch_all(pool)
@@ -1341,20 +1429,22 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
 
         if items.len() > 1 {
             let item_ids: Vec<String> = items.iter().map(|r| r.get("id")).collect();
-            merge_duplicate_item_ids(pool, item_ids).await?;
+            let _ = merge_duplicate_item_ids(pool, item_ids).await?;
         }
     }
 
-    // 2. Group duplicates by synopsis
+    // 2. Group duplicate Movies ONLY by synopsis (Episodes share parent series synopsis)
     let duplicate_synopses: Vec<String> = sqlx::query_scalar(
-        "SELECT synopsis FROM media_items WHERE synopsis IS NOT NULL AND synopsis != '' AND length(synopsis) > 50 GROUP BY synopsis HAVING COUNT(*) > 1"
+        "SELECT synopsis FROM media_items \
+         WHERE media_type = 'Movie' AND synopsis IS NOT NULL AND synopsis != '' AND length(synopsis) > 50 \
+         GROUP BY synopsis HAVING COUNT(*) > 1"
     )
     .fetch_all(pool)
     .await?;
 
     for synopsis in duplicate_synopses {
         let items = sqlx::query(
-            "SELECT id FROM media_items WHERE synopsis = $1"
+            "SELECT id FROM media_items WHERE media_type = 'Movie' AND synopsis = $1"
         )
         .bind(&synopsis)
         .fetch_all(pool)
@@ -1362,20 +1452,22 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
 
         if items.len() > 1 {
             let item_ids: Vec<String> = items.iter().map(|r| r.get("id")).collect();
-            merge_duplicate_item_ids(pool, item_ids).await?;
+            let _ = merge_duplicate_item_ids(pool, item_ids).await?;
         }
     }
 
-    // 3. Group duplicates by imdb_id
+    // 3. Group duplicate Movies ONLY by imdb_id (Episodes share parent series imdb_id)
     let duplicate_imdb_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT imdb_id FROM media_items WHERE imdb_id IS NOT NULL AND imdb_id != '' GROUP BY imdb_id HAVING COUNT(*) > 1"
+        "SELECT imdb_id FROM media_items \
+         WHERE media_type = 'Movie' AND imdb_id IS NOT NULL AND imdb_id != '' \
+         GROUP BY imdb_id HAVING COUNT(*) > 1"
     )
     .fetch_all(pool)
     .await?;
 
     for imdb in duplicate_imdb_ids {
         let items = sqlx::query(
-            "SELECT id FROM media_items WHERE imdb_id = $1"
+            "SELECT id FROM media_items WHERE media_type = 'Movie' AND imdb_id = $1"
         )
         .bind(&imdb)
         .fetch_all(pool)
@@ -1383,13 +1475,13 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
 
         if items.len() > 1 {
             let item_ids: Vec<String> = items.iter().map(|r| r.get("id")).collect();
-            merge_duplicate_item_ids(pool, item_ids).await?;
+            let _ = merge_duplicate_item_ids(pool, item_ids).await?;
         }
     }
 
-    // 4. Group duplicates by title similarity (word subset / sub-phrase check) and year
+    // 4. Group duplicate Movies by title similarity and matching year
     let all_items: Vec<(String, String, Option<i32>)> = sqlx::query(
-        "SELECT id, title, year FROM media_items"
+        "SELECT id, title, year FROM media_items WHERE media_type = 'Movie'"
     )
     .fetch_all(pool)
     .await?
@@ -1414,7 +1506,7 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
         let words_a: Vec<&str> = clean_a.split_whitespace().collect();
 
         for (id_b, title_b, year_b) in all_items.iter().skip(i + 1) {
-            if merged_ids.contains(id_b) {
+            if merged_ids.contains(id_a) || merged_ids.contains(id_b) {
                 continue;
             }
 
@@ -1443,8 +1535,13 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
 
             if is_match {
                 info!("Title Similarity Deduplication: Merging {} and {}", title_a, title_b);
-                if merge_duplicate_item_ids(pool, vec![id_a.clone(), id_b.clone()]).await.is_ok() {
-                    merged_ids.insert(id_b.clone());
+                if let Ok(surviving_id) = merge_duplicate_item_ids(pool, vec![id_a.clone(), id_b.clone()]).await {
+                    if surviving_id == *id_a {
+                        merged_ids.insert(id_b.clone());
+                    } else {
+                        merged_ids.insert(id_a.clone());
+                        break;
+                    }
                 }
             }
         }
@@ -2015,6 +2112,30 @@ mod scanner_tests {
         assert_ne!(h1, h2);
 
         data1.clear();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn urlencode_encodes_utf8_bytes_correctly() {
+        assert_eq!(urlencode("Été 2026"), "%C3%89t%C3%A9%202026");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_dir_skips_circular_symlinks_without_stack_overflow() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("szklana_symlink_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let movie = base.join("sample.mkv");
+        std::fs::write(&movie, b"mkv").unwrap();
+        let loop_link = base.join("loop");
+        symlink(&base, &loop_link).unwrap();
+
+        let mut found = Vec::new();
+        walk_dir(&base, &["mkv"], &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0], movie);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

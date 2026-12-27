@@ -66,19 +66,27 @@ export const TvClient: React.FC = () => {
     if (chParam) {
       setActiveChannelId(chParam);
     }
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     listen<string>("tv-channel-changed", (event) => {
       if (event.payload) setActiveChannelId(event.payload);
-    }).then((fn) => { unlisten = fn; }).catch(() => {});
+    }).then((fn) => {
+      if (cancelled) { fn(); return; }
+      unlisten = fn;
+    }).catch(() => {});
 
     invoke<Record<string, string>>("get_all_settings")
       .then((all) => {
+        if (cancelled) return;
         if (all["default_subtitle_lang"]) setDefaultSubLang(all["default_subtitle_lang"].toLowerCase());
         if (all["default_audio_lang"]) setDefaultAudioLang(all["default_audio_lang"].toLowerCase());
       })
       .catch(() => {});
 
-    return () => { if (unlisten) unlisten(); };
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
   }, [setActiveChannelId]);
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -308,6 +316,7 @@ export const TvClient: React.FC = () => {
       return;
     }
 
+    let cancelled = false;
     let createdUrl: string | null = null;
     const trackIndex = (sub as SubtitleRecordInfo).track_index;
     invoke<string>("read_subtitle_content", {
@@ -316,6 +325,7 @@ export const TvClient: React.FC = () => {
       trackIndex: trackIndex !== undefined ? trackIndex : null,
     })
       .then(text => {
+        if (cancelled) return;
         const cues = parseSrtToCues(text);
         setCurrentCues(cues);
         const vttText = "WEBVTT\n\n" + text.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
@@ -324,12 +334,14 @@ export const TvClient: React.FC = () => {
         setVttTrackUrl(createdUrl);
       })
       .catch(err => {
+        if (cancelled) return;
         console.error("Failed to load subtitle content in TV Client:", err);
         setCurrentCues([]);
         setVttTrackUrl("");
       });
 
     return () => {
+      cancelled = true;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
   }, [selectedSubtitleId, subtitles, activeEntry?.file_path]);

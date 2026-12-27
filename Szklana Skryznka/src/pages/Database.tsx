@@ -144,30 +144,35 @@ export const DatabaseViewer: React.FC = () => {
 
   const handleExportCSV = () => {
     if (gridRef.current) {
-      // Manual CSV string construction
-      let csvContent = "data:text/csv;charset=utf-8,";
-      csvContent += "ID,Title,Original Title,Media Type,Year,Runtime,Rating,Genres\n";
-      
+      // Safe CSV cell serializer: neutralizes Excel/LibreOffice formula injection (=, +, -, @, \t, \r)
+      const safeCsvCell = (raw: string | number | null | undefined) => {
+        const s = String(raw ?? "");
+        const neutralized = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+        return `"${neutralized.replace(/"/g, '""')}"`;
+      };
+
+      const lines = ["ID,Title,Original Title,Media Type,Year,Runtime,Rating,Genres"];
       rowData.forEach((r) => {
-        const row = [
-          `"${r.id}"`,
-          `"${r.title.replace(/"/g, '""')}"`,
-          `"${r.original_title.replace(/"/g, '""')}"`,
-          `"${r.media_type}"`,
+        lines.push([
+          safeCsvCell(r.id),
+          safeCsvCell(r.title),
+          safeCsvCell(r.original_title),
+          safeCsvCell(r.media_type),
           r.year,
           r.runtime,
           r.rating,
-          `"${r.genres.replace(/"/g, '""')}"`
-        ].join(",");
-        csvContent += row + "\n";
+          safeCsvCell(r.genres),
+        ].join(","));
       });
 
-      const encodedUri = encodeURI(csvContent);
+      const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      link.setAttribute("href", encodedUri);
+      link.setAttribute("href", url);
       link.setAttribute("download", `szklana_skryznka_metadata_${Date.now()}.csv`);
       document.body.appendChild(link);
       link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       document.body.removeChild(link);
     }
   };

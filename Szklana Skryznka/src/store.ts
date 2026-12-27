@@ -222,24 +222,23 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   },
   scanLibrary: async (path: string) => {
     set({ isScanning: true, scanProgress: 0, scanLogs: `Initializing scan for directory: ${path}...` });
+    const unlistenProgress = listen<number>("scan-progress", (event) => {
+      set({ scanProgress: event.payload });
+    });
+    const unlistenFile = listen<string>("scan-file", (event) => {
+      set({ scanLogs: `Importing: ${event.payload}` });
+    });
     try {
-      const unlistenProgress = listen<number>("scan-progress", (event) => {
-        set({ scanProgress: event.payload });
-      });
-      const unlistenFile = listen<string>("scan-file", (event) => {
-        set({ scanLogs: `Importing: ${event.payload}` });
-      });
-
       const logs = await invoke<string>("scan_library", { path });
-      
-      unlistenProgress.then((f) => f());
-      unlistenFile.then((f) => f());
       set({ isScanning: false, scanProgress: 100, scanLogs: logs });
       await get().fetchItems();
       return logs;
     } catch (e: any) {
       set({ isScanning: false, scanProgress: 0, scanLogs: `Scan failed: ${e}` });
       throw e;
+    } finally {
+      unlistenProgress.then((f) => f()).catch(() => {});
+      unlistenFile.then((f) => f()).catch(() => {});
     }
   },
   saveMetadata: async (details: MediaItemDetails) => {

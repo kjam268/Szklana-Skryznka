@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tv-client",
+  "description": "Least-privilege capability for the bare TV client playback window",
+  "windows": ["tv-client"],
+  "permissions": [
+    "core:default"
+  ]
+}

@@ -9,7 +9,8 @@ pub struct ChannelProfile {
     pub preferred_media_types: Vec<String>,
     pub target_genres: Vec<(String, f64)>, // (genre_name, target_percentage)
     pub forbid_horror_before_hour: u32,
-    pub documentaries_only_after_hour: u32,
+    /// `None` = documentaries allowed at any hour; `Some(h)` = only at/after `h` (or late night 00:00..06:00).
+    pub documentaries_only_after_hour: Option<u32>,
     pub educational_only_between: Option<(u32, u32)>,
 }
 
@@ -21,7 +22,7 @@ impl ChannelProfile {
                 preferred_media_types: vec!["Movie".to_string()],
                 target_genres: vec![("Action".to_string(), 0.2), ("Drama".to_string(), 0.4), ("Comedy".to_string(), 0.3)],
                 forbid_horror_before_hour: 20, // Strict night horror
-                documentaries_only_after_hour: 24, // None
+                documentaries_only_after_hour: Some(24), // Discouraged
                 educational_only_between: None,
             },
             "Documentary Channel" => Self {
@@ -29,7 +30,7 @@ impl ChannelProfile {
                 preferred_media_types: vec!["Documentary".to_string(), "Educational".to_string()],
                 target_genres: vec![("History".to_string(), 0.3), ("Science".to_string(), 0.4), ("Nature".to_string(), 0.3)],
                 forbid_horror_before_hour: 24,
-                documentaries_only_after_hour: 0, // All times
+                documentaries_only_after_hour: None, // All times
                 educational_only_between: None,
             },
             "Anime Channel" => Self {
@@ -37,7 +38,7 @@ impl ChannelProfile {
                 preferred_media_types: vec!["Anime".to_string(), "Episode".to_string()],
                 target_genres: vec![("Action".to_string(), 0.3), ("Sci-Fi".to_string(), 0.3), ("Fantasy".to_string(), 0.4)],
                 forbid_horror_before_hour: 22,
-                documentaries_only_after_hour: 24,
+                documentaries_only_after_hour: Some(24),
                 educational_only_between: None,
             },
             "Educational Channel" => Self {
@@ -45,7 +46,7 @@ impl ChannelProfile {
                 preferred_media_types: vec!["Educational".to_string(), "Documentary".to_string()],
                 target_genres: vec![("Science".to_string(), 0.5), ("Technology".to_string(), 0.3), ("Math".to_string(), 0.2)],
                 forbid_horror_before_hour: 24,
-                documentaries_only_after_hour: 24,
+                documentaries_only_after_hour: None, // Documentaries allowed all day on Educational Channel
                 educational_only_between: Some((8, 16)), // 8 AM to 4 PM
             },
             _ => Self { // Mixed / Retro Channel
@@ -53,7 +54,7 @@ impl ChannelProfile {
                 preferred_media_types: vec!["Movie".to_string(), "TVShow".to_string(), "Episode".to_string(), "Documentary".to_string()],
                 target_genres: vec![("Family".to_string(), 0.3), ("Comedy".to_string(), 0.3), ("Adventure".to_string(), 0.4)],
                 forbid_horror_before_hour: 19,
-                documentaries_only_after_hour: 22,
+                documentaries_only_after_hour: Some(22),
                 educational_only_between: Some((9, 12)),
             },
         }
@@ -110,17 +111,23 @@ pub async fn find_schedule_gaps(
     Ok(gaps)
 }
 
-/// Check rotation constraint details scoped to the target channel
-async fn get_last_airing(pool: &SqlitePool, channel_id: &str, media_item_id: &str) -> Option<DateTime<Utc>> {
-    let aired: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT aired_at FROM playback_history WHERE channel_id = $1 AND media_item_id = $2 ORDER BY datetime(aired_at) DESC LIMIT 1"
+/// Preload last airing per media_item_id for this channel (only already-aired entries <= start_time)
+async fn load_channel_airing_history(
+    pool: &SqlitePool,
+    channel_id: &str,
+    before_time: DateTime<Utc>,
+) -> std::collections::HashMap<String, DateTime<Utc>> {
+    let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT media_item_id, MAX(aired_at) FROM playback_history \
+         WHERE channel_id = $1 AND datetime(aired_at) <= datetime($2) \
+         GROUP BY media_item_id"
     )
     .bind(channel_id)
-    .bind(media_item_id)
-    .fetch_optional(pool)
+    .bind(before_time)
+    .fetch_all(pool)
     .await
-    .unwrap_or(None);
-    aired
+    .unwrap_or_default();
+    rows.into_iter().collect()
 }
 
 pub async fn generate_auto_schedule(
@@ -174,9 +181,15 @@ pub async fn generate_auto_schedule(
     .fetch_all(pool)
     .await?;
 
+    // Only schedule items with positive runtime to prevent zero-duration infinite loops
+    let library_items: Vec<MediaItem> = library_items.into_iter().filter(|i| i.runtime > 0).collect();
+
     if library_items.is_empty() {
-        return Err("No media items available in library for scheduling".into());
+        return Err("No media items with valid runtime available in library for scheduling".into());
     }
+
+    // Preload real airing history in-memory (avoids N+1 queries and avoids polluting playback_history with unaired slots)
+    let mut last_airings = load_channel_airing_history(pool, channel_id, start_time).await;
 
     // Keep track of the last station ID time to insert station IDs every 30 mins
     let mut last_station_id_time = start_time - Duration::minutes(30);
@@ -191,29 +204,30 @@ pub async fn generate_auto_schedule(
 
             // 1. Station ID Rule: every 30 minutes
             if (t - last_station_id_time).num_minutes() >= 30 {
-                // Find a Station ID item
-                if let Some(station_id_item) = library_items.iter().find(|i| i.media_type == "StationID") {
+                // Find a Station ID item with positive runtime
+                if let Some(station_id_item) = library_items.iter().find(|i| i.media_type == "StationID" && i.runtime > 0) {
                     let entry_duration = Duration::seconds(station_id_item.runtime as i64);
                     let entry_end = (t + entry_duration).min(gap.end_time);
-                    
-                    sqlx::query(
-                        "INSERT INTO schedule_entries (id, schedule_id, media_item_id, start_time, end_time, is_locked, explanation) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7)"
-                    )
-                    .bind(format!("se_{}", uuid::Uuid::new_v4()))
-                    .bind(&schedule_id_val)
-                    .bind(&station_id_item.id)
-                    .bind(t)
-                    .bind(entry_end)
-                    .bind(0)
-                    .bind("Station Identity Rule (Runs every 30 minutes)")
-                    .execute(pool)
-                    .await?;
+                    if entry_end > t {
+                        sqlx::query(
+                            "INSERT INTO schedule_entries (id, schedule_id, media_item_id, start_time, end_time, is_locked, explanation) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $7)"
+                        )
+                        .bind(format!("se_{}", uuid::Uuid::new_v4()))
+                        .bind(&schedule_id_val)
+                        .bind(&station_id_item.id)
+                        .bind(t)
+                        .bind(entry_end)
+                        .bind(0)
+                        .bind("Station Identity Rule (Runs every 30 minutes)")
+                        .execute(pool)
+                        .await?;
 
-                    last_station_id_time = t;
-                    t = entry_end;
-                    added_entries += 1;
-                    continue;
+                        last_station_id_time = t;
+                        t = entry_end;
+                        added_entries += 1;
+                        continue;
+                    }
                 }
             }
 
@@ -221,10 +235,14 @@ pub async fn generate_auto_schedule(
             let is_filler = remaining_gap_seconds < 600; // If less than 10 mins, treat as filler slot
             
             let mut best_candidate: Option<&MediaItem> = None;
-            let mut best_score = -9999.0;
+            let mut best_score = f64::NEG_INFINITY;
             let mut choice_explanation = String::new();
+            let local_hour = t.with_timezone(&chrono::Local).hour();
 
             for item in &library_items {
+                if item.runtime <= 0 {
+                    continue;
+                }
                 // Filters
                 if is_filler {
                     if item.media_type != "Bumper" && item.media_type != "Trailer" && item.media_type != "StationID" && item.media_type != "ShortFilm" {
@@ -237,21 +255,27 @@ pub async fn generate_auto_schedule(
                     }
                 }
 
-                // If strict/balanced, don't overshoot the gap
-                if policy != "Relaxed" && item.runtime > remaining_gap_seconds as i32 {
+                // If strict/balanced, don't overshoot the gap (compare as i64 to avoid i32 truncation)
+                if policy != "Relaxed" && (item.runtime as i64) > remaining_gap_seconds {
                     continue; // Exceeds gap
                 }
 
-                // Time-of-day Content Rules
-                let hour = t.hour();
-                if item.media_type == "Movie" && hour < profile.forbid_horror_before_hour && is_horror_item(item) {
-                    continue; // Horror restriction
+                // Time-of-day Content Rules in local timezone (00:00..05:59 treated as late-night watershed)
+                if item.media_type == "Movie"
+                    && profile.forbid_horror_before_hour > 6
+                    && local_hour >= 6
+                    && local_hour < profile.forbid_horror_before_hour
+                    && is_horror_item(item)
+                {
+                    continue; // Daytime horror restriction
                 }
-                if hour < profile.documentaries_only_after_hour && item.media_type == "Documentary" {
-                    continue; // Documentary time-restriction
+                if let Some(after_h) = profile.documentaries_only_after_hour {
+                    if item.media_type == "Documentary" && (after_h >= 24 || (local_hour >= 6 && local_hour < after_h)) {
+                        continue; // Documentary time-restriction
+                    }
                 }
                 if let Some((start_h, end_h)) = profile.educational_only_between {
-                    if (hour >= start_h && hour < end_h) && item.media_type != "Educational" && policy == "Strict" {
+                    if (local_hour >= start_h && local_hour < end_h) && item.media_type != "Educational" && policy == "Strict" {
                         continue; // Strictly educational block
                     }
                 }
@@ -264,11 +288,10 @@ pub async fn generate_auto_schedule(
                     score += 5.0;
                 }
 
-                // Rotation rules (scoped per channel)
-                let last_aired = get_last_airing(pool, channel_id, &item.id).await;
+                // Rotation rules (scoped per channel via preloaded in-memory map)
                 let mut days_since_aired = 999.0;
-                if let Some(la) = last_aired {
-                    let diff = t.signed_duration_since(la);
+                if let Some(la) = last_airings.get(&item.id) {
+                    let diff = t.signed_duration_since(*la);
                     days_since_aired = diff.num_days() as f64;
                     
                     if item.media_type == "Movie" && days_since_aired < 30.0 {
@@ -280,9 +303,9 @@ pub async fn generate_auto_schedule(
                     }
                 }
 
-                // Adjust based on how well it fits the remaining gap
-                let size_diff = (remaining_gap_seconds as i32 - item.runtime).abs();
-                score -= (size_diff as f64) * 0.001; // Tiny penalty for size misfit
+                // Bounded penalty for gap size misfit (prevents huge gaps from dwarfing ratings)
+                let size_diff = (remaining_gap_seconds - item.runtime as i64).abs().min(86_400);
+                score -= (size_diff as f64) * 0.0001;
 
                 if score > best_score {
                     best_score = score;
@@ -299,32 +322,39 @@ pub async fn generate_auto_schedule(
 
             // If we found a candidate, schedule it!
             if let Some(candidate) = best_candidate {
-                // If a Movie and we have a Bumper, insert a bumper first!
+                // If a Movie and we have a Bumper, insert a bumper only if room remains for the movie
                 if candidate.media_type == "Movie" && !is_filler {
-                    if let Some(bumper) = library_items.iter().find(|i| i.media_type == "Bumper") {
+                    if let Some(bumper) = library_items.iter().find(|i| i.media_type == "Bumper" && i.runtime > 0) {
                         let bumper_duration = Duration::seconds(bumper.runtime as i64);
                         let bumper_end = (t + bumper_duration).min(gap.end_time);
-                        sqlx::query(
-                            "INSERT INTO schedule_entries (id, schedule_id, media_item_id, start_time, end_time, is_locked, explanation) \
-                             VALUES ($1, $2, $3, $4, $5, $6, $7)"
-                        )
-                        .bind(format!("se_{}", uuid::Uuid::new_v4()))
-                        .bind(&schedule_id_val)
-                        .bind(&bumper.id)
-                        .bind(t)
-                        .bind(bumper_end)
-                        .bind(0)
-                        .bind("Bumper Identity Rule (Pre-film bumper)")
-                        .execute(pool)
-                        .await?;
+                        if bumper_end > t && bumper_end < gap.end_time {
+                            sqlx::query(
+                                "INSERT INTO schedule_entries (id, schedule_id, media_item_id, start_time, end_time, is_locked, explanation) \
+                                 VALUES ($1, $2, $3, $4, $5, $6, $7)"
+                            )
+                            .bind(format!("se_{}", uuid::Uuid::new_v4()))
+                            .bind(&schedule_id_val)
+                            .bind(&bumper.id)
+                            .bind(t)
+                            .bind(bumper_end)
+                            .bind(0)
+                            .bind("Bumper Identity Rule (Pre-film bumper)")
+                            .execute(pool)
+                            .await?;
 
-                        t = bumper_end;
-                        added_entries += 1;
+                            t = bumper_end;
+                            added_entries += 1;
+                        }
                     }
                 }
 
                 let entry_duration = Duration::seconds(candidate.runtime as i64);
                 let entry_end = (t + entry_duration).min(gap.end_time);
+
+                if entry_end <= t {
+                    t += Duration::minutes(1);
+                    continue;
+                }
 
                 sqlx::query(
                     "INSERT INTO schedule_entries (id, schedule_id, media_item_id, start_time, end_time, is_locked, explanation) \
@@ -340,18 +370,8 @@ pub async fn generate_auto_schedule(
                 .execute(pool)
                 .await?;
 
-                // Add to history to support rotation calculations for the rest of generation
-                sqlx::query(
-                    "INSERT INTO playback_history (id, channel_id, media_item_id, aired_at, duration_aired) \
-                     VALUES ($1, $2, $3, $4, $5)"
-                )
-                .bind(format!("hist_{}", uuid::Uuid::new_v4()))
-                .bind(channel_id)
-                .bind(&candidate.id)
-                .bind(t)
-                .bind(candidate.runtime)
-                .execute(pool)
-                .await?;
+                // Track in-memory for rotation calculations during this run without polluting real playback_history
+                last_airings.insert(candidate.id.clone(), t);
 
                 t = entry_end;
                 added_entries += 1;
@@ -373,4 +393,17 @@ fn is_horror_item(item: &MediaItem) -> bool {
         return l.contains("horror") || l.contains("scary") || l.contains("blood") || l.contains("ghost");
     }
     false
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+
+    #[test]
+    fn educational_profile_allows_documentaries() {
+        let profile = ChannelProfile::get_profile_by_name("Educational Channel");
+        assert!(profile.documentaries_only_after_hour.is_none());
+        let doc_profile = ChannelProfile::get_profile_by_name("Documentary Channel");
+        assert!(doc_profile.documentaries_only_after_hour.is_none());
+    }
 }

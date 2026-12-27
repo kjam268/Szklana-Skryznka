@@ -892,29 +892,44 @@ pub async fn read_subtitle_content(
         }
     }
 
-    // 2. If file_path is provided
+    // 2. If file_path is provided — strictly require canonical registration in `subtitles` or `media_files`
     if let Some(ref path) = file_path {
-        let p = std::path::Path::new(path);
-        if p.exists() {
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-            if ext == "srt" || ext == "vtt" || ext == "sub" {
-                return read_subtitle_file_tolerant(p);
-            }
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(p) if p.is_file() => p,
+            _ => return Err("Subtitle source path does not exist or is not a regular file".to_string()),
+        };
+        let canonical_str = canonical.to_string_lossy().to_string();
+        let is_registered: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM subtitles WHERE file_path = $1 OR file_path = $2) \
+                  + (SELECT COUNT(*) FROM media_files WHERE file_path = $1 OR file_path = $2)"
+        )
+        .bind(path)
+        .bind(&canonical_str)
+        .fetch_one(&*pool)
+        .await
+        .unwrap_or(0);
+        if is_registered == 0 {
+            return Err("Access denied: file is not registered in library".to_string());
+        }
 
-            // 3. If file is a video container (.mkv, .mp4, etc.) and an embedded track index is requested
-            let stream_idx = track_index.or_else(|| {
-                subtitle_id.as_ref().and_then(|id| {
-                    if id.starts_with("embedded_") {
-                        id.strip_prefix("embedded_").and_then(|s| s.parse::<usize>().ok())
-                    } else {
-                        None
-                    }
-                })
-            });
+        let ext = canonical.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if ext == "srt" || ext == "vtt" || ext == "sub" {
+            return read_subtitle_file_tolerant(&canonical);
+        }
 
-            if let Some(idx) = stream_idx {
-                return extract_embedded_subtitle_cached(path, idx).await;
-            }
+        // 3. If file is a video container (.mkv, .mp4, etc.) and an embedded track index is requested
+        let stream_idx = track_index.or_else(|| {
+            subtitle_id.as_ref().and_then(|id| {
+                if id.starts_with("embedded_") {
+                    id.strip_prefix("embedded_").and_then(|s| s.parse::<usize>().ok())
+                } else {
+                    None
+                }
+            })
+        });
+
+        if let Some(idx) = stream_idx {
+            return extract_embedded_subtitle_cached(&canonical_str, idx).await;
         }
     }
 
@@ -1605,7 +1620,7 @@ pub async fn test_api_key(provider: String, api_key: String) -> Result<String, S
                     .get("https://api.themoviedb.org/3/configuration")
                     .query(&[("api_key", key)])
             };
-            let res = req.send().await.map_err(|e| format!("Network error: {}", e))?;
+            let res = req.send().await.map_err(|e| format!("Network error: {}", e.without_url()))?;
             if res.status().is_success() {
                 Ok(if is_v4 {
                     "TMDb connected (v4 Read Access Token)".to_string()
@@ -1625,7 +1640,7 @@ pub async fn test_api_key(provider: String, api_key: String) -> Result<String, S
                 .query(&[("apikey", key), ("i", "tt0111161")])
                 .send()
                 .await
-                .map_err(|e| format!("Network error: {}", e))?;
+                .map_err(|e| format!("Network error: {}", e.without_url()))?;
             let status = res.status();
             let body: serde_json::Value = res.json().await.unwrap_or_default();
             if status.is_success() && body["Response"].as_str() == Some("True") {
@@ -1652,7 +1667,7 @@ pub async fn test_api_key(provider: String, api_key: String) -> Result<String, S
             if use_auth {
                 req = req.header("Authorization", format!("Bearer {}", key));
             }
-            let res = req.send().await.map_err(|e| format!("Network error: {}", e))?;
+            let res = req.send().await.map_err(|e| format!("Network error: {}", e.without_url()))?;
             let status = res.status();
             let body: serde_json::Value = res.json().await.unwrap_or_default();
             if !status.is_success() || body.get("errors").is_some() {
@@ -1699,59 +1714,61 @@ pub async fn test_api_key(provider: String, api_key: String) -> Result<String, S
 
 #[tauri::command]
 pub async fn purge_database(app: tauri::AppHandle, pool: DbState<'_>, target: String) -> Result<String, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let result = match target.as_str() {
         "library" => {
-            sqlx::query("DELETE FROM media_genres").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_actors").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_directors").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_tags").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM subtitles").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_files").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_items").execute(&*pool).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_genres").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_actors").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_directors").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_tags").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM subtitles").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_files").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_items").execute(&mut *tx).await.map_err(|e| e.to_string())?;
             Ok("Library assets successfully purged.".to_string())
         }
         "schedule" => {
-            sqlx::query("DELETE FROM schedule_entries").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM schedules").execute(&*pool).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM schedule_entries").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM schedules").execute(&mut *tx).await.map_err(|e| e.to_string())?;
             Ok("Scheduled blocks successfully purged.".to_string())
         }
         "all_keep_settings" => {
-            sqlx::query("DELETE FROM media_genres").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_actors").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_directors").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_tags").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM subtitles").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_files").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_items").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM schedule_entries").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM schedules").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM playback_history").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM watchlists").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM suggestion_watchlists").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM analysis_jobs").execute(&*pool).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_genres").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_actors").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_directors").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_tags").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM subtitles").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_files").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_items").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM schedule_entries").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM schedules").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM playback_history").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM watchlists").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM suggestion_watchlists").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM analysis_jobs").execute(&mut *tx).await.map_err(|e| e.to_string())?;
             Ok("Library and schedule records successfully purged.".to_string())
         }
         "all" => {
-            sqlx::query("DELETE FROM media_genres").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_actors").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_directors").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_tags").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM subtitles").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_files").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM media_items").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM schedule_entries").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM schedules").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM playback_history").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM watchlists").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM suggestion_watchlists").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM analysis_jobs").execute(&*pool).await.map_err(|e| e.to_string())?;
-            sqlx::query("DELETE FROM settings").execute(&*pool).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_genres").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_actors").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_directors").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_tags").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM subtitles").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_files").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM media_items").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM schedule_entries").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM schedules").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM playback_history").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM watchlists").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM suggestion_watchlists").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM analysis_jobs").execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("DELETE FROM settings").execute(&mut *tx).await.map_err(|e| e.to_string())?;
             Ok("Complete database & watched folder paths successfully purged.".to_string())
         }
         _ => Err("Invalid purge target".to_string())
     };
 
     if result.is_ok() {
+        tx.commit().await.map_err(|e| e.to_string())?;
         let _ = app.emit("library-updated", ());
         let _ = app.emit("database-purged", &target);
     }
@@ -2431,7 +2448,15 @@ pub async fn download_opensubtitles_internal(
     let parent_dir = path.parent().ok_or_else(|| "Failed to get video file directory.".to_string())?;
     let stem = path.file_stem().ok_or_else(|| "Failed to parse video filename.".to_string())?.to_string_lossy();
 
-    let lang_lower = language.to_lowercase();
+    let lang_lower = language.trim().to_lowercase();
+    let valid_lang = !lang_lower.is_empty()
+        && lang_lower.len() <= 10
+        && lang_lower.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+        && !lang_lower.starts_with('-')
+        && !lang_lower.ends_with('-');
+    if !valid_lang {
+        return Err(format!("Invalid subtitle language code: {}", language));
+    }
     let subtitle_filename = format!("{}.{}.srt", stem, lang_lower);
     let subtitle_file_path = parent_dir.join(&subtitle_filename);
     let subtitle_path_str = subtitle_file_path.to_string_lossy().to_string();
@@ -2479,16 +2504,32 @@ pub async fn download_opensubtitles_internal(
             .as_str()
             .ok_or_else(|| "No download link returned from OpenSubtitles API.".to_string())?;
 
+        if !download_link.starts_with("https://") {
+            return Err("Rejected non-HTTPS subtitle download URL".to_string());
+        }
+
         let srt_res = client
             .get(download_link)
             .send()
             .await
-            .map_err(|e| format!("Failed to fetch srt file link: {}", e))?;
+            .map_err(|e| format!("Failed to fetch srt file link: {}", e.without_url()))?;
+
+        if !srt_res.status().is_success() {
+            return Err(format!("Subtitle download returned HTTP {}", srt_res.status()));
+        }
+        if let Some(len) = srt_res.content_length() {
+            if len > 5 * 1024 * 1024 {
+                return Err("Subtitle download exceeds 5 MB safety limit".to_string());
+            }
+        }
 
         let srt_bytes = srt_res
             .bytes()
             .await
-            .map_err(|e| format!("Failed to read srt bytes: {}", e))?;
+            .map_err(|e| format!("Failed to read srt bytes: {}", e.without_url()))?;
+        if srt_bytes.len() > 5 * 1024 * 1024 {
+            return Err("Subtitle payload exceeds 5 MB safety limit".to_string());
+        }
 
         std::fs::write(&subtitle_file_path, srt_bytes)
             .map_err(|e| format!("Failed to save srt file: {}", e))?;
@@ -3181,15 +3222,32 @@ pub fn cleanup_orphaned_ffmpeg(app_data_dir: Option<&std::path::Path>) {
             if let Ok(pid) = pid_str.trim().parse::<u32>() {
                 #[cfg(unix)]
                 {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-9", &pid.to_string()])
-                        .output();
+                    // Verify PID still belongs to an ffmpeg process before killing (prevents PID-reuse hazard)
+                    let is_ffmpeg = std::process::Command::new("ps")
+                        .args(["-p", &pid.to_string(), "-o", "comm="])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("ffmpeg"))
+                        .unwrap_or(false);
+                    if is_ffmpeg {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-9", &pid.to_string()])
+                            .output();
+                    }
                 }
                 #[cfg(windows)]
                 {
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/F", "/PID", &pid.to_string()])
-                        .output();
+                    let is_ffmpeg = std::process::Command::new("tasklist")
+                        .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("ffmpeg"))
+                        .unwrap_or(false);
+                    if is_ffmpeg {
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/F", "/PID", &pid.to_string()])
+                            .output();
+                    }
                 }
             }
             let _ = std::fs::remove_file(&pid_path);
@@ -3222,9 +3280,9 @@ fn urlencoding_simple(s: &str) -> String {
     out
 }
 
-/// Minimal percent-decode for query-string values (no external deps).
+/// Minimal percent-decode for query-string values (UTF-8 safe, preserves literal `+` for file paths).
 fn percent_decode_simple(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -3233,19 +3291,69 @@ fn percent_decode_simple(s: &str) -> String {
                 char::from(bytes[i + 1]).to_digit(16),
                 char::from(bytes[i + 2]).to_digit(16),
             ) {
-                out.push(((hi << 4 | lo) as u8) as char);
+                out.push(((hi << 4) | lo) as u8);
                 i += 3;
                 continue;
             }
-        } else if bytes[i] == b'+' {
-            out.push(' ');
-            i += 1;
-            continue;
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Validates that a requested local media file path is a canonical regular file
+/// registered in the SQLite `media_files` table (prevents arbitrary file read & symlink bypass).
+fn validate_registered_media_file(raw_path: &str, allowed_extensions: &[&str]) -> Option<(std::path::PathBuf, String)> {
+    if raw_path.is_empty() || raw_path.contains("..") {
+        return None;
+    }
+    let ext = raw_path.rsplit('.').next().unwrap_or("").to_lowercase();
+    if !allowed_extensions.contains(&ext.as_str()) {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(raw_path).ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+    let canonical_ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if !allowed_extensions.contains(&canonical_ext.as_str()) {
+        return None;
+    }
+    let app_h = player_app_handle().lock().ok().and_then(|h| h.clone())?;
+    let pool = app_h.try_state::<SqlitePool>()?.inner().clone();
+    let canonical_str = canonical.to_string_lossy().to_string();
+    let raw_owned = raw_path.to_string();
+    let is_registered = tauri::async_runtime::block_on(async move {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_files WHERE file_path = $1 OR file_path = $2"
+        )
+        .bind(&raw_owned)
+        .bind(&canonical_str)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0);
+        count > 0
+    });
+    if is_registered {
+        Some((canonical, canonical_ext))
+    } else {
+        None
+    }
+}
+
+fn is_allowed_local_host(req: &str) -> bool {
+    match extract_http_header(req, "Host") {
+        Some(host) => {
+            let lower = host.to_ascii_lowercase();
+            matches!(lower.as_str(), "127.0.0.1:8098" | "localhost:8098" | "[::1]:8098")
+        }
+        None => true, // HTTP/1.0 without Host
+    }
 }
 
 /// Allowlist-based CORS origin resolver for the local HTTP/HLS server (no wildcard `*`).
@@ -3280,19 +3388,16 @@ fn is_trusted_player_origin(req: &str) -> bool {
 }
 
 fn resolve_allowed_cors_origin(req: &str) -> &'static str {
-    for line in req.lines() {
-        if let Some(rest) = line.strip_prefix("Origin:").or_else(|| line.strip_prefix("origin:")) {
-            let origin = rest.trim();
-            match origin {
-                "http://127.0.0.1:8098" => return "http://127.0.0.1:8098",
-                "http://localhost:8098" => return "http://localhost:8098",
-                "http://localhost:1420" => return "http://localhost:1420",
-                "http://127.0.0.1:1420" => return "http://127.0.0.1:1420",
-                "tauri://localhost" => return "tauri://localhost",
-                "http://tauri.localhost" => return "http://tauri.localhost",
-                "https://tauri.localhost" => return "https://tauri.localhost",
-                _ => {}
-            }
+    if let Some(origin) = extract_http_header(req, "Origin") {
+        match origin {
+            "http://127.0.0.1:8098" => return "http://127.0.0.1:8098",
+            "http://localhost:8098" => return "http://localhost:8098",
+            "http://localhost:1420" => return "http://localhost:1420",
+            "http://127.0.0.1:1420" => return "http://127.0.0.1:1420",
+            "tauri://localhost" => return "tauri://localhost",
+            "http://tauri.localhost" => return "http://tauri.localhost",
+            "https://tauri.localhost" => return "https://tauri.localhost",
+            _ => {}
         }
     }
     "http://127.0.0.1:8098"
@@ -3403,12 +3508,36 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
             std::thread::spawn(move || {
                 let _conn_guard = ConnGuard(conn_counter);
                 let mut buffer = [0u8; 16384];
-                let bytes_read = match stream.read(&mut buffer) {
-                    Ok(n) if n > 0 => n,
-                    _ => return,
-                };
+                let mut total_read = 0usize;
+                let read_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    if total_read >= buffer.len() {
+                        let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    match stream.read(&mut buffer[total_read..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total_read += n;
+                            if buffer[..total_read].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                            if std::time::Instant::now() >= read_deadline {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if total_read == 0 {
+                    return;
+                }
 
-                let req = String::from_utf8_lossy(&buffer[..bytes_read]);
+                let req = String::from_utf8_lossy(&buffer[..total_read]);
+                if !is_allowed_local_host(&req) {
+                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 let first_line = match req.lines().next() {
                     Some(l) => l,
                     None => return,
@@ -4345,7 +4474,8 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                         "HTTP/1.1 200 OK\r\n\
                          Access-Control-Allow-Origin: {}\r\n\
                          Vary: Origin\r\n\
-                         Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self';\r\n\
+                         X-Content-Type-Options: nosniff\r\n\
+                         Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'self';\r\n\
                          Content-Type: text/html; charset=utf-8\r\n\
                          Content-Length: {}\r\n\
                          Cache-Control: no-cache\r\n\
@@ -4636,21 +4766,34 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
                 }
 
                 // Endpoint 1: Direct Local Media File Proxy with safe HTTP Byte-Range support
-                if let Some(target_encoded) = raw_path.strip_prefix("/media_file?path=") {
-                    let target_path = url_decode(target_encoded);
-                    let ext = target_path.rsplit('.').next().unwrap_or("").to_lowercase();
-                    let allowed_media_ext = matches!(
-                        ext.as_str(),
-                        "mkv" | "mp4" | "m4v" | "mov" | "avi" | "webm" | "ts" | "mp3" | "aac" | "wav" | "flac" | "m4a" | "srt" | "vtt" | "ass"
-                    );
-                    if target_path.contains("..") || !allowed_media_ext {
-                        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-                        return;
-                    }
-                    let mut file = match std::fs::File::open(&target_path) {
+                // Strictly restricted to canonical regular files registered in SQLite `media_files`.
+                if path == "/media_file" {
+                    let target_path_opt = raw_path.split('?').nth(1).and_then(|qs| {
+                        qs.split('&').find_map(|kv| {
+                            let mut parts = kv.splitn(2, '=');
+                            if parts.next() == Some("path") {
+                                parts.next().map(percent_decode_simple)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    const DIRECT_MEDIA_EXTS: &[&str] = &[
+                        "mkv", "mp4", "m4v", "mov", "avi", "webm", "mp3", "aac", "wav", "flac", "m4a",
+                    ];
+                    let (canonical_path, ext) = match target_path_opt
+                        .and_then(|p| validate_registered_media_file(&p, DIRECT_MEDIA_EXTS))
+                    {
+                        Some(v) => v,
+                        None => {
+                            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            return;
+                        }
+                    };
+                    let mut file = match std::fs::File::open(&canonical_path) {
                         Ok(f) => f,
                         Err(_) => {
-                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             return;
                         }
                     };
@@ -5482,5 +5625,17 @@ mod wp02_tests {
             Some(100),
         );
         assert!(exact > generic_mt, "moviehash + trusted BluRay ({}) should outrank MT WEB-DL ({})", exact, generic_mt);
+    }
+
+    #[test]
+    fn host_header_blocks_dns_rebinding_and_utf8_percent_decode_works() {
+        assert!(is_allowed_local_host("GET /api/now-playing HTTP/1.1\r\nHost: 127.0.0.1:8098\r\n\r\n"));
+        assert!(is_allowed_local_host("GET /api/now-playing HTTP/1.1\r\nHost: localhost:8098\r\n\r\n"));
+        assert!(!is_allowed_local_host("GET /api/now-playing HTTP/1.1\r\nHost: attacker.evil:8098\r\n\r\n"));
+        // UTF-8 multi-byte percent decoding (e.g. French "Été" + literal "+")
+        assert_eq!(percent_decode_simple("%C3%89t%C3%A9+2026"), "Été+2026");
+        // /media_file containment rejects non-registered and .ts files
+        assert!(validate_registered_media_file("/tmp/app.ts", &["mkv", "mp4"]).is_none());
+        assert!(validate_registered_media_file("/etc/../etc/passwd.mp4", &["mkv", "mp4"]).is_none());
     }
 }

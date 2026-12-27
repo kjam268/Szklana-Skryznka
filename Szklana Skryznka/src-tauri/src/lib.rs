@@ -13,7 +13,7 @@ use tauri::Listener;
 use tauri::menu::{Menu, MenuItem, Submenu, CheckMenuItem};
 
 pub struct RecentHistory {
-    pub items: tokio::sync::Mutex<Vec<(String, String)>>,
+    pub items: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -177,11 +177,14 @@ pub fn run() {
             tauri::async_runtime::block_on(async move {
                 let pool = db::init_db(&handle).await.expect("Failed to initialize database");
                 
-                // Reset any stale scan_in_progress flag left from a previous crash/interruption
+                // Reset any stale flags & interrupted analysis jobs left from a previous crash/interruption
                 let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_in_progress', 'false')")
                     .execute(&pool)
                     .await;
                 let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_stop_requested', 'false')")
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("UPDATE analysis_jobs SET status = 'pending', progress_percent = 0 WHERE status = 'running'")
                     .execute(&pool)
                     .await;
                 
@@ -255,33 +258,8 @@ pub fn run() {
                     }
                 });
 
-                // Trigger full sync-and-scan scan of all registered library directories on load/startup
-                let scanned_paths_str: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'scanned_paths'")
-                    .fetch_optional(&pool)
-                    .await
-                    .unwrap_or(None);
-
-                if let Some(paths_str) = scanned_paths_str {
-                    let startup_pool = pool.clone();
-                    let startup_handle = handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let paths: Vec<String> = paths_str.split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
-
-                        for path in paths {
-                            let _ = startup_handle.asset_protocol_scope().allow_directory(std::path::Path::new(&path), true);
-                            tracing::info!("Startup Scan: Pruning and scanning watched path: {}", path);
-                            let _ = scanner::scan_directory(&startup_handle, &startup_pool, &path).await;
-                        }
-                        
-                        let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('scan_in_progress', 'false')")
-                            .execute(&startup_pool)
-                            .await;
-                        let _ = startup_handle.emit("library-updated", ());
-                    });
-                }
+                // Startup auto-scan is handled cleanly once by the FS watcher loop below
+                // (avoids duplicate concurrent startup scans racing on SQLite).
 
                 // Spawn filesystem folder watcher thread (Critic D)
                 let watcher_pool = pool.clone();
@@ -564,7 +542,7 @@ pub fn run() {
                             // Write mappings to shared RecentHistory state
                             {
                                 let history = worker_handle.state::<RecentHistory>();
-                                let mut items_guard = history.items.lock().await;
+                                let mut items_guard = history.items.lock().unwrap_or_else(|e| e.into_inner());
                                 *items_guard = mappings;
                             }
                         }
@@ -1173,8 +1151,17 @@ pub fn run() {
                                 false
                             };
 
+                            let av1_opt_in = sqlx::query_scalar::<_, String>(
+                                "SELECT value FROM settings WHERE key = 'auto_av1_legacy_convert'"
+                            )
+                            .fetch_optional(&worker_pool)
+                            .await
+                            .unwrap_or(None)
+                            .unwrap_or_default()
+                                == "true";
+
                             let mut converted_one = false;
-                            if !live_hls_active {
+                            if av1_opt_in && !live_hls_active {
                                 if let Ok(legacy_rows) = sqlx::query(
                                     "SELECT id, file_path, video_codec, audio_codec, duration FROM media_files \
                                      WHERE video_codec IS NOT NULL AND video_codec != '' AND video_codec != 'Unknown' \
@@ -1261,8 +1248,12 @@ pub fn run() {
                                             let embedded: String = row.try_get("embedded_subtitles").unwrap_or_default();
                                             let ext_langs: String = row.try_get::<Option<String>, _>("ext_langs").unwrap_or(None).unwrap_or_default();
                                             let combined = format!("{},{}", embedded.to_lowercase(), ext_langs.to_lowercase());
-                                            let has_fr = combined.contains("fr") || combined.contains("fre") || combined.contains("french");
-                                            let has_en = combined.contains("en") || combined.contains("eng") || combined.contains("english");
+                                            let tokens: Vec<&str> = combined
+                                                .split(|c: char| !c.is_ascii_alphanumeric())
+                                                .filter(|t| !t.is_empty())
+                                                .collect();
+                                            let has_fr = tokens.iter().any(|t| matches!(*t, "fr" | "fre" | "fra" | "french"));
+                                            let has_en = tokens.iter().any(|t| matches!(*t, "en" | "eng" | "english"));
                                             if !has_fr && !attempted_auto_subs.contains(&(id.clone(), "fr".to_string())) {
                                                 return Some((id, title, "fr".to_string()));
                                             }
@@ -1274,7 +1265,6 @@ pub fn run() {
 
                                         if let Some((item_id, item_title, lang)) = target_sub {
                                             fetched_sub = true;
-                                            attempted_auto_subs.insert((item_id.clone(), lang.clone()));
                                             let tray_msg = format!("Subtitles: Fetching {} for {}", lang.to_uppercase(), item_title);
                                             if let Some(tray) = worker_handle.tray_by_id("main-tray") {
                                                 let _ = tray.set_tooltip(Some(tray_msg.clone()));
@@ -1286,6 +1276,7 @@ pub fn run() {
                                                     if let Some(best) = results.into_iter().find(|r| r.language == lang) {
                                                         match commands::download_opensubtitles_internal(&worker_pool, &item_id, best.file_id, &lang).await {
                                                             Ok(saved) => {
+                                                                attempted_auto_subs.insert((item_id.clone(), lang.clone()));
                                                                 tracing::info!(
                                                                     "Idle subtitle fetched ({}, score {}, hash={}): {} -> {}",
                                                                     lang.to_uppercase(), best.score, best.moviehash_match, item_title, saved
@@ -1300,6 +1291,9 @@ pub fn run() {
                                                                 tracing::warn!("Idle subtitle download failed for {} ({}): {}", item_title, lang, e);
                                                             }
                                                         }
+                                                    } else {
+                                                        // Definitive no-results — avoid retrying until restart
+                                                        attempted_auto_subs.insert((item_id.clone(), lang.clone()));
                                                     }
                                                 }
                                                 Err(e) if e == "QUOTA_EXCEEDED" => {
@@ -1342,7 +1336,7 @@ pub fn run() {
                       is_launching: std::sync::atomic::AtomicBool::new(false),
                   });
                   handle.manage(RecentHistory {
-                      items: tokio::sync::Mutex::new(Vec::new()),
+                      items: std::sync::Mutex::new(Vec::new()),
                   });
 
                   let app_dir = handle.path().app_data_dir().unwrap();
@@ -1382,7 +1376,7 @@ pub fn run() {
                  let id_str = event.id().0.as_str();
                  let history = app.state::<RecentHistory>();
                   let item_id = {
-                      let items = history.items.blocking_lock();
+                      let items = history.items.lock().unwrap_or_else(|e| e.into_inner());
                       items.iter().find(|(menu_id, _)| menu_id == id_str).map(|(_, item_id)| item_id.clone())
                   };
 
@@ -1688,7 +1682,14 @@ async fn convert_legacy_file_to_av1(
         .and_then(|s| s.to_str())
         .ok_or_else(|| "Invalid source filename".to_string())?;
 
-    let tmp_path = parent.join(format!("{}.av1.tmp.mkv", stem));
+    // Write temp output outside watched library directories so the OS watcher never triggers a scan/kill loop
+    let tmp_dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("av1_tmp");
+    let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+    let tmp_path = tmp_dir.join(format!("{}.av1.tmp.mkv", file_id));
     let mut final_path = parent.join(format!("{}.mkv", stem));
     // If another distinct file already exists at `<stem>.mkv` (not the source itself), avoid clobbering it
     if final_path != src_path && final_path.exists() {
@@ -1697,11 +1698,14 @@ async fn convert_legacy_file_to_av1(
 
     let ffmpeg = crate::media_engine::find_ffmpeg();
     let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.kill_on_drop(true);
     cmd.args([
         "-y",
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        "file",
         "-i",
         src_path_str,
         "-map",
@@ -1863,35 +1867,52 @@ async fn convert_legacy_file_to_av1(
     }
 
     let probed = scanner::extract_metadata(&tmp_path).await;
-    if !probed.video_codec.to_lowercase().contains("av1") || probed.duration <= 0 {
+    let max_duration_drift = (duration_sec / 20).max(10); // +/- 5% or 10s tolerance
+    if !probed.video_codec.to_lowercase().contains("av1")
+        || probed.duration <= 0
+        || (probed.duration - duration_sec).abs() > max_duration_drift
+    {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(format!(
-            "Verification failed (codec={}, duration={})",
-            probed.video_codec, probed.duration
+            "Verification failed (codec={}, expected_dur={}s, actual_dur={}s)",
+            probed.video_codec, duration_sec, probed.duration
         ));
     }
 
-    // Atomic replacement: if replacing same path (<stem>.mkv), rename overwrites cleanly on Unix
+    // Safe replacement: stage across filesystems if needed, back up original before replacing,
+    // verify DB update succeeds, and only then delete the backup.
+    let backup_path = parent.join(format!("{}.orig.bak", stem));
     if final_path == src_path {
-        #[cfg(target_os = "windows")]
-        {
-            let _ = tokio::fs::remove_file(src_path).await;
+        tokio::fs::rename(src_path, &backup_path)
+            .await
+            .map_err(|e| format!("Failed to stage original backup: {}", e))?;
+    }
+
+    let move_res = match tokio::fs::rename(&tmp_path, &final_path).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Cross-device rename fallback: copy then remove tmp
+            tokio::fs::copy(&tmp_path, &final_path)
+                .await
+                .map_err(|e| format!("Failed to copy finalized AV1 file: {}", e))
+                .map(|_| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                })
         }
-        tokio::fs::rename(&tmp_path, &final_path)
-            .await
-            .map_err(|e| format!("Failed to replace original file: {}", e))?;
-    } else {
-        tokio::fs::rename(&tmp_path, &final_path)
-            .await
-            .map_err(|e| format!("Failed to finalize AV1 file: {}", e))?;
-        let _ = tokio::fs::remove_file(src_path).await;
+    };
+    if let Err(e) = move_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        if final_path == src_path && backup_path.exists() {
+            let _ = tokio::fs::rename(&backup_path, src_path).await;
+        }
+        return Err(e);
     }
 
     let final_path_str = final_path.to_string_lossy().to_string();
     let new_size = tmp_meta.len() as i64;
     let new_score = scanner::calculate_quality_score_from_meta(&final_path_str, &probed, None, None);
 
-    let _ = sqlx::query(
+    let db_res = sqlx::query(
         "UPDATE media_files SET file_path = $1, file_size = $2, duration = $3, resolution = $4, \
          video_codec = $5, audio_codec = $6, video_bitrate = $7, frame_rate = $8, audio_channels = $9, \
          audio_language = $10, audio_tracks = $11, embedded_subtitles = $12, color_space = $13, \
@@ -1921,6 +1942,22 @@ async fn convert_legacy_file_to_av1(
     .bind(file_id)
     .execute(pool)
     .await;
+
+    if let Err(e) = db_res {
+        // Roll back file swap on DB error so DB and disk never diverge
+        let _ = tokio::fs::remove_file(&final_path).await;
+        if final_path == src_path && backup_path.exists() {
+            let _ = tokio::fs::rename(&backup_path, src_path).await;
+        }
+        return Err(format!("DB update failed after AV1 conversion: {}", e));
+    }
+
+    // DB updated cleanly — now safe to remove backup/original
+    if final_path == src_path {
+        let _ = tokio::fs::remove_file(&backup_path).await;
+    } else {
+        let _ = tokio::fs::remove_file(src_path).await;
+    }
 
     // Clear old analysis job so Pass 2 re-verifies the new AV1 file
     let _ = sqlx::query("DELETE FROM analysis_jobs WHERE media_file_id = $1")

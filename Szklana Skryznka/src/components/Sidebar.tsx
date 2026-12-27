@@ -33,22 +33,28 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     let unlistenPurge: (() => void) | null = null;
     let unlistenKey: (() => void) | null = null;
     const setupMenuListeners = async () => {
       try {
-        unlistenPurge = await listen("menu-purge-database", () => {
+        const u1 = await listen("menu-purge-database", () => {
           setActiveTab("settings");
         });
-        unlistenKey = await listen("menu-set-api-key", () => {
+        if (cancelled) { u1(); return; }
+        unlistenPurge = u1;
+        const u2 = await listen("menu-set-api-key", () => {
           setActiveTab("settings");
         });
+        if (cancelled) { u2(); return; }
+        unlistenKey = u2;
       } catch (e) {
         console.error("Failed to setup menu listeners:", e);
       }
     };
     setupMenuListeners();
     return () => {
+      cancelled = true;
       if (unlistenPurge) unlistenPurge();
       if (unlistenKey) unlistenKey();
     };
@@ -95,10 +101,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
     }
   };
 
+  // Check API connectivity once on mount (instead of burning OMDb daily quota on every tab switch)
   useEffect(() => {
     checkConnection();
     checkOmdbConnection();
-  }, [activeTab]);
+  }, []);
 
   const menuItems = [
     { id: "onair", label: t("nav_onair", uiLang), icon: Tv, highlight: true },

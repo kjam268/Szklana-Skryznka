@@ -12,6 +12,7 @@ import { Settings } from "./pages/Settings";
 import { TvClient } from "./pages/TvClient";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { SeasonalDecorations } from "./components/SeasonalDecorations";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { useNotificationStore } from "./store";
 import { useKeyboardShortcut } from "./hooks/useKeyboardShortcuts";
 import { useKeyBindings } from "./utils/keybindings";
@@ -117,7 +118,7 @@ function App() {
         <div className="absolute inset-0 bg-[linear-gradient(rgba(18,16,16,0)_50%,rgba(0,0,0,0.15)_50%)] bg-[size:100%_4px] pointer-events-none z-40 opacity-30" />
         <UpdateBanner />
         <div className="seasonal-content-layer flex-1 flex flex-col overflow-hidden relative z-10">
-          {renderContent()}
+          <ErrorBoundary>{renderContent()}</ErrorBoundary>
         </div>
       </main>
 

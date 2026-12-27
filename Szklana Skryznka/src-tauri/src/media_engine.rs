@@ -122,17 +122,36 @@ fn detect_bit_depth(pix_fmt: &str, profile: &str) -> u32 {
     }
 }
 
+fn validate_local_media_input(file_path: &str) -> Result<String, String> {
+    let canonical = std::fs::canonicalize(file_path)
+        .map_err(|e| format!("Invalid local media path: {}", e))?;
+    if !canonical.is_file() {
+        return Err("Media path is not a regular file".to_string());
+    }
+    Ok(canonical.to_string_lossy().to_string())
+}
+
+fn validate_non_negative_ts(ts: f64) -> Result<f64, String> {
+    if !ts.is_finite() || ts < 0.0 {
+        return Err("Invalid timestamp".to_string());
+    }
+    Ok(ts)
+}
+
 pub async fn run_ffprobe_json(file_path: &str) -> Result<Value, String> {
+    let safe_path = validate_local_media_input(file_path)?;
     let exe = find_ffprobe();
     let mut cmd = tokio::process::Command::new(exe);
     cmd.kill_on_drop(true);
     cmd.args([
         "-v", "error",
         "-nostdin",
+        "-protocol_whitelist", "file",
         "-show_entries", "format=duration,bit_rate,size,format_name,format_long_name,tags",
         "-show_entries", "stream=index,codec_type,codec_name,codec_long_name,pix_fmt,width,height,channels,channel_layout,bit_rate,r_frame_rate,sample_rate,tags,color_space,color_transfer,color_primaries,profile,level,disposition",
         "-of", "json",
-        file_path,
+        "--",
+        &safe_path,
     ]);
 
     let output = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output())
@@ -155,15 +174,18 @@ pub async fn run_ffprobe_json(file_path: &str) -> Result<Value, String> {
 
 /// Low-resource single-frame blur/blockiness probe (1 thread, low OS priority).
 pub async fn run_ffmpeg_frame_metrics(file_path: &str, timestamp: f64) -> Result<FrameMetrics, String> {
+    let safe_path = validate_local_media_input(file_path)?;
+    let safe_ts = validate_non_negative_ts(timestamp)?;
     let exe = find_ffmpeg();
     let mut cmd = tokio::process::Command::new(exe);
     cmd.kill_on_drop(true);
     apply_low_priority(&mut cmd);
     cmd.args([
         "-nostdin",
+        "-protocol_whitelist", "file",
         "-threads", "1",
-        "-ss", &format!("{:.2}", timestamp),
-        "-i", file_path,
+        "-ss", &format!("{:.2}", safe_ts),
+        "-i", &safe_path,
         "-vframes", "1",
         "-an",
         "-sn",
@@ -212,6 +234,7 @@ pub async fn run_ffmpeg_frame_metrics(file_path: &str, timestamp: f64) -> Result
 /// - Seeks to 30% into the file (avoids silent opening logos) and analyzes 6 seconds
 /// - Runs single-threaded at low OS priority
 pub async fn run_ffmpeg_ebur128(file_path: &str, duration_sec: i32) -> Result<f64, String> {
+    let safe_path = validate_local_media_input(file_path)?;
     let exe = find_ffmpeg();
     let mut cmd = tokio::process::Command::new(exe);
     cmd.kill_on_drop(true);
@@ -225,10 +248,11 @@ pub async fn run_ffmpeg_ebur128(file_path: &str, duration_sec: i32) -> Result<f6
 
     cmd.args([
         "-nostdin",
+        "-protocol_whitelist", "file",
         "-threads", "1",
         "-ss", &format!("{:.1}", seek_sec),
         "-t", "6",
-        "-i", file_path,
+        "-i", &safe_path,
         "-vn",
         "-sn",
         "-filter_complex", "ebur128=peak=true",
@@ -687,10 +711,11 @@ pub async fn extract_thumbnail_frame(file_path: &str, timestamp_sec: f64) -> Res
 /// Lightweight stream prober using bundled `ffmpeg -i` stderr when `ffprobe` is not
 /// installed on the system. Reliably discovers video, audio, and embedded MKV/MP4 subtitle streams.
 async fn probe_universal_via_ffmpeg(file_path: &str) -> Result<UniversalMediaInfo, String> {
+    let safe_path = validate_local_media_input(file_path)?;
     let exe = find_ffmpeg();
     let mut cmd = tokio::process::Command::new(exe);
     cmd.kill_on_drop(true);
-    cmd.args(["-hide_banner", "-nostdin", "-i", file_path]);
+    cmd.args(["-hide_banner", "-nostdin", "-protocol_whitelist", "file", "-i", &safe_path]);
 
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
         .await

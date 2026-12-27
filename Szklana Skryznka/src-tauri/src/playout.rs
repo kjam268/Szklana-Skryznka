@@ -5,8 +5,8 @@ use crate::models::{PlayoutState, ScheduleEntryDetails, ScheduleEntry};
 async fn fetch_entry_details(
     pool: &SqlitePool,
     entry: ScheduleEntry,
-) -> Result<ScheduleEntryDetails, sqlx::Error> {
-    let row = sqlx::query(
+) -> Result<Option<ScheduleEntryDetails>, sqlx::Error> {
+    let row_opt = sqlx::query(
         "SELECT mi.title, mi.media_type, mi.runtime, mi.poster_path, mi.backdrop_path, \
          mi.synopsis, mi.year, \
          mf.file_path, mf.audio_tracks, mf.audio_language, mf.embedded_subtitles, \
@@ -18,8 +18,12 @@ async fn fetch_entry_details(
          WHERE mi.id = $1 LIMIT 1"
     )
     .bind(&entry.media_item_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
+
+    let Some(row) = row_opt else {
+        return Ok(None);
+    };
 
     let item_title: String = row.get("title");
     let media_type: String = row.get("media_type");
@@ -34,7 +38,7 @@ async fn fetch_entry_details(
     let year: Option<i32> = row.get("year");
     let director: Option<String> = row.get("director");
 
-    Ok(ScheduleEntryDetails {
+    Ok(Some(ScheduleEntryDetails {
         entry,
         item_title,
         media_type,
@@ -48,7 +52,7 @@ async fn fetch_entry_details(
         synopsis,
         year,
         director,
-    })
+    }))
 }
 
 pub async fn get_playout_state(
@@ -57,12 +61,13 @@ pub async fn get_playout_state(
     current_time: DateTime<Utc>,
 ) -> Result<PlayoutState, sqlx::Error> {
     // 1. Find the active entry: start_time <= current_time AND effective_end_time > current_time
-    // We treat zero-duration entries (start_time == end_time) as having a 66-minute (3960s) effective duration.
+    // Ordered deterministically by most recent start_time DESC when entries overlap.
     let active_entry: Option<ScheduleEntry> = sqlx::query_as::<_, ScheduleEntry>(
         "SELECT se.* FROM schedule_entries se \
          JOIN schedules s ON se.schedule_id = s.id \
          WHERE s.channel_id = $1 AND datetime(se.start_time) <= datetime($2) \
          AND (CASE WHEN se.start_time = se.end_time THEN datetime(se.start_time, '+3960 seconds') ELSE datetime(se.end_time) END) > datetime($2) \
+         ORDER BY datetime(se.start_time) DESC \
          LIMIT 1"
     )
     .bind(channel_id)
@@ -71,7 +76,7 @@ pub async fn get_playout_state(
     .await?;
 
     let active_details = match active_entry {
-        Some(entry) => Some(fetch_entry_details(pool, entry).await?),
+        Some(entry) => fetch_entry_details(pool, entry).await?,
         None => None,
     };
 
@@ -110,7 +115,7 @@ pub async fn get_playout_state(
     .await?;
 
     let next_details = match next_entry {
-        Some(entry) => Some(fetch_entry_details(pool, entry).await?),
+        Some(entry) => fetch_entry_details(pool, entry).await?,
         None => None,
     };
 
@@ -133,7 +138,7 @@ pub async fn get_playout_state(
     .await?;
 
     let previous_details = match previous_entry {
-        Some(entry) => Some(fetch_entry_details(pool, entry).await?),
+        Some(entry) => fetch_entry_details(pool, entry).await?,
         None => None,
     };
 

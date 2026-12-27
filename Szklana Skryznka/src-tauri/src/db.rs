@@ -54,6 +54,18 @@ pub async fn init_db(app_handle: &tauri::AppHandle) -> Result<SqlitePool, Box<dy
         .connect_with(options)
         .await?;
 
+    // Re-apply 0600 to WAL/SHM files created during connect_with()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm"] {
+            let f = app_dir.join(format!("szklana_skryznka.db{}", suffix));
+            if f.exists() {
+                let _ = fs::set_permissions(&f, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
     // 6. Run migrations
     sqlx::migrate!("./migrations")
         .run(&pool)
@@ -83,14 +95,21 @@ pub async fn init_db(app_handle: &tauri::AppHandle) -> Result<SqlitePool, Box<dy
 }
 
 async fn add_column_if_missing(pool: &SqlitePool, table: &str, column: &str, col_type: &str) {
-    let check_query = format!("SELECT count(*) FROM pragma_table_info('{}') WHERE name = '{}'", table, column);
+    let valid_ident = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_ident(table) || !valid_ident(column) {
+        return;
+    }
+    let check_query = format!("SELECT count(*) FROM pragma_table_info('{}') WHERE name = $1", table);
     let exists: i64 = sqlx::query_scalar(&check_query)
+        .bind(column)
         .fetch_one(pool)
         .await
         .unwrap_or(0);
     if exists == 0 {
         let alter_query = format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, col_type);
-        let _ = sqlx::query(&alter_query).execute(pool).await;
+        if let Err(e) = sqlx::query(&alter_query).execute(pool).await {
+            tracing::warn!("add_column_if_missing({}.{}) failed: {}", table, column, e);
+        }
     }
 }
 

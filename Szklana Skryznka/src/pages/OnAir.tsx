@@ -363,6 +363,7 @@ export const OnAir: React.FC = () => {
       return;
     }
 
+    let cancelled = false;
     let createdUrl: string | null = null;
     invoke<string>("read_subtitle_content", {
       filePath: sub.file_path || activeEntry?.file_path || null,
@@ -370,18 +371,21 @@ export const OnAir: React.FC = () => {
       trackIndex: sub.track_index !== undefined ? sub.track_index : null,
     })
       .then(text => {
+        if (cancelled) return;
         const cues = parseSrtToCues(text);
         setCurrentCues(cues);
         createdUrl = srtToVttBlobUrl(text);
         setVttTrackUrl(createdUrl);
       })
       .catch(err => {
+        if (cancelled) return;
         console.warn("Failed to load subtitle content:", err);
         setCurrentCues([]);
         setVttTrackUrl("");
       });
 
     return () => {
+      cancelled = true;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
   }, [selectedSubtitleId, subtitles, activeEntry?.file_path]);

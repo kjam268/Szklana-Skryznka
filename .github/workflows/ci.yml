@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  checks: write
 
 jobs:
   frontend:
@@ -71,5 +70,5 @@ jobs:
 
       - name: RustSec Advisory Audit (cargo-audit)
         run: |
-          cargo install cargo-audit --locked
+          cargo install cargo-audit --version 0.23.0 --locked
           cargo audit
