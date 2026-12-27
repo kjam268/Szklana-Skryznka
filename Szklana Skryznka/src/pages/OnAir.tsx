@@ -10,6 +10,7 @@ import {
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useKeyBindings } from "../utils/keybindings";
 import { BroadcastClock } from "../components/BroadcastClock";
+import { PlayoutProgressBar } from "../components/PlayoutProgressBar";
 import {
   DEFAULT_SUBTITLE_STYLE,
   loadSubtitleStyle,
@@ -68,7 +69,14 @@ function srtToVttBlobUrl(srtText: string): string {
 }
 
 export const OnAir: React.FC = () => {
-  const { playoutState, fetchPlayoutState, channels, fetchChannels, activeChannelId, setActiveChannelId, createChannel, deleteChannel } = useChannelStore();
+  const playoutState = useChannelStore((s) => s.playoutState);
+  const fetchPlayoutState = useChannelStore((s) => s.fetchPlayoutState);
+  const channels = useChannelStore((s) => s.channels);
+  const fetchChannels = useChannelStore((s) => s.fetchChannels);
+  const activeChannelId = useChannelStore((s) => s.activeChannelId);
+  const setActiveChannelId = useChannelStore((s) => s.setActiveChannelId);
+  const createChannel = useChannelStore((s) => s.createChannel);
+  const deleteChannel = useChannelStore((s) => s.deleteChannel);
   const [monitorActive, setMonitorActive] = useState(true);
   const [playerUrl, setPlayerUrl] = useState("http://127.0.0.1:8098/player");
   const [urlCopied, setUrlCopied] = useState(false);
@@ -111,8 +119,7 @@ export const OnAir: React.FC = () => {
   const [inspectorSubtitles, setInspectorSubtitles] = useState<SubtitleRecordInfo[]>([]);
   const [inspectorAudioTracks, setInspectorAudioTracks] = useState<AudioStreamInfo[]>([]);
 
-  const [localProgress, setLocalProgress] = useState(0);
-  const localProgressRef = useRef<number>(0);
+  const activeStartTimeRef = useRef<string | null>(null);
   const hlsRetryCountRef = useRef<number>(0);
   const hlsRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -120,8 +127,12 @@ export const OnAir: React.FC = () => {
       if (hlsRetryTimerRef.current) clearTimeout(hlsRetryTimerRef.current);
     };
   }, []);
-  useEffect(() => { localProgressRef.current = localProgress; }, [localProgress]);
-  const [remainingTimeStr, setRemainingTimeStr] = useState("00:00:00");
+  const getWallClockProgressSec = useCallback((): number => {
+    const startStr = activeStartTimeRef.current;
+    if (!startStr) return 0;
+    const startMs = new Date(startStr).getTime();
+    return Number.isFinite(startMs) ? Math.max(0, (Date.now() - startMs) / 1000) : 0;
+  }, []);
   const [comingPrograms, setComingPrograms] = useState<ScheduleEntryDetails[]>([]);
 
   // Active Subtitles & Audio Track state
@@ -164,6 +175,7 @@ export const OnAir: React.FC = () => {
   }, []);
 
   const activeEntry = playoutState?.active_entry;
+  activeStartTimeRef.current = activeEntry?.start_time ?? null;
 
   useEffect(() => {
     const checkIntro = () => {
@@ -422,18 +434,19 @@ export const OnAir: React.FC = () => {
     }
 
     const updateCue = () => {
+      const wallProgress = getWallClockProgressSec();
       let currentSec: number;
       if (hlsVideoRef.current && hlsVideoRef.current.readyState >= 1) {
         const rawT = hlsVideoRef.current.currentTime;
         const offset = hlsPlayoutStartRef.current;
         // If HLS started at 0 while the programme is already underway, fallback to wall-clock progress
-        currentSec = (offset === 0 && rawT < 2 && localProgressRef.current > 5)
-          ? localProgressRef.current
+        currentSec = (offset === 0 && rawT < 2 && wallProgress > 5)
+          ? wallProgress
           : rawT + offset;
-      } else if (videoRef.current && videoRef.current.readyState >= 1 && (videoRef.current.currentTime > 0 || localProgressRef.current < 2)) {
+      } else if (videoRef.current && videoRef.current.readyState >= 1 && (videoRef.current.currentTime > 0 || wallProgress < 2)) {
         currentSec = videoRef.current.currentTime;
       } else {
-        currentSec = localProgressRef.current;
+        currentSec = wallProgress;
       }
       const adjustedTime = currentSec + (subOffsetMs / 1000);
       // Binary search sorted cues (O(log N) instead of linear .find() every 150ms)
@@ -576,37 +589,19 @@ export const OnAir: React.FC = () => {
     };
   }, [inspectTarget?.media_item_id, inspectTarget?.file_path]);
 
-  // Sync timer - fetch playout state every 8 seconds, update clock and progress every 1 second
+  // Sync timer - fetch playout state every 8 seconds (1Hz progress bar is isolated in <PlayoutProgressBar />)
   useEffect(() => {
     const channelId = activeChannelId || channels[0]?.id || "chan_default";
     fetchPlayoutState(channelId, new Date().toISOString());
-
-    const fastInterval = setInterval(() => {
-      if (playoutState?.active_entry) {
-        const startMs = new Date(playoutState.active_entry.start_time).getTime();
-        const nowMs = new Date().getTime();
-        const elapsedSec = Math.max(0, (nowMs - startMs) / 1000);
-        
-        const dur = playoutState.active_entry.duration;
-        setLocalProgress(elapsedSec);
-        
-        const rem = Math.max(0, dur - elapsedSec);
-        const remH = Math.floor(rem / 3600).toString().padStart(2, "0");
-        const remM = Math.floor((rem % 3600) / 60).toString().padStart(2, "0");
-        const remS = Math.floor(rem % 60).toString().padStart(2, "0");
-        setRemainingTimeStr(`${remH}:${remM}:${remS}`);
-      }
-    }, 1000);
 
     const slowInterval = setInterval(() => {
       fetchPlayoutState(channelId, new Date().toISOString());
     }, 8000);
 
     return () => {
-      clearInterval(fastInterval);
       clearInterval(slowInterval);
     };
-  }, [activeChannelId, channels, playoutState?.active_entry?.id, fetchPlayoutState]);
+  }, [activeChannelId, channels, fetchPlayoutState]);
 
   // Note: Do NOT stop_transcode on unmount — switching sidebar tabs unmounts OnAir,
   // and killing the transcoder would interrupt the TV window and browser player.
@@ -682,14 +677,14 @@ export const OnAir: React.FC = () => {
   // Synchronize direct video playout offset
   useEffect(() => {
     if (monitorActive && activeEntry && isWebCompatible && !directVideoFailed && videoRef.current) {
-      const targetSec = playoutState?.playout_position_ms ? playoutState.playout_position_ms / 1000 : localProgress;
+      const targetSec = playoutState?.playout_position_ms ? playoutState.playout_position_ms / 1000 : getWallClockProgressSec();
       const currentVideoTime = videoRef.current.currentTime;
       if (Math.abs(currentVideoTime - targetSec) > 2.0) {
         videoRef.current.currentTime = targetSec;
       }
       videoRef.current.play().catch(err => console.warn("Direct playout auto-play warning:", err));
     }
-  }, [playoutState?.active_entry?.id, monitorActive, isWebCompatible, directVideoFailed, localProgress]);
+  }, [playoutState?.active_entry?.id, playoutState?.playout_position_ms, monitorActive, isWebCompatible, directVideoFailed, getWallClockProgressSec]);
 
   const toggleFullscreen = () => {
     if (!monitorContainerRef.current) return;
@@ -706,10 +701,6 @@ export const OnAir: React.FC = () => {
     const s = Math.floor(seconds % 60);
     return `${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
   };
-
-  const progressPercent = activeEntry?.duration && activeEntry.duration > 0
-    ? Math.min(100, Math.max(0, (localProgress / activeEntry.duration) * 100))
-    : 0;
 
   return (
     <div className="flex-1 h-screen flex flex-col bg-background text-gray-200 font-mono select-none overflow-hidden">
@@ -1306,20 +1297,8 @@ export const OnAir: React.FC = () => {
                   </span>
                 </div>
 
-                {/* Progress Bar */}
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[10px] text-gray-400 font-mono font-bold">
-                    <span>{formatRuntime(localProgress)}</span>
-                    <span>{progressPercent.toFixed(1)}%</span>
-                    <span>-{remainingTimeStr}</span>
-                  </div>
-                  <div className="w-full h-1.5 bg-gray-900 rounded-full overflow-hidden border border-gray-800">
-                    <div 
-                      className="h-full bg-gradient-to-r from-accent to-onair transition-all duration-300"
-                      style={{ width: `${progressPercent}%` }}
-                    />
-                  </div>
-                </div>
+                {/* Progress Bar (isolated 1 Hz re-render) */}
+                <PlayoutProgressBar startTime={activeEntry.start_time} duration={activeEntry.duration} />
 
                 {/* Interactive Technical Meta Grid */}
                 <div className="grid grid-cols-3 gap-3 pt-2 text-[10px] text-gray-400 border-t border-gray-800/80">

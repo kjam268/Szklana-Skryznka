@@ -29,26 +29,13 @@ export const SeasonalDecorations: React.FC = () => {
       aria-hidden="true"
       className="pointer-events-none select-none absolute inset-0 overflow-hidden z-0"
     >
-      {/* Shared Soft Bloom SVG Filter for Particles */}
-      <svg className="absolute w-0 h-0">
-        <defs>
-          <filter id="paint-bloom" x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="3.5" result="blur" />
-            <feMerge>
-              <feMergeNode in="blur" />
-              <feMergeNode in="SourceGraphic" />
-            </feMerge>
-          </filter>
-        </defs>
-      </svg>
-
-      {/* Layer 1: Full-Bleed Background Image with Gentle Ken Burns Motion */}
+      {/* Layer 1: Full-Bleed Background Image (static composited layer — avoids continuous GPU rescale) */}
       <img
         key={activeTheme.id}
         src={`/themes/${activeTheme.id}.webp`}
         alt=""
         decoding="async"
-        className="anim-ken-burns absolute inset-0 w-full h-full object-cover opacity-55 transition-opacity duration-700"
+        className="absolute inset-0 w-full h-full object-cover opacity-55 transition-opacity duration-700"
       />
 
       {/* Layer 2: Soft Atmospheric Color Wash & Legibility Vignette */}

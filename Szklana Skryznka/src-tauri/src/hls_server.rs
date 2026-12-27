@@ -197,8 +197,28 @@ fn parse_byte_range(req: &str, file_size: u64) -> Result<Option<(u64, u64)>, ()>
     Ok(None)
 }
 
+/// Async poster path validator (avoids blocking Tokio workers on concurrent `/api/poster` loads).
+async fn validate_poster_path_async(raw_target: &str, posters_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if raw_target.contains("..") {
+        return None;
+    }
+    let lower = raw_target.to_lowercase();
+    if !(lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp")) {
+        return None;
+    }
+    let canon_dir = tokio::fs::canonicalize(posters_dir).await.ok()?;
+    let canon_target = tokio::fs::canonicalize(raw_target).await.ok()?;
+    let meta = tokio::fs::metadata(&canon_target).await.ok()?;
+    if canon_target.starts_with(&canon_dir) && meta.is_file() {
+        Some(canon_target)
+    } else {
+        None
+    }
+}
+
 /// Canonicalize and validate that a requested poster image resides strictly inside `posters_dir`
-/// and has an allowed image extension.
+/// and has an allowed image extension (sync helper retained for unit tests).
+#[cfg(test)]
 fn validate_poster_path(raw_target: &str, posters_dir: &std::path::Path) -> Option<std::path::PathBuf> {
     if raw_target.contains("..") {
         return None;
@@ -445,7 +465,10 @@ async fn handle_http_connection(mut stream: TcpStream, hls_dir: std::path::PathB
                 }
             })
         });
-        let validated_opt = file_path_opt.and_then(|p| validate_poster_path(&p, &posters_dir));
+        let validated_opt = match file_path_opt {
+            Some(p) => validate_poster_path_async(&p, &posters_dir).await,
+            None => None,
+        };
         let loaded = match validated_opt {
             Some(fp) => tokio::fs::read(&fp).await.ok().map(|b| (fp, b)),
             None => None,

@@ -15,6 +15,7 @@ import { useLibraryStore, useNotificationStore, MediaItemDetails } from "../stor
 import { Database, Download, Upload } from "lucide-react";
 
 // Register only the AG Grid modules actually used (~50% smaller bundle than AllCommunityModule)
+// ValidationModule is only needed in dev mode for console warnings
 ModuleRegistry.registerModules([
   ClientSideRowModelModule,
   TextEditorModule,
@@ -22,7 +23,7 @@ ModuleRegistry.registerModules([
   NumberEditorModule,
   TextFilterModule,
   NumberFilterModule,
-  ValidationModule,
+  ...(import.meta.env.DEV ? [ValidationModule] : []),
 ]);
 
 // CSS imports for AG Grid themes (bundled internally or loaded)

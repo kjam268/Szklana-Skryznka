@@ -4,9 +4,12 @@ import { Bookmark, Film, Star, Trash2, RotateCw, ArrowRight, BookmarkX, Calendar
 import { useWatchlistStore, useNotificationStore, useChannelStore } from "../store";
 
 export const Watchlist: React.FC = () => {
-  const { items, isLoading, fetchWatchlist, removeItem } = useWatchlistStore();
+  const items = useWatchlistStore((s) => s.items);
+  const isLoading = useWatchlistStore((s) => s.isLoading);
+  const fetchWatchlist = useWatchlistStore((s) => s.fetchWatchlist);
+  const removeItem = useWatchlistStore((s) => s.removeItem);
   const showToast = useNotificationStore(s => s.showToast);
-  const { activeChannelId } = useChannelStore();
+  const activeChannelId = useChannelStore((s) => s.activeChannelId);
   const [scheduling, setScheduling] = useState<string | null>(null);
   const [scheduleResult, setScheduleResult] = useState<Record<string, "ok" | "fail">>({});
 
@@ -126,7 +129,7 @@ export const Watchlist: React.FC = () => {
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
                   {/* Rating badge */}
                   {item.rating && (
-                    <div className="absolute top-2 right-2 flex items-center space-x-1 bg-black/70 backdrop-blur-sm border border-gray-700/50 rounded px-1.5 py-0.5">
+                    <div className="absolute top-2 right-2 flex items-center space-x-1 bg-black/90 border border-gray-700/50 rounded px-1.5 py-0.5">
                       <Star size={9} className="text-amber-500 fill-amber-500" />
                       <span className="text-[9px] font-bold text-gray-200">{item.rating.toFixed(1)}</span>
                     </div>
@@ -134,7 +137,7 @@ export const Watchlist: React.FC = () => {
                   {/* Remove button */}
                   <button
                     onClick={() => removeItem(item.id)}
-                    className="absolute top-2 left-2 bg-rose-600/80 hover:bg-rose-500 backdrop-blur-sm text-white rounded p-1.5 opacity-0 group-hover:opacity-100 transition-all"
+                    className="absolute top-2 left-2 bg-rose-600/90 hover:bg-rose-500 text-white rounded p-1.5 opacity-0 group-hover:opacity-100 transition-all"
                     title="Remove from watchlist"
                   >
                     <Trash2 size={11} />

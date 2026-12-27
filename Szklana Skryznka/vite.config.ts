@@ -43,10 +43,21 @@ export default defineConfig(async () => ({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          "react-vendor": ["react", "react-dom"],
-          "lucide": ["lucide-react"],
-          "tauri": ["@tauri-apps/api", "@tauri-apps/plugin-opener", "@tauri-apps/plugin-process", "@tauri-apps/plugin-updater"],
+        manualChunks(id: string) {
+          if (
+            id.includes("/node_modules/react/") ||
+            id.includes("/node_modules/react-dom/") ||
+            id.includes("/node_modules/scheduler/")
+          ) {
+            return "react-vendor";
+          }
+          if (id.includes("/node_modules/lucide-react/")) {
+            return "lucide";
+          }
+          if (id.includes("/node_modules/@tauri-apps/")) {
+            return "tauri";
+          }
+          return undefined;
         },
       },
     },

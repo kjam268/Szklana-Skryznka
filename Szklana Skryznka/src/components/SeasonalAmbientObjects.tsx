@@ -58,7 +58,7 @@ export const SeasonalAmbientObjects: React.FC<SeasonalAmbientObjectsProps> = ({ 
               style={{ left: p.left, width: 26 * p.scale, height: 26 * p.scale, animationDelay: p.delay, animationDuration: p.dur }}
               viewBox="0 0 32 32"
             >
-              <g stroke={tint} strokeWidth="1.2" strokeLinecap="round" opacity="0.85" filter="url(#paint-bloom)">
+              <g stroke={tint} strokeWidth="1.2" strokeLinecap="round" opacity="0.85">
                 {[0, 60, 120].map((deg) => (
                   <g key={deg} transform={`rotate(${deg} 16 16)`}>
                     <line x1="16" y1="2" x2="16" y2="30" />
@@ -83,7 +83,7 @@ export const SeasonalAmbientObjects: React.FC<SeasonalAmbientObjectsProps> = ({ 
           {LANTERN_LANES.map((l, i) => (
             <svg
               key={i}
-              className="anim-lantern-rise absolute bottom-0"
+              className="anim-rise absolute bottom-0"
               style={{ left: l.left, width: 34 * l.scale, height: 46 * l.scale, animationDelay: l.delay, animationDuration: l.dur }}
               viewBox="0 0 36 48"
             >
@@ -94,7 +94,7 @@ export const SeasonalAmbientObjects: React.FC<SeasonalAmbientObjectsProps> = ({ 
                   <stop offset="100%" stopColor={themeId === "chinese_new_year" ? "#b91c1c" : "#d97706"} />
                 </radialGradient>
               </defs>
-              <path d="M8,34 C4,22 6,8 18,4 C30,8 32,22 28,34 Z" fill={`url(#kl-${i})`} stroke="#fde047" strokeOpacity="0.65" strokeWidth="1" filter="url(#paint-bloom)" />
+              <path d="M8,34 C4,22 6,8 18,4 C30,8 32,22 28,34 Z" fill={`url(#kl-${i})`} stroke="#fde047" strokeOpacity="0.65" strokeWidth="1" />
               <ellipse cx="18" cy="34" rx="10" ry="3" fill="#7c2d12" stroke="#facc15" strokeWidth="0.9" />
               <ellipse className="anim-flicker" cx="18" cy="32" rx="3.2" ry="5" fill="#fef08a" />
             </svg>
@@ -108,7 +108,7 @@ export const SeasonalAmbientObjects: React.FC<SeasonalAmbientObjectsProps> = ({ 
           {LANTERN_LANES.map((l, i) => (
             <svg
               key={i}
-              className="anim-lantern-rise absolute bottom-0"
+              className="anim-rise absolute bottom-0"
               style={{ left: l.left, width: 32 * l.scale, height: 28 * l.scale, animationDelay: l.delay, animationDuration: l.dur }}
               viewBox="0 0 40 34"
             >
@@ -166,7 +166,7 @@ export const SeasonalAmbientObjects: React.FC<SeasonalAmbientObjectsProps> = ({ 
           {FIREFLY_SPOTS.map((f, i) => (
             <span
               key={i}
-              className="anim-firefly absolute rounded-full"
+              className="anim-twinkle absolute rounded-full"
               style={{
                 left: f.left,
                 top: f.top,
@@ -241,7 +241,7 @@ export const SeasonalAmbientObjects: React.FC<SeasonalAmbientObjectsProps> = ({ 
               style={{ left: f.left, top: f.top, width: 22, height: 22, animationDelay: f.delay, animationDuration: f.dur }}
               viewBox="0 0 24 24"
             >
-              <path d="M12,1 L14,9 L22,12 L14,15 L12,23 L10,15 L2,12 L10,9 Z" fill={palette[i % palette.length]} opacity="0.82" filter="url(#paint-bloom)" />
+              <path d="M12,1 L14,9 L22,12 L14,15 L12,23 L10,15 L2,12 L10,9 Z" fill={palette[i % palette.length]} opacity="0.82" />
             </svg>
           ))}
         </>
@@ -269,7 +269,7 @@ export const SeasonalAmbientObjects: React.FC<SeasonalAmbientObjectsProps> = ({ 
                 style={{ left: p.left, width: 18 * p.scale, height: 18 * p.scale, animationDelay: p.delay, animationDuration: p.dur }}
                 viewBox="0 0 20 20"
               >
-                <path d="M10,2 C15,5 16,13 10,18 C4,13 5,5 10,2 Z" fill={fill} opacity="0.85" filter="url(#paint-bloom)" />
+                <path d="M10,2 C15,5 16,13 10,18 C4,13 5,5 10,2 Z" fill={fill} opacity="0.85" />
               </svg>
             );
           })}

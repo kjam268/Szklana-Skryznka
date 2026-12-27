@@ -193,6 +193,7 @@ interface LibraryStore {
   searchQuery: string;
   selectedType: string;
   fetchItems: (silent?: boolean) => Promise<void>;
+  patchItem: (updated: MediaItemDetails) => void;
   scanLibrary: (path: string) => Promise<string>;
   saveMetadata: (details: MediaItemDetails) => Promise<void>;
   deleteItem: (id: string) => Promise<void>;
@@ -219,6 +220,15 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
       console.error(e);
       set({ isLoading: false });
     }
+  },
+  patchItem: (updated: MediaItemDetails) => {
+    set((state) => {
+      const idx = state.items.findIndex((i) => i.item.id === updated.item.id);
+      if (idx === -1) return { items: [updated, ...state.items] };
+      const next = [...state.items];
+      next[idx] = updated;
+      return { items: next };
+    });
   },
   scanLibrary: async (path: string) => {
     set({ isScanning: true, scanProgress: 0, scanLogs: `Initializing scan for directory: ${path}...` });
@@ -415,7 +425,9 @@ export const useChannelStore = create<ChannelStore>((set, get) => ({
     }
   },
   fetchPlayoutState: async (channelId, currentIso) => {
-    set({ isLoading: true });
+    if (get().playoutState === null) {
+      set({ isLoading: true });
+    }
     try {
       const playoutState = await invoke<PlayoutState>("get_current_program", { channelId, currentTimeIso: currentIso });
       // Drop stale response if user switched channels while this request was in flight
@@ -423,7 +435,7 @@ export const useChannelStore = create<ChannelStore>((set, get) => ({
       set({ playoutState, isLoading: false });
     } catch (e) {
       console.error(e);
-      if (get().activeChannelId === channelId) {
+      if (get().activeChannelId === channelId && get().isLoading) {
         set({ isLoading: false });
       }
     }

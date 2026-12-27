@@ -903,28 +903,19 @@ pub fn run() {
                             }
                         }
 
-                        // --- Auto-enqueue any unanalyzed media files into analysis_jobs if not already queued ---
-                        let unqueued_files: Vec<(String, String)> = sqlx::query_as(
-                            "SELECT mf.id, mf.file_path FROM media_files mf \
-                             LEFT JOIN analysis_jobs aj ON mf.id = aj.media_file_id AND aj.status IN ('pending', 'running', 'completed') \
-                             WHERE (mf.quality_score_done = 0 OR mf.quality_score_done IS NULL) AND aj.id IS NULL"
+                        // --- Auto-enqueue any unanalyzed media files in one set-based SQL statement (uses idx_analysis_jobs_media_file_status) ---
+                        let _ = sqlx::query(
+                            "INSERT INTO analysis_jobs (id, media_file_id, file_path, job_type, status, progress_percent) \
+                             SELECT 'job_' || lower(hex(randomblob(16))), mf.id, mf.file_path, 'full_quality_scan', 'pending', 0 \
+                             FROM media_files mf \
+                             WHERE (mf.quality_score_done = 0 OR mf.quality_score_done IS NULL) \
+                               AND NOT EXISTS ( \
+                                   SELECT 1 FROM analysis_jobs aj \
+                                   WHERE aj.media_file_id = mf.id AND aj.status IN ('pending', 'running', 'completed') \
+                               )"
                         )
-                        .fetch_all(&worker_pool)
-                        .await
-                        .unwrap_or_default();
-
-                        for (file_id, file_path) in unqueued_files {
-                            let job_id = format!("job_{}", uuid::Uuid::new_v4());
-                            let _ = sqlx::query(
-                                "INSERT INTO analysis_jobs (id, media_file_id, file_path, job_type, status, progress_percent) \
-                                 VALUES ($1, $2, $3, 'full_quality_scan', 'pending', 0)"
-                            )
-                            .bind(&job_id)
-                            .bind(&file_id)
-                            .bind(&file_path)
-                            .execute(&worker_pool)
-                            .await;
-                        }
+                        .execute(&worker_pool)
+                        .await;
 
                         // --- Stage 1: Query files pending Phase 1 (ffprobe metadata) ---
                         // A file is pending Phase 1 if its video_codec is 'Unknown' or NULL.
@@ -1012,10 +1003,9 @@ pub fn run() {
 
                                         let _ = scanner::check_and_clean_tags(&worker_pool, &item_id).await;
                                     }
-
-                                    // Emit update to show silver badge immediately
-                                    let _ = worker_handle.emit("library-updated", ());
                                 }
+                                // Emit once per Phase 1 batch (not 5x per tick) to prevent IPC serialization storms
+                                let _ = worker_handle.emit("library-updated", ());
                                 continue;
                             }
                         }
@@ -1153,9 +1143,19 @@ pub fn run() {
                                 stage: "Completed".to_string(),
                             });
 
-                            // Run second-layer deduplication pass
-                            let _ = scanner::run_second_layer_deduplication(&worker_pool).await;
-                            let _ = worker_handle.emit("library-updated", ());
+                            // Emit targeted item update (and skip per-job O(N^2) full deduplication)
+                            let updated_item_id: Option<String> = sqlx::query_scalar(
+                                "SELECT media_item_id FROM media_files WHERE id = $1"
+                            )
+                            .bind(&file_id)
+                            .fetch_optional(&worker_pool)
+                            .await
+                            .unwrap_or(None);
+                            if let Some(uid) = updated_item_id {
+                                let _ = worker_handle.emit("library-item-updated", uid);
+                            } else {
+                                let _ = worker_handle.emit("library-updated", ());
+                            }
 
                             // Thermal/IO breather between files so background scoring stays silent
                             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1372,6 +1372,16 @@ pub fn run() {
                   let hls_dir = app_dir.join("hls_out");
                   let _ = std::fs::create_dir_all(&hls_dir);
                   commands::start_hls_server(hls_dir);
+
+                  // Pre-warm FFmpeg binary & hardware H.264 encoder detection off the main/Tokio worker threads
+                  // so the very first channel tune-in has zero encoder-probe latency.
+                  tauri::async_runtime::spawn(async {
+                      let _ = tokio::task::spawn_blocking(|| {
+                          let _ = media_engine::find_ffmpeg();
+                          let _ = media_engine::detect_hw_h264_encoder();
+                      })
+                      .await;
+                  });
              });
              Ok(())
          })
@@ -1435,6 +1445,7 @@ pub fn run() {
             commands::scan_library,
             commands::stop_scan,
             commands::get_media,
+            commands::get_media_by_id,
             commands::save_media,
             commands::delete_media,
             commands::get_subtitles,

@@ -258,8 +258,8 @@ pub async fn download_poster_locally(app: &tauri::AppHandle, remote_path: &str) 
     // Prepare destination path in app_data_dir/posters/
     let app_dir = app.path().app_data_dir().ok()?;
     let posters_dir = app_dir.join("posters");
-    if !posters_dir.exists() {
-        let _ = std::fs::create_dir_all(&posters_dir);
+    if !tokio::fs::try_exists(&posters_dir).await.unwrap_or(false) {
+        let _ = tokio::fs::create_dir_all(&posters_dir).await;
     }
 
     let extension = if url.contains(".png") { "png" } else if url.contains(".webp") { "webp" } else { "jpg" };
@@ -289,7 +289,7 @@ pub async fn download_poster_locally(app: &tauri::AppHandle, remote_path: &str) 
             }
         }
         if let Ok(bytes) = res.bytes().await {
-            if !bytes.is_empty() && bytes.len() <= 10 * 1024 * 1024 && std::fs::write(&destination_path, bytes).is_ok() {
+            if !bytes.is_empty() && bytes.len() <= 10 * 1024 * 1024 && tokio::fs::write(&destination_path, bytes).await.is_ok() {
                 return Some(destination_path.to_string_lossy().to_string());
             }
         }

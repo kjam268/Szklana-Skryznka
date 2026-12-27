@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -98,6 +98,16 @@ export const Settings: React.FC = () => {
   const [newFilterMaxMin, setNewFilterMaxMin] = useState("");
   const [renameTemplate, setRenameTemplate] = useState("{Title} ({Year}).{ext}");
   const [renamePreview, setRenamePreview] = useState<Array<{ file_id: string; old_name: string; new_name: string; status: string }>>([]);
+  const { readyRenameCount, changedRenameItems } = useMemo(() => {
+    let ready = 0;
+    const changed: Array<{ file_id: string; old_name: string; new_name: string; status: string }> = [];
+    for (let i = 0; i < renamePreview.length; i++) {
+      const x = renamePreview[i];
+      if (x.status === "ready") ready++;
+      if (x.status !== "unchanged") changed.push(x);
+    }
+    return { readyRenameCount: ready, changedRenameItems: changed };
+  }, [renamePreview]);
   const [isPreviewingRename, setIsPreviewingRename] = useState(false);
   const [isApplyingRename, setIsApplyingRename] = useState(false);
   const [watchedPaths, setWatchedPaths] = useState<string[]>([]);
@@ -1129,7 +1139,7 @@ export const Settings: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      disabled={isApplyingRename || renamePreview.filter((x) => x.status === "ready").length === 0}
+                      disabled={isApplyingRename || readyRenameCount === 0}
                       onClick={async () => {
                         setIsApplyingRename(true);
                         try {
@@ -1148,7 +1158,7 @@ export const Settings: React.FC = () => {
                       }}
                       className="px-3 py-1.5 bg-accent/15 hover:bg-accent hover:text-background border border-accent/40 text-accent text-[10px] font-bold rounded transition-colors disabled:opacity-40"
                     >
-                      {isApplyingRename ? "RENAMING…" : `APPLY (${renamePreview.filter((x) => x.status === "ready").length})`}
+                      {isApplyingRename ? "RENAMING…" : `APPLY (${readyRenameCount})`}
                     </button>
                   </div>
 
@@ -1158,7 +1168,7 @@ export const Settings: React.FC = () => {
 
                   {renamePreview.length > 0 && (
                     <div className="max-h-40 overflow-y-auto bg-gray-950 border border-gray-800 rounded p-2 space-y-1 text-[9.5px] font-mono">
-                      {renamePreview.filter((x) => x.status !== "unchanged").slice(0, 50).map((item) => (
+                      {changedRenameItems.slice(0, 50).map((item) => (
                         <div key={item.file_id} className="flex items-center justify-between gap-2 border-b border-gray-900 pb-1">
                           <span className="text-gray-500 truncate flex-1">{item.old_name}</span>
                           <span className="text-accent shrink-0">→</span>
@@ -1170,7 +1180,7 @@ export const Settings: React.FC = () => {
                           }`}>{item.status}</span>
                         </div>
                       ))}
-                      {renamePreview.filter((x) => x.status !== "unchanged").length === 0 && (
+                      {changedRenameItems.length === 0 && (
                         <p className="text-emerald-400 text-center py-1">All library files already match this naming template.</p>
                       )}
                     </div>

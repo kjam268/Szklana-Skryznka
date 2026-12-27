@@ -240,20 +240,33 @@ pub async fn start_transcode(
 
     info!("start_transcode: ffmpeg binary path: {} (exists={})", ffmpeg_bin.display(), ffmpeg_bin.exists());
 
-    // 5. Probe media and read hls_quality preset from SQLite settings
-    let media_info = crate::media_engine::probe_universal_media(&file_path).await.ok();
-    let is_4k = media_info.as_ref().map(|info| {
-        info.video_streams.iter().any(|v| v.width > 1920 || v.height > 1080)
-    }).unwrap_or(false);
-
-    let hls_quality: String = {
+    // 5. Read resolution & hls_quality preset from SQLite (<1ms) so FFmpeg launches immediately;
+    //    probe audio/subtitle streams concurrently in the background while FFmpeg encodes segment 0.
+    let (is_4k, hls_quality): (bool, String) = {
         let pool = app_handle.state::<SqlitePool>();
-        sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = 'hls_quality'")
+        let res_str: Option<String> = sqlx::query_scalar(
+            "SELECT resolution FROM media_files WHERE file_path = $1 LIMIT 1"
+        )
+        .bind(&file_path)
+        .fetch_optional(&*pool)
+        .await
+        .unwrap_or(None);
+        let is_4k = res_str
+            .as_deref()
+            .map(|r| r.contains("2160") || r.eq_ignore_ascii_case("4K"))
+            .unwrap_or(false);
+        let quality = sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = 'hls_quality'")
             .fetch_optional(&*pool)
             .await
             .unwrap_or(None)
-            .unwrap_or_else(|| "standard".to_string())
+            .unwrap_or_else(|| "standard".to_string());
+        (is_4k, quality)
     };
+
+    let probe_path_clone = file_path.clone();
+    let media_info_task = tokio::spawn(async move {
+        crate::media_engine::probe_universal_media(&probe_path_clone).await.ok()
+    });
 
     let segment_path_pattern = hls_dir.join("stream-%05d.ts").to_string_lossy().to_string();
     let m3u8_path_str = m3u8_path.to_string_lossy().to_string();
@@ -460,6 +473,7 @@ pub async fn start_transcode(
     state.is_launching.store(false, Ordering::SeqCst);
 
     // Write now-playing info (including audio tracks & subtitles) to global so the HLS server can serve it
+    let media_info = media_info_task.await.ok().flatten();
     {
         if let Ok(mut h) = player_app_handle().lock() {
             *h = Some(app_handle.clone());

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from "react";
+import React, { useState, useRef, useEffect, useCallback, useMemo, useDeferredValue } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { Calendar, ChevronLeft, ChevronRight, Menu, Search, X, Film, Radio, Layout } from "lucide-react";
 import { useLibraryStore, useChannelStore, useNotificationStore, MediaItemDetails } from "../store";
@@ -149,12 +149,154 @@ export const Grid: React.FC = () => {
     return () => clearTimeout(timer);
   }, [startOfWeek]);
 
+  // O(1) lookup map for drag-ghost and drop conflict checks across 15k+ library items
+  const itemsById = useMemo(() => {
+    const m = new Map<string, MediaItemDetails>();
+    for (let i = 0; i < items.length; i++) {
+      m.set(items[i].item.id, items[i]);
+    }
+    return m;
+  }, [items]);
+
   // Calculate 7 rolling days of the week starting from Monday (startOfWeek)
-  const weekDays = Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(startOfWeek);
-    d.setDate(d.getDate() + i);
-    return d;
-  });
+  const weekDays = useMemo(() => {
+    return Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(startOfWeek);
+      d.setDate(d.getDate() + i);
+      return d;
+    });
+  }, [startOfWeek]);
+
+  // Pre-compute per-day entries, covered 30-min slots, and overlap columns once per schedule/week change
+  const weekDayData = useMemo(() => {
+    return weekDays.map((dayDate) => {
+      const dayStart = new Date(dayDate);
+      dayStart.setHours(7, 0, 0, 0);
+      const dayStartMs = dayStart.getTime();
+      const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
+      const dayEnd = new Date(dayEndMs);
+
+      const dayEntries = scheduleEntries.filter((details) => {
+        const entryStartMs = new Date(details.start_time).getTime();
+        const realEndMs = Math.max(
+          new Date(details.end_time).getTime(),
+          entryStartMs + Math.max(details.duration, 60) * 1000
+        );
+        return entryStartMs < dayEndMs && realEndMs > dayStartMs;
+      });
+
+      const coveredSlots = new Set<number>();
+      for (const entry of dayEntries) {
+        const eStartMs = new Date(entry.start_time).getTime();
+        const eEndMs = Math.max(
+          new Date(entry.end_time).getTime(),
+          eStartMs + Math.max(entry.duration, 60) * 1000
+        );
+        const firstSlot = Math.max(0, Math.floor((eStartMs - dayStartMs) / (30 * 60 * 1000)));
+        const lastSlot = Math.min(47, Math.ceil((eEndMs - dayStartMs) / (30 * 60 * 1000)) - 1);
+        for (let s = firstSlot; s <= lastSlot; s++) {
+          coveredSlots.add(s);
+        }
+      }
+
+      const entryLayouts = new Map<string, { leftPercent: number; rightPercent: number; hasConflict: boolean }>();
+      for (const details of dayEntries) {
+        const entryStartMs = new Date(details.start_time).getTime();
+        const entryEndMs = Math.max(
+          new Date(details.end_time).getTime(),
+          entryStartMs + Math.max(details.duration, 60) * 1000
+        );
+        const clampedStartMs = Math.max(entryStartMs, dayStartMs);
+        const clampedEndMs = Math.min(entryEndMs, dayEndMs);
+
+        const overlaps = dayEntries.filter((other) => {
+          if (other.id === details.id) return false;
+          const oStartRaw = new Date(other.start_time).getTime();
+          const oEndRaw = Math.max(
+            new Date(other.end_time).getTime(),
+            oStartRaw + Math.max(other.duration, 60) * 1000
+          );
+          const oStart = Math.max(oStartRaw, dayStartMs);
+          const oEnd = Math.min(oEndRaw, dayEndMs);
+          return clampedStartMs < oEnd && clampedEndMs > oStart;
+        });
+
+        const hasConflict = overlaps.length > 0;
+        let leftPercent = 4;
+        let rightPercent = 4;
+        if (hasConflict) {
+          const group = [...overlaps, details].sort((a, b) => {
+            const aStart = new Date(a.start_time).getTime();
+            const bStart = new Date(b.start_time).getTime();
+            if (aStart !== bStart) return aStart - bStart;
+            return a.id.localeCompare(b.id);
+          });
+          const indexInGroup = group.findIndex((item) => item.id === details.id);
+          const colWidth = 92 / group.length;
+          leftPercent = 4 + indexInGroup * colWidth;
+          rightPercent = 100 - (leftPercent + colWidth);
+        }
+        entryLayouts.set(details.id, { leftPercent, rightPercent, hasConflict });
+      }
+
+      return { dayStart, dayEnd, dayEntries, coveredSlots, entryLayouts };
+    });
+  }, [weekDays, scheduleEntries]);
+
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
+  // Memoize Library drawer render list so drag-over never re-filters 15k+ items
+  const drawerShowEpisodes = useMemo(() => {
+    if (!isDrawerOpen || !activeShowName) return [];
+    return items
+      .filter((details) => details.item.media_type === "Episode" && getShowName(details.item.title) === activeShowName)
+      .sort((a, b) => a.item.title.localeCompare(b.item.title));
+  }, [isDrawerOpen, activeShowName, items]);
+
+  const drawerRenderList = useMemo(() => {
+    if (!isDrawerOpen || activeShowName) return [];
+    const q = deferredSearchQuery.toLowerCase();
+    const renderList: (MediaItemDetails | { isShowFolder: true; showName: string; episodes: MediaItemDetails[] })[] = [];
+    const groupedEpisodes: { [showName: string]: MediaItemDetails[] } = {};
+
+    for (let i = 0; i < items.length; i++) {
+      const details = items[i];
+      const titleMatch =
+        !q ||
+        details.item.title.toLowerCase().includes(q) ||
+        Boolean(details.item.original_title && details.item.original_title.toLowerCase().includes(q));
+      if (!titleMatch) continue;
+
+      let tagMatch = false;
+      if (selectedTab === "All") {
+        tagMatch = true;
+      } else if (selectedTab === "Not Found") {
+        const poster = details.item.poster_path;
+        tagMatch = !Boolean(poster && poster.trim().length > 0);
+      } else {
+        tagMatch = details.tags.includes(selectedTab);
+      }
+      if (!tagMatch) continue;
+
+      if (details.item.media_type === "Episode") {
+        const showName = getShowName(details.item.title);
+        if (!groupedEpisodes[showName]) groupedEpisodes[showName] = [];
+        groupedEpisodes[showName].push(details);
+      } else {
+        renderList.push(details);
+      }
+    }
+
+    for (const showName of Object.keys(groupedEpisodes)) {
+      renderList.push({
+        isShowFolder: true,
+        showName,
+        episodes: groupedEpisodes[showName],
+      });
+    }
+
+    return renderList;
+  }, [isDrawerOpen, activeShowName, items, deferredSearchQuery, selectedTab]);
 
   // Adjust start of week by +/- 7 days
   const handlePrevWeek = () => {
@@ -352,22 +494,8 @@ export const Grid: React.FC = () => {
 
               {/* Grid slots cells */}
               <div className="flex">
-                {weekDays.map((dayDate, dayIdx) => {
-                  // Get dayStart and dayEnd for schedule entries filtering
-                  const dayStart = new Date(dayDate);
-                  dayStart.setHours(7, 0, 0, 0);
-                  const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
-
-                  // Filter schedule entries that OVERLAP this broadcast day (07:00 -> next day 07:00),
-                  // so any program spilling past 06:30/07:00 also appears on the next day's morning slots!
-                  const dayEntries = scheduleEntries.filter((details) => {
-                    const entryStart = new Date(details.start_time);
-                    const realEndMs = Math.max(
-                      new Date(details.end_time).getTime(),
-                      entryStart.getTime() + Math.max(details.duration, 60) * 1000
-                    );
-                    return entryStart.getTime() < dayEnd.getTime() && realEndMs > dayStart.getTime();
-                  });
+                {weekDays.map((_dayDate, dayIdx) => {
+                  const { dayStart, dayEnd, dayEntries, coveredSlots, entryLayouts } = weekDayData[dayIdx];
 
                   return (
                     <div 
@@ -399,17 +527,7 @@ export const Grid: React.FC = () => {
 
                         const isDraggedOver = draggedOverCell?.dayIdx === dayIdx && draggedOverCell?.slotIdx === slotIdx;
                         const hoveredIsBottomHalf = isDraggedOver && draggedOverCell?.isBottomHalf;
-
-                        const cellStart = new Date(dayStart.getTime() + slotIdx * 30 * 60 * 1000);
-                        const cellEnd = new Date(dayStart.getTime() + (slotIdx + 1) * 30 * 60 * 1000);
-                        const isCovered = dayEntries.some((entry) => {
-                          const entryStart = new Date(entry.start_time);
-                          const entryEndMs = Math.max(
-                            new Date(entry.end_time).getTime(),
-                            entryStart.getTime() + Math.max(entry.duration, 60) * 1000
-                          );
-                          return entryStart.getTime() < cellEnd.getTime() && entryEndMs > cellStart.getTime();
-                        });
+                        const isCovered = coveredSlots.has(slotIdx);
 
                         return (
                           <div 
@@ -492,7 +610,7 @@ export const Grid: React.FC = () => {
                                 }
 
                                 // Check if there is an overlap conflict with the newly scheduled media
-                                const draggedAsset = items.find(x => x.item.id === mediaItemId);
+                                const draggedAsset = itemsById.get(mediaItemId);
                                 const assetRuntimeSec = Math.max(draggedAsset?.item.runtime || 0, 60);
                                 const targetEndTime = new Date(targetTime.getTime() + assetRuntimeSec * 1000);
 
@@ -556,7 +674,7 @@ export const Grid: React.FC = () => {
                       {/* Live Drag Ghost Card Preview (renders full movie/tv show card on drag hover) */}
                       {draggedOverCell && draggedOverCell.dayIdx === dayIdx && (() => {
                         const draggedMediaId = draggedItemId || draggedMediaItemIdRef.current;
-                        const draggedAsset = items.find(x => x.item.id === draggedMediaId);
+                        const draggedAsset = draggedMediaId ? itemsById.get(draggedMediaId) : undefined;
                         if (!draggedAsset) return null;
 
                         const isBottom = draggedOverCell.isBottomHalf;
@@ -654,40 +772,8 @@ export const Grid: React.FC = () => {
                           return date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
                         };
 
-                        // Calculate overlapping columns using clamped day slices (real duration, no 66-min inflation)
-                        const overlaps = dayEntries.filter(other => {
-                          if (other.id === details.id) return false;
-                          const oStart = Math.max(new Date(other.start_time).getTime(), dayStart.getTime());
-                          const oEnd = Math.min(
-                            Math.max(
-                              new Date(other.end_time).getTime(),
-                              new Date(other.start_time).getTime() + Math.max(other.duration, 60) * 1000
-                            ),
-                            dayEnd.getTime()
-                          );
-                          return clampedStartMs < oEnd && clampedEndMs > oStart;
-                        });
-
-                        const hasConflict = overlaps.length > 0;
-
-                        // Calculate horizontal position
-                        let leftPercent = 4;
-                        let rightPercent = 4;
-                        if (hasConflict) {
-                          const group = [...overlaps, details].sort((a, b) => {
-                            const aStart = new Date(a.start_time).getTime();
-                            const bStart = new Date(b.start_time).getTime();
-                            if (aStart !== bStart) return aStart - bStart;
-                            return a.id.localeCompare(b.id);
-                          });
-                          
-                          const indexInGroup = group.findIndex(item => item.id === details.id);
-                          const totalCols = group.length;
-                          
-                          const colWidth = 92 / totalCols;
-                          leftPercent = 4 + indexInGroup * colWidth;
-                          rightPercent = 100 - (leftPercent + colWidth);
-                        }
+                        const layout = entryLayouts.get(details.id) || { leftPercent: 4, rightPercent: 4, hasConflict: false };
+                        const { leftPercent, rightPercent, hasConflict } = layout;
 
                         return (
                           <div
@@ -882,10 +968,7 @@ export const Grid: React.FC = () => {
             <div className="flex-1 overflow-y-auto space-y-2 pr-1 scrollbar-thin">
               {(() => {
                 if (activeShowName) {
-                  // Filter episodes specifically for the active show name
-                  const showEpisodes = items
-                    .filter((details) => details.item.media_type === "Episode" && getShowName(details.item.title) === activeShowName)
-                    .sort((a, b) => a.item.title.localeCompare(b.item.title));
+                  const showEpisodes = drawerShowEpisodes;
 
                   return (
                     <div className="space-y-2">
@@ -960,50 +1043,7 @@ export const Grid: React.FC = () => {
                   );
                 }
 
-                // Normal grouped list rendering
-                // 1. Filter items based on search query and selected tag
-                const filteredItems = items.filter((details) => {
-                  const titleMatch = details.item.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                                     (details.item.original_title && details.item.original_title.toLowerCase().includes(searchQuery.toLowerCase()));
-                  
-                  let tagMatch = false;
-                  if (selectedTab === "All") {
-                    tagMatch = true;
-                  } else if (selectedTab === "Not Found") {
-                    const poster = details.item.poster_path;
-                    const hasPoster = Boolean(poster && poster.trim().length > 0);
-                    tagMatch = !hasPoster;
-                  } else {
-                    tagMatch = details.tags.includes(selectedTab);
-                  }
-                  
-                  return titleMatch && tagMatch;
-                });
-
-                // 2. Group episodes by TV Show folders (same as in library page)
-                const renderList: (MediaItemDetails | { isShowFolder: true; showName: string; episodes: MediaItemDetails[] })[] = [];
-                const groupedEpisodes: { [showName: string]: MediaItemDetails[] } = {};
-
-                filteredItems.forEach((details) => {
-                  if (details.item.media_type === "Episode") {
-                    const showName = getShowName(details.item.title);
-                    if (!groupedEpisodes[showName]) {
-                      groupedEpisodes[showName] = [];
-                    }
-                    groupedEpisodes[showName].push(details);
-                  } else {
-                    renderList.push(details);
-                  }
-                });
-
-                // Add TV Show folders to the render list
-                Object.keys(groupedEpisodes).forEach((showName) => {
-                  renderList.push({
-                    isShowFolder: true,
-                    showName,
-                    episodes: groupedEpisodes[showName],
-                  });
-                });
+                const renderList = drawerRenderList;
 
                 if (renderList.length === 0) {
                   return (

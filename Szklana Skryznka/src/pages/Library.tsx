@@ -13,10 +13,17 @@ import {
 } from "../utils/libraryFilters";
 
 export const Library: React.FC = () => {
-  const { 
-    items, isLoading, isScanning, scanProgress, scanLogs, searchQuery, 
-    fetchItems, scanLibrary, saveMetadata, deleteItem, setSearchQuery 
-  } = useLibraryStore();
+  const items = useLibraryStore((s) => s.items);
+  const isLoading = useLibraryStore((s) => s.isLoading);
+  const isScanning = useLibraryStore((s) => s.isScanning);
+  const scanProgress = useLibraryStore((s) => s.scanProgress);
+  const scanLogs = useLibraryStore((s) => s.scanLogs);
+  const searchQuery = useLibraryStore((s) => s.searchQuery);
+  const fetchItems = useLibraryStore((s) => s.fetchItems);
+  const scanLibrary = useLibraryStore((s) => s.scanLibrary);
+  const saveMetadata = useLibraryStore((s) => s.saveMetadata);
+  const deleteItem = useLibraryStore((s) => s.deleteItem);
+  const setSearchQuery = useLibraryStore((s) => s.setSearchQuery);
   const showToast = useNotificationStore((state) => state.showToast);
   const activeProgress = useAnalysisStore((state) => state.activeProgress);
   const keyBindings = useKeyBindings();
@@ -236,11 +243,19 @@ export const Library: React.FC = () => {
     return [...s].sort();
   }, [items]);
 
-  // ── Derived: year range ───────────────────────────────────────────────────
+  // ── Derived: year range (loop avoids V8 call-stack limit on 15k+ items) ──
   const [libMinYear, libMaxYear] = useMemo(() => {
-    const years = items.map(d => d.item.year).filter(Boolean) as number[];
-    if (years.length === 0) return [1900, new Date().getFullYear()];
-    return [Math.min(...years), Math.max(...years)];
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < items.length; i++) {
+      const y = items[i].item.year;
+      if (y) {
+        if (y < min) min = y;
+        if (y > max) max = y;
+      }
+    }
+    if (min === Infinity) return [1900, new Date().getFullYear()];
+    return [min, max];
   }, [items]);
 
   // Init year filter range once items load
@@ -328,6 +343,7 @@ export const Library: React.FC = () => {
     
     let active = true;
     let unlistenLib: (() => void) | null = null;
+    let unlistenItemUpdated: (() => void) | null = null;
     let unlistenSelect: (() => void) | null = null;
     let unlistenProgress: (() => void) | null = null;
     let libDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -337,7 +353,19 @@ export const Library: React.FC = () => {
         if (libDebounceTimer) clearTimeout(libDebounceTimer);
         libDebounceTimer = setTimeout(() => {
           fetchItems(true);
-        }, 400);
+        }, 2000);
+      });
+      const unsubItemUpdated = await listen<string>("library-item-updated", async (event) => {
+        const itemId = event.payload;
+        if (!itemId) return;
+        try {
+          const updated = await invoke<MediaItemDetails | null>("get_media_by_id", { id: itemId });
+          if (active && updated) {
+            useLibraryStore.getState().patchItem(updated);
+          }
+        } catch (err) {
+          console.warn("Failed to patch single media item:", err);
+        }
       });
       const unsubSelect = await listen<string>("select-media-item", (event) => {
         const itemId = event.payload;
@@ -353,10 +381,12 @@ export const Library: React.FC = () => {
 
       if (!active) {
         unsubLib();
+        unsubItemUpdated();
         unsubSelect();
         unsubProgress();
       } else {
         unlistenLib = unsubLib;
+        unlistenItemUpdated = unsubItemUpdated;
         unlistenSelect = unsubSelect;
         unlistenProgress = unsubProgress;
       }
@@ -368,6 +398,7 @@ export const Library: React.FC = () => {
       active = false;
       if (libDebounceTimer) clearTimeout(libDebounceTimer);
       if (unlistenLib) unlistenLib();
+      if (unlistenItemUpdated) unlistenItemUpdated();
       if (unlistenSelect) unlistenSelect();
       if (unlistenProgress) unlistenProgress();
     };
@@ -1346,8 +1377,7 @@ export const Library: React.FC = () => {
                                       tags: newTags,
                                     };
                                     
-                                    await invoke("save_media", { details: updatedDetails });
-                                    await fetchItems(true);
+                                    await saveMetadata(updatedDetails);
                                     showToast(isClassic ? "Removed from Classics" : "Added to Classics", "success");
                                   } catch (err) {
                                     console.error("Failed to toggle classic:", err);
@@ -1380,8 +1410,7 @@ export const Library: React.FC = () => {
                                       tags: newTags,
                                     };
                                     
-                                    await invoke("save_media", { details: updatedDetails });
-                                    await fetchItems(true);
+                                    await saveMetadata(updatedDetails);
                                     showToast(isFav ? "Removed from Favorites" : "Added to Favorites", "success");
                                   } catch (err) {
                                     console.error("Failed to toggle favorite:", err);
@@ -1399,12 +1428,12 @@ export const Library: React.FC = () => {
                               {/* Rating Badges Overlay (Top Right, stacked vertically below the Star button) */}
                               <div className="absolute top-8 right-2 flex flex-col space-y-1 items-end z-20">
                                 {details.item.imdb_score && (
-                                  <span className="bg-black/80 backdrop-blur-sm border border-yellow-500/30 text-yellow-400 font-extrabold px-1.5 rounded text-[9.5px] font-sans tracking-tight shrink-0 shadow-lg flex items-center justify-center h-[20px]">
+                                  <span className="bg-black/90 border border-yellow-500/30 text-yellow-400 font-extrabold px-1.5 rounded text-[9.5px] font-sans tracking-tight shrink-0 shadow-lg flex items-center justify-center h-[20px]">
                                     IMDb {details.item.imdb_score}
                                   </span>
                                 )}
                                 {details.item.rt_score && (
-                                  <span className="bg-black/80 backdrop-blur-sm border border-red-500/30 text-red-400 font-extrabold px-1.5 rounded text-[9.5px] font-sans tracking-tight shrink-0 shadow-lg flex items-center justify-center space-x-0.5 h-[20px]">
+                                  <span className="bg-black/90 border border-red-500/30 text-red-400 font-extrabold px-1.5 rounded text-[9.5px] font-sans tracking-tight shrink-0 shadow-lg flex items-center justify-center space-x-0.5 h-[20px]">
                                     <span className="text-[11px] leading-none">🍅</span>
                                     <span className="leading-none">{details.item.rt_score}</span>
                                   </span>
@@ -1449,7 +1478,7 @@ export const Library: React.FC = () => {
 
                               {/* Live Background Analysis Progress Bar Overlay */}
                               {details.files && details.files[0] && activeProgress[details.files[0].id] && activeProgress[details.files[0].id].progress < 100 && (
-                                <div className="absolute bottom-0 inset-x-0 bg-black/85 backdrop-blur-sm p-1.5 z-20 border-t border-amber-500/40 font-mono text-[8px] flex flex-col space-y-1">
+                                <div className="absolute bottom-0 inset-x-0 bg-black/90 p-1.5 z-20 border-t border-amber-500/40 font-mono text-[8px] flex flex-col space-y-1">
                                   <div className="flex justify-between items-center text-amber-300 font-extrabold">
                                     <span className="truncate max-w-[120px]">{activeProgress[details.files[0].id].stage}</span>
                                     <span>{activeProgress[details.files[0].id].progress}%</span>
@@ -1946,8 +1975,7 @@ export const Library: React.FC = () => {
                                   tags: newTags,
                                 };
                                 
-                                await invoke("save_media", { details: updatedDetails });
-                                await fetchItems(true);
+                                await saveMetadata(updatedDetails);
                                 showToast(isClassic ? "Removed from Classics" : "Added to Classics", "success");
                               } catch (err) {
                                 console.error("Failed to toggle classic:", err);
@@ -1980,8 +2008,7 @@ export const Library: React.FC = () => {
                                   tags: newTags,
                                 };
                                 
-                                await invoke("save_media", { details: updatedDetails });
-                                await fetchItems(true);
+                                await saveMetadata(updatedDetails);
                                 showToast(isFav ? "Removed from Favorites" : "Added to Favorites", "success");
                               } catch (err) {
                                 console.error("Failed to toggle favorite:", err);
@@ -1999,12 +2026,12 @@ export const Library: React.FC = () => {
                           {/* Rating Badges Overlay (Top Right, stacked vertically below the Star button) */}
                           <div className="absolute top-8 right-2 flex flex-col space-y-1 items-end z-20">
                             {details.item.imdb_score && (
-                              <span className="bg-black/80 backdrop-blur-sm border border-yellow-500/30 text-yellow-400 font-extrabold px-1.5 rounded text-[9.5px] font-sans tracking-tight shrink-0 shadow-lg flex items-center justify-center h-[20px]">
+                              <span className="bg-black/90 border border-yellow-500/30 text-yellow-400 font-extrabold px-1.5 rounded text-[9.5px] font-sans tracking-tight shrink-0 shadow-lg flex items-center justify-center h-[20px]">
                                 IMDb {details.item.imdb_score}
                               </span>
                             )}
                             {details.item.rt_score && (
-                              <span className="bg-black/80 backdrop-blur-sm border border-red-500/30 text-red-400 font-extrabold px-1.5 rounded text-[9.5px] font-sans tracking-tight shrink-0 shadow-lg flex items-center justify-center space-x-0.5 h-[20px]">
+                              <span className="bg-black/90 border border-red-500/30 text-red-400 font-extrabold px-1.5 rounded text-[9.5px] font-sans tracking-tight shrink-0 shadow-lg flex items-center justify-center space-x-0.5 h-[20px]">
                                 <span className="text-[11px] leading-none">🍅</span>
                                 <span className="leading-none">{details.item.rt_score}</span>
                               </span>
@@ -2015,7 +2042,7 @@ export const Library: React.FC = () => {
                           <div className="absolute top-2 left-2 flex flex-col space-y-1 items-start z-20">
                             {/* File Type & Container Badge */}
                             {details.files && details.files[0] && (
-                              <div className="text-[8px] px-1.5 py-0.5 rounded tracking-wider font-extrabold uppercase bg-black/85 text-cyan-300 border border-cyan-400/30 shadow-lg backdrop-blur-md flex items-center space-x-1 font-mono">
+                              <div className="text-[8px] px-1.5 py-0.5 rounded tracking-wider font-extrabold uppercase bg-black/90 text-cyan-300 border border-cyan-400/30 shadow-lg flex items-center space-x-1 font-mono">
                                 <span>{details.files[0].file_path.split('.').pop()?.toUpperCase() || 'FILE'}</span>
                                 {details.files[0].video_codec && details.files[0].video_codec !== 'Unknown' && (
                                   <span className="text-gray-400 font-normal">| {details.files[0].video_codec.toUpperCase()}</span>
@@ -2058,7 +2085,7 @@ export const Library: React.FC = () => {
 
                           {/* Live Background Analysis Progress Bar Overlay */}
                           {details.files && details.files[0] && activeProgress[details.files[0].id] && activeProgress[details.files[0].id].progress < 100 && (
-                            <div className="absolute bottom-0 inset-x-0 bg-black/85 backdrop-blur-sm p-1.5 z-20 border-t border-amber-500/40 font-mono text-[8px] flex flex-col space-y-1">
+                            <div className="absolute bottom-0 inset-x-0 bg-black/90 p-1.5 z-20 border-t border-amber-500/40 font-mono text-[8px] flex flex-col space-y-1">
                               <div className="flex justify-between items-center text-amber-300 font-extrabold">
                                 <span className="truncate max-w-[120px]">{activeProgress[details.files[0].id].stage}</span>
                                 <span>{activeProgress[details.files[0].id].progress}%</span>

@@ -1,39 +1,40 @@
 import React, { useState, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
 
 interface SplashScreenProps {
   onComplete: () => void;
 }
 
 export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete }) => {
-  const [progress, setProgress] = useState(0);
-  const [statusMessage, setStatusMessage] = useState("System standby...");
-  
-  const bootLogs = [
-    "INITIALIZING TOKIO MULTI-THREADED RUNTIME...",
-    "ESTABLISHING SQLITE REPOSITORY POOL...",
-    "RUNNING SQLX SCHEMA MIGRATIONS (VERSION 20260621000000_INIT)...",
-    "VERIFYING DEFAULT BROADCAST CHANNELS...",
-    "SYNCHRONIZING PLAYBACK HISTORY RECORDS...",
-    "SCANNING PHYSICAL MEDIA CACHE INDEX...",
-    "ON AIR SYSTEM READY. START PLayout Engine."
-  ];
+  const [progress, setProgress] = useState(25);
+  const [statusMessage, setStatusMessage] = useState("ESTABLISHING SQLITE REPOSITORY POOL...");
 
   useEffect(() => {
-    let currentStep = 0;
-    const interval = setInterval(() => {
-      if (currentStep < bootLogs.length) {
-        setStatusMessage(bootLogs[currentStep]);
-        setProgress((prev) => Math.min(prev + (100 / bootLogs.length), 100));
-        currentStep++;
-      } else {
-        clearInterval(interval);
-        setTimeout(() => {
-          onComplete();
-        }, 600);
-      }
-    }, 450);
+    let cancelled = false;
+    let finishTimer: ReturnType<typeof setTimeout> | null = null;
 
-    return () => clearInterval(interval);
+    const boot = async () => {
+      try {
+        setProgress(60);
+        setStatusMessage("VERIFYING BROADCAST CHANNELS & PLAYOUT ENGINE...");
+        await invoke("get_channel_status");
+      } catch {
+        // Proceed even if backend returns an error so the app is never stuck on splash
+      }
+      if (cancelled) return;
+      setProgress(100);
+      setStatusMessage("ON AIR SYSTEM READY.");
+      finishTimer = setTimeout(() => {
+        if (!cancelled) onComplete();
+      }, 220);
+    };
+
+    boot();
+
+    return () => {
+      cancelled = true;
+      if (finishTimer) clearTimeout(finishTimer);
+    };
   }, [onComplete]);
 
   return (

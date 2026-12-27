@@ -424,6 +424,77 @@ pub async fn get_media(pool: DbState<'_>) -> Result<Vec<MediaItemDetails>, Strin
     Ok(details)
 }
 
+/// Fetches a single hydrated `MediaItemDetails` by ID so `library-item-updated` events can patch
+/// 1 item in-place on the frontend instead of re-serializing all 15,000 items.
+#[tauri::command]
+pub async fn get_media_by_id(pool: DbState<'_>, id: String) -> Result<Option<MediaItemDetails>, String> {
+    let item_opt: Option<MediaItem> = sqlx::query_as::<_, MediaItem>(
+        "SELECT * FROM media_items WHERE id = $1 LIMIT 1"
+    )
+    .bind(&id)
+    .fetch_optional(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(item) = item_opt else {
+        return Ok(None);
+    };
+
+    let files = sqlx::query_as::<_, MediaFile>("SELECT * FROM media_files WHERE media_item_id = $1")
+        .bind(&id)
+        .fetch_all(&*pool)
+        .await
+        .unwrap_or_default();
+
+    let subtitles = sqlx::query_as::<_, Subtitle>("SELECT * FROM subtitles WHERE media_item_id = $1")
+        .bind(&id)
+        .fetch_all(&*pool)
+        .await
+        .unwrap_or_default();
+
+    let genres: Vec<String> = sqlx::query_scalar(
+        "SELECT g.name FROM genres g JOIN media_genres mg ON g.id = mg.genre_id WHERE mg.media_item_id = $1"
+    )
+    .bind(&id)
+    .fetch_all(&*pool)
+    .await
+    .unwrap_or_default();
+
+    let tags: Vec<String> = sqlx::query_scalar(
+        "SELECT t.name FROM tags t JOIN media_tags mt ON t.id = mt.tag_id WHERE mt.media_item_id = $1"
+    )
+    .bind(&id)
+    .fetch_all(&*pool)
+    .await
+    .unwrap_or_default();
+
+    let actors: Vec<String> = sqlx::query_scalar(
+        "SELECT a.name FROM actors a JOIN media_actors ma ON a.id = ma.actor_id WHERE ma.media_item_id = $1"
+    )
+    .bind(&id)
+    .fetch_all(&*pool)
+    .await
+    .unwrap_or_default();
+
+    let directors: Vec<String> = sqlx::query_scalar(
+        "SELECT d.name FROM directors d JOIN media_directors md ON d.id = md.director_id WHERE md.media_item_id = $1"
+    )
+    .bind(&id)
+    .fetch_all(&*pool)
+    .await
+    .unwrap_or_default();
+
+    Ok(Some(MediaItemDetails {
+        item,
+        files,
+        subtitles,
+        genres,
+        tags,
+        actors,
+        directors,
+    }))
+}
+
 #[tauri::command]
 pub async fn save_media(pool: DbState<'_>, details: MediaItemDetails) -> Result<String, String> {
     let cap_title = crate::scanner::capitalize_title(&details.item.title);
@@ -1280,11 +1351,12 @@ pub async fn run_diagnostics(pool: DbState<'_>) -> Result<DiagnosticsReport, Str
 
 #[tauri::command]
 pub async fn select_directory() -> Result<Option<String>, String> {
-    let result = rfd::FileDialog::new()
-        .pick_folder();
+    let result = rfd::AsyncFileDialog::new()
+        .pick_folder()
+        .await;
     
     match result {
-        Some(path) => Ok(Some(path.to_string_lossy().to_string())),
+        Some(path) => Ok(Some(path.path().to_string_lossy().to_string())),
         None => Ok(None)
     }
 }
@@ -3105,7 +3177,8 @@ pub async fn get_genre_heatmap(pool: DbState<'_>) -> Result<Vec<serde_json::Valu
 }
 
 /// Downloads all remaining remote (`http://` / `https://` / TMDb `/...`) posters and backdrops
-/// in `media_items` into `app_data_dir/posters/` so the library is 100% self-contained for Offline Mode.
+/// in `media_items` into `app_data_dir/posters/` concurrently (up to 8 parallel downloads)
+/// so the library is 100% self-contained for Offline Mode.
 #[tauri::command]
 pub async fn cache_all_remote_artwork(
     window: tauri::WebviewWindow,
@@ -3113,60 +3186,75 @@ pub async fn cache_all_remote_artwork(
     pool: DbState<'_>,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
+    // Exclude already-cached local `.../posters/...` paths in SQL so 15k cached items skip 30k stat() calls
     let rows = sqlx::query(
         "SELECT id, poster_path, backdrop_path FROM media_items \
-         WHERE (poster_path IS NOT NULL AND poster_path != '' AND (poster_path LIKE 'http%' OR poster_path LIKE '/%')) \
-            OR (backdrop_path IS NOT NULL AND backdrop_path != '' AND (backdrop_path LIKE 'http%' OR backdrop_path LIKE '/%'))"
+         WHERE (poster_path IS NOT NULL AND poster_path != '' AND poster_path NOT LIKE '%/posters/%' AND poster_path NOT LIKE '%\\posters\\%' AND (poster_path LIKE 'http%' OR poster_path LIKE '/%')) \
+            OR (backdrop_path IS NOT NULL AND backdrop_path != '' AND backdrop_path NOT LIKE '%/posters/%' AND backdrop_path NOT LIKE '%\\posters\\%' AND (backdrop_path LIKE 'http%' OR backdrop_path LIKE '/%'))"
     )
     .fetch_all(&*pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut cached_posters: usize = 0;
-    let mut cached_backdrops: usize = 0;
-    let mut failed: usize = 0;
-
+    let mut tasks: Vec<(String, bool, String)> = Vec::new();
     for row in rows {
         let id: String = row.try_get("id").unwrap_or_default();
         let poster: Option<String> = row.try_get("poster_path").unwrap_or(None);
         let backdrop: Option<String> = row.try_get("backdrop_path").unwrap_or(None);
 
-        if let Some(ref p) = poster {
-            let needs_download = (p.starts_with("http://") || p.starts_with("https://"))
-                || (p.starts_with('/') && !std::path::Path::new(p).exists());
-            if needs_download {
-                if let Some(local) = crate::scanner::download_poster_locally(&app, p).await {
-                    let _ = sqlx::query("UPDATE media_items SET poster_path = $1 WHERE id = $2")
-                        .bind(&local)
-                        .bind(&id)
-                        .execute(&*pool)
-                        .await;
-                    cached_posters += 1;
-                } else {
-                    failed += 1;
-                }
+        if let Some(p) = poster {
+            let is_http = p.starts_with("http://") || p.starts_with("https://");
+            let is_missing_rel = p.starts_with('/') && !tokio::fs::try_exists(&p).await.unwrap_or(false);
+            if is_http || is_missing_rel {
+                tasks.push((id.clone(), true, p));
             }
         }
-
-        if let Some(ref b) = backdrop {
-            let needs_download = (b.starts_with("http://") || b.starts_with("https://"))
-                || (b.starts_with('/') && !std::path::Path::new(b).exists());
-            if needs_download {
-                if let Some(local) = crate::scanner::download_poster_locally(&app, b).await {
-                    let _ = sqlx::query("UPDATE media_items SET backdrop_path = $1 WHERE id = $2")
-                        .bind(&local)
-                        .bind(&id)
-                        .execute(&*pool)
-                        .await;
-                    cached_backdrops += 1;
-                } else {
-                    failed += 1;
-                }
+        if let Some(b) = backdrop {
+            let is_http = b.starts_with("http://") || b.starts_with("https://");
+            let is_missing_rel = b.starts_with('/') && !tokio::fs::try_exists(&b).await.unwrap_or(false);
+            if is_http || is_missing_rel {
+                tasks.push((id, false, b));
             }
         }
     }
 
-    if cached_posters > 0 || cached_backdrops > 0 {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (id, is_poster, url) in tasks {
+        let permit_sem = std::sync::Arc::clone(&sem);
+        let app_clone = app.clone();
+        join_set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok();
+            let local = crate::scanner::download_poster_locally(&app_clone, &url).await;
+            (id, is_poster, local)
+        });
+    }
+
+    let mut updates: Vec<(String, bool, String)> = Vec::new();
+    let mut failed: usize = 0;
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((id, is_poster, Some(local))) = res {
+            updates.push((id, is_poster, local));
+        } else {
+            failed += 1;
+        }
+    }
+
+    let mut cached_posters: usize = 0;
+    let mut cached_backdrops: usize = 0;
+    if !updates.is_empty() {
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        for (id, is_poster, local) in updates {
+            let sql = if is_poster {
+                cached_posters += 1;
+                "UPDATE media_items SET poster_path = $1 WHERE id = $2"
+            } else {
+                cached_backdrops += 1;
+                "UPDATE media_items SET backdrop_path = $1 WHERE id = $2"
+            };
+            let _ = sqlx::query(sql).bind(&local).bind(&id).execute(&mut *tx).await;
+        }
+        let _ = tx.commit().await;
         let _ = app.emit("library-updated", ());
     }
 
@@ -3258,7 +3346,7 @@ pub async fn preview_auto_rename_media(
     template: String,
 ) -> Result<Vec<RenamePreviewItem>, String> {
     require_main_window(&window)?;
-    let tpl = template.trim();
+    let tpl = template.trim().to_string();
     if tpl.is_empty() {
         return Err("Naming template cannot be empty".to_string());
     }
@@ -3272,46 +3360,65 @@ pub async fn preview_auto_rename_media(
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut planned_targets = std::collections::HashSet::new();
-    let mut items = Vec::with_capacity(rows.len());
-
-    for row in rows {
-        let file_id: String = row.get("id");
-        let old_path: String = row.get("file_path");
-        let resolution: String = row.try_get::<String, _>("resolution").unwrap_or_default();
-        let codec: String = row.try_get::<String, _>("video_codec").unwrap_or_default();
-        let title: String = row.get("title");
-        let year: Option<i32> = row.get("year");
-        let media_type: String = row.get("media_type");
-
-        let p = std::path::Path::new(&old_path);
-        let old_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-        let new_name = format_media_filename(tpl, &title, year, &resolution, &codec, &media_type, &ext);
-        let new_path_buf = p.parent().map(|dir| dir.join(&new_name)).unwrap_or_else(|| std::path::PathBuf::from(&new_name));
-        let new_path = new_path_buf.to_string_lossy().to_string();
-
-        let status = if !p.exists() {
-            "missing".to_string()
-        } else if old_name == new_name {
-            "unchanged".to_string()
-        } else if new_path_buf.exists() || !planned_targets.insert(new_path.clone()) {
-            "conflict".to_string()
-        } else {
-            "ready".to_string()
-        };
-
-        items.push(RenamePreviewItem {
-            file_id,
-            old_path,
-            new_path,
-            old_name,
-            new_name,
-            status,
-        });
+    struct RenameRow {
+        file_id: String,
+        old_path: String,
+        resolution: String,
+        codec: String,
+        title: String,
+        year: Option<i32>,
+        media_type: String,
     }
 
-    Ok(items)
+    let raw_rows: Vec<RenameRow> = rows
+        .into_iter()
+        .map(|row| RenameRow {
+            file_id: row.get("id"),
+            old_path: row.get("file_path"),
+            resolution: row.try_get::<String, _>("resolution").unwrap_or_default(),
+            codec: row.try_get::<String, _>("video_codec").unwrap_or_default(),
+            title: row.get("title"),
+            year: row.get("year"),
+            media_type: row.get("media_type"),
+        })
+        .collect();
+
+    // Offload all filesystem existence checks to a blocking thread pool so Tokio/HLS never stalls
+    tokio::task::spawn_blocking(move || {
+        let mut planned_targets = std::collections::HashSet::new();
+        let mut items = Vec::with_capacity(raw_rows.len());
+
+        for RenameRow { file_id, old_path, resolution, codec, title, year, media_type } in raw_rows {
+            let p = std::path::Path::new(&old_path);
+            let old_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            let new_name = format_media_filename(&tpl, &title, year, &resolution, &codec, &media_type, &ext);
+            let new_path_buf = p.parent().map(|dir| dir.join(&new_name)).unwrap_or_else(|| std::path::PathBuf::from(&new_name));
+            let new_path = new_path_buf.to_string_lossy().to_string();
+
+            let status = if !p.exists() {
+                "missing".to_string()
+            } else if old_name == new_name {
+                "unchanged".to_string()
+            } else if new_path_buf.exists() || !planned_targets.insert(new_path.clone()) {
+                "conflict".to_string()
+            } else {
+                "ready".to_string()
+            };
+
+            items.push(RenamePreviewItem {
+                file_id,
+                old_path,
+                new_path,
+                old_name,
+                new_name,
+                status,
+            });
+        }
+        items
+    })
+    .await
+    .map_err(|e| format!("Preview task failed: {}", e))
 }
 
 #[tauri::command]
@@ -3323,69 +3430,102 @@ pub async fn apply_auto_rename_media(
     require_main_window(&window)?;
     let preview = preview_auto_rename_media(window, pool.clone(), template).await?;
 
-    let mut renamed = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
+    // Offload disk renames & O(N) pre-indexed co-located subtitle renames to spawn_blocking
+    let (file_updates, sub_updates, skipped, failed) = tokio::task::spawn_blocking(move || {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
 
-    for item in preview {
-        if item.status != "ready" {
-            skipped += 1;
-            continue;
-        }
-        let old_p = std::path::Path::new(&item.old_path);
-        let new_p = std::path::Path::new(&item.new_path);
-
-        if std::fs::rename(old_p, new_p).is_err() {
-            failed += 1;
-            continue;
-        }
-
-        if sqlx::query("UPDATE media_files SET file_path = $1 WHERE id = $2")
-            .bind(&item.new_path)
-            .bind(&item.file_id)
-            .execute(&*pool)
-            .await
-            .is_err()
-        {
-            let _ = std::fs::rename(new_p, old_p);
-            failed += 1;
-            continue;
-        }
-
-        // Rename co-located external subtitles sharing the old file stem and update subtitles.file_path
-        if let (Some(parent), Some(old_stem), Some(new_stem)) = (
-            old_p.parent(),
-            old_p.file_stem().and_then(|s| s.to_str()),
-            new_p.file_stem().and_then(|s| s.to_str()),
-        ) {
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                for entry in entries.flatten() {
-                    let sp = entry.path();
-                    if !sp.is_file() {
-                        continue;
+        // Pre-index subtitle files ONCE per unique parent directory (O(N) instead of O(N^2) read_dir)
+        let mut subs_by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        for item in &preview {
+            if item.status != "ready" {
+                continue;
+            }
+            if let Some(parent) = std::path::Path::new(&item.old_path).parent() {
+                let dir_buf = parent.to_path_buf();
+                subs_by_dir.entry(dir_buf).or_insert_with(|| {
+                    let mut list = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(parent) {
+                        for entry in entries.flatten() {
+                            let sp = entry.path();
+                            if sp.is_file() {
+                                let ext = sp.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                                if matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa") {
+                                    list.push(sp);
+                                }
+                            }
+                        }
                     }
-                    let ext = sp.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                    if !matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa") {
-                        continue;
-                    }
-                    let fname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if let Some(rest) = fname.strip_prefix(old_stem) {
-                        let new_sub_path = parent.join(format!("{}{}", new_stem, rest));
-                        if !new_sub_path.exists() && std::fs::rename(&sp, &new_sub_path).is_ok() {
-                            let old_sub_str = sp.to_string_lossy().to_string();
-                            let new_sub_str = new_sub_path.to_string_lossy().to_string();
-                            let _ = sqlx::query("UPDATE subtitles SET file_path = $1 WHERE file_path = $2")
-                                .bind(&new_sub_str)
-                                .bind(&old_sub_str)
-                                .execute(&*pool)
-                                .await;
+                    list
+                });
+            }
+        }
+
+        let mut file_updates: Vec<(String, String, String)> = Vec::new(); // (file_id, old_path, new_path)
+        let mut sub_updates: Vec<(String, String)> = Vec::new(); // (old_sub, new_sub)
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+
+        for item in preview {
+            if item.status != "ready" {
+                skipped += 1;
+                continue;
+            }
+            let old_p = std::path::Path::new(&item.old_path);
+            let new_p = std::path::Path::new(&item.new_path);
+
+            if std::fs::rename(old_p, new_p).is_err() {
+                failed += 1;
+                continue;
+            }
+            file_updates.push((item.file_id.clone(), item.old_path.clone(), item.new_path.clone()));
+
+            if let (Some(parent), Some(old_stem), Some(new_stem)) = (
+                old_p.parent(),
+                old_p.file_stem().and_then(|s| s.to_str()),
+                new_p.file_stem().and_then(|s| s.to_str()),
+            ) {
+                if let Some(dir_subs) = subs_by_dir.get(parent) {
+                    for sp in dir_subs {
+                        let fname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if let Some(rest) = fname.strip_prefix(old_stem) {
+                            let new_sub_path = parent.join(format!("{}{}", new_stem, rest));
+                            if !new_sub_path.exists() && std::fs::rename(sp, &new_sub_path).is_ok() {
+                                sub_updates.push((
+                                    sp.to_string_lossy().to_string(),
+                                    new_sub_path.to_string_lossy().to_string(),
+                                ));
+                            }
                         }
                     }
                 }
             }
         }
 
-        renamed += 1;
+        (file_updates, sub_updates, skipped, failed)
+    })
+    .await
+    .map_err(|e| format!("Rename task failed: {}", e))?;
+
+    // Commit all DB path updates atomically in a single SQLite transaction
+    let renamed = file_updates.len();
+    if !file_updates.is_empty() || !sub_updates.is_empty() {
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        for (file_id, _old_path, new_path) in &file_updates {
+            let _ = sqlx::query("UPDATE media_files SET file_path = $1 WHERE id = $2")
+                .bind(new_path)
+                .bind(file_id)
+                .execute(&mut *tx)
+                .await;
+        }
+        for (old_sub, new_sub) in &sub_updates {
+            let _ = sqlx::query("UPDATE subtitles SET file_path = $1 WHERE file_path = $2")
+                .bind(new_sub)
+                .bind(old_sub)
+                .execute(&mut *tx)
+                .await;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
     }
 
     Ok(serde_json::json!({

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Lightbulb, RotateCw, Star, Film, CheckCircle, Database, Bookmark, BookmarkCheck } from "lucide-react";
 import { useWatchlistStore } from "../store";
@@ -20,7 +20,10 @@ export const Suggestions: React.FC = () => {
   const [suggestions, setSuggestions] = useState<RecommendedItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [minRating, setMinRating] = useState(7.5);
-  const { items: watchlistItems, fetchWatchlist, addItem, isInWatchlist } = useWatchlistStore();
+  const watchlistItems = useWatchlistStore((s) => s.items);
+  const fetchWatchlist = useWatchlistStore((s) => s.fetchWatchlist);
+  const addItem = useWatchlistStore((s) => s.addItem);
+  const watchlistIdSet = useMemo(() => new Set(watchlistItems.map((w) => w.id)), [watchlistItems]);
   const [addingId, setAddingId] = useState<string | null>(null);
 
   const fetchSuggestions = async () => {
@@ -41,7 +44,7 @@ export const Suggestions: React.FC = () => {
   }, [fetchWatchlist]);
 
   const handleAddToWatchlist = async (item: RecommendedItem) => {
-    if (isInWatchlist(item.id)) return;
+    if (watchlistIdSet.has(item.id)) return;
     setAddingId(item.id);
     try {
       await addItem({
@@ -109,7 +112,7 @@ export const Suggestions: React.FC = () => {
           </div>
         ) : (
           suggestions.map((item) => {
-            const inWatchlist = isInWatchlist(item.id);
+            const inWatchlist = watchlistIdSet.has(item.id);
             const isAdding = addingId === item.id;
 
             return (

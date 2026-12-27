@@ -6,8 +6,11 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 
 
 export const Health: React.FC = () => {
-  const { report, isLoading, fetchReport } = useDiagnosticsStore();
-  const { items, fetchItems } = useLibraryStore();
+  const report = useDiagnosticsStore((s) => s.report);
+  const isLoading = useDiagnosticsStore((s) => s.isLoading);
+  const fetchReport = useDiagnosticsStore((s) => s.fetchReport);
+  const items = useLibraryStore((s) => s.items);
+  const fetchItems = useLibraryStore((s) => s.fetchItems);
   const [activeTab, setActiveTab] = useState<"plays" | "telemetry" | "integrity" | "history" | "heatmap">("plays");
   const [historyEntries, setHistoryEntries] = useState<any[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -41,7 +44,9 @@ export const Health: React.FC = () => {
 
   useEffect(() => {
     fetchReport();
-    fetchItems();
+    if (useLibraryStore.getState().items.length === 0) {
+      fetchItems();
+    }
     fetchHistory();
     fetchHeatmap();
   }, [fetchReport, fetchItems]);
@@ -49,17 +54,25 @@ export const Health: React.FC = () => {
 
   const totalItems = items.length || 1;
 
-  // Memoized station play count, total runtime & top-10 leaderboard (avoids re-sorting 15k items on sub-tab switches)
+  // O(N) station play count, total runtime & top-10 leaderboard (avoids O(N log N) full sort of 15k items)
   const { totalPlayCount, totalRuntimeHours, topPlayedItems } = useMemo(() => {
     let plays = 0;
     let runtimeSec = 0;
-    for (const entry of items) {
-      plays += entry.item.play_count || 0;
+    const top10: typeof items = [];
+    for (let i = 0; i < items.length; i++) {
+      const entry = items[i];
+      const pc = entry.item.play_count || 0;
+      plays += pc;
       runtimeSec += entry.item.runtime || 0;
+      if (top10.length < 10 || pc > (top10[top10.length - 1].item.play_count || 0)) {
+        let pos = top10.length;
+        while (pos > 0 && pc > (top10[pos - 1].item.play_count || 0)) {
+          pos--;
+        }
+        top10.splice(pos, 0, entry);
+        if (top10.length > 10) top10.pop();
+      }
     }
-    const top10 = [...items]
-      .sort((a, b) => (b.item.play_count || 0) - (a.item.play_count || 0))
-      .slice(0, 10);
     return {
       totalPlayCount: plays,
       totalRuntimeHours: Math.round(runtimeSec / 3600),
