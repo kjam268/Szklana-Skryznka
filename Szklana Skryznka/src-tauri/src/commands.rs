@@ -2250,14 +2250,14 @@ pub fn compute_opensubtitles_hash(file_path: &str) -> Option<(String, u64)> {
     let mut buf = vec![0u8; CHUNK];
 
     file.read_exact(&mut buf).ok()?;
-    for chunk in buf.chunks_exact(8) {
-        hash = hash.wrapping_add(u64::from_le_bytes(chunk.try_into().ok()?));
+    for chunk in buf.as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(*chunk));
     }
 
     file.seek(SeekFrom::End(-(CHUNK as i64))).ok()?;
     file.read_exact(&mut buf).ok()?;
-    for chunk in buf.chunks_exact(8) {
-        hash = hash.wrapping_add(u64::from_le_bytes(chunk.try_into().ok()?));
+    for chunk in buf.as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(*chunk));
     }
 
     Some((format!("{:016x}", hash), size))
