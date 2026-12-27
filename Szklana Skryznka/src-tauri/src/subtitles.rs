@@ -239,6 +239,358 @@ pub(crate) async fn extract_embedded_subtitle_cached(path: &str, idx: usize) -> 
     Err(format!("Could not extract text subtitle stream 0:s:{} from {}", idx, path))
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AutoSyncResult {
+    pub offset_ms: i64,
+    pub confidence: f64,
+    pub method: String,
+    pub applied: bool,
+}
+
+/// Parses SRT or WebVTT content into sorted `(start_sec, end_sec)` speech intervals.
+pub(crate) fn parse_subtitle_intervals(raw: &str) -> Vec<(f64, f64)> {
+    let text = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let mut intervals = Vec::new();
+    for block in text.split("\n\n") {
+        let Some(ts_line) = block.lines().find(|l| l.contains("-->")) else {
+            continue;
+        };
+        let mut lr = ts_line.splitn(2, "-->");
+        let (Some(start_raw), Some(end_rest)) = (lr.next(), lr.next()) else {
+            continue;
+        };
+        let end_token = end_rest.split_whitespace().next().unwrap_or("");
+        if let (Some(s), Some(e)) = (parse_vtt_ts_secs(start_raw), parse_vtt_ts_secs(end_token)) {
+            if e > s && e - s < 30.0 {
+                intervals.push((s, e));
+            }
+        }
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    intervals
+}
+
+/// Cross-correlates a reference speech-activity timeline (`ref_intervals`) against an
+/// external subtitle timeline (`sub_intervals`) over `±max_lag_sec` using a fast
+/// coarse-to-fine grid search (250 ms coarse -> 50 ms fine).
+///
+/// Returns `(offset_ms, z_confidence)` where adding `offset_ms / 1000.0` to `video_time`
+/// (equivalently shifting subtitle timestamps by `-offset_ms`) aligns the subtitle to the reference.
+/// Positive `offset_ms` means the subtitle cues appear later than the reference and must be pulled earlier.
+pub(crate) fn correlate_speech_timelines(
+    ref_intervals: &[(f64, f64)],
+    sub_intervals: &[(f64, f64)],
+    max_lag_sec: f64,
+) -> (i64, f64) {
+    if ref_intervals.len() < 8 || sub_intervals.len() < 8 {
+        return (0, 0.0);
+    }
+
+    // Use first 20 minutes (1200s) for fast, high-signal correlation
+    const WINDOW_SEC: f64 = 1200.0;
+    const STEP_MS: usize = 50;
+    const BINS_PER_SEC: usize = 1000 / STEP_MS; // 20 bins/sec
+    let num_bins = (WINDOW_SEC as usize) * BINS_PER_SEC;
+
+    let mut ref_grid = vec![0i8; num_bins];
+    let mut sub_grid = vec![0i8; num_bins];
+
+    for &(s, e) in ref_intervals {
+        if s >= WINDOW_SEC {
+            break;
+        }
+        let b0 = ((s.max(0.0) * BINS_PER_SEC as f64) as usize).min(num_bins);
+        let b1 = ((e.min(WINDOW_SEC) * BINS_PER_SEC as f64) as usize).min(num_bins);
+        for v in &mut ref_grid[b0..b1] {
+            *v = 1;
+        }
+    }
+    for &(s, e) in sub_intervals {
+        if s >= WINDOW_SEC {
+            break;
+        }
+        let b0 = ((s.max(0.0) * BINS_PER_SEC as f64) as usize).min(num_bins);
+        let b1 = ((e.min(WINDOW_SEC) * BINS_PER_SEC as f64) as usize).min(num_bins);
+        for v in &mut sub_grid[b0..b1] {
+            *v = 1;
+        }
+    }
+
+    let ref_ones: usize = ref_grid.iter().filter(|&&x| x == 1).count();
+    let sub_ones: usize = sub_grid.iter().filter(|&&x| x == 1).count();
+    if ref_ones < 40 || sub_ones < 40 {
+        return (0, 0.0);
+    }
+
+    // Score a candidate lag (in 50 ms bins): dot product of ref_grid[i] * sub_grid[i + lag]
+    let score_lag = |lag: isize| -> f64 {
+        let mut dot = 0u64;
+        if lag >= 0 {
+            let l = lag as usize;
+            if l >= num_bins {
+                return 0.0;
+            }
+            for i in 0..(num_bins - l) {
+                dot += (ref_grid[i] & sub_grid[i + l]) as u64;
+            }
+        } else {
+            let l = (-lag) as usize;
+            if l >= num_bins {
+                return 0.0;
+            }
+            for i in 0..(num_bins - l) {
+                dot += (ref_grid[i + l] & sub_grid[i]) as u64;
+            }
+        }
+        dot as f64
+    };
+
+    let max_lag_bins = (max_lag_sec * BINS_PER_SEC as f64).round() as isize;
+
+    // 1. Coarse pass: every 5 bins (250 ms)
+    let mut coarse_scores: Vec<(isize, f64)> = Vec::new();
+    let mut lag = -max_lag_bins;
+    while lag <= max_lag_bins {
+        coarse_scores.push((lag, score_lag(lag)));
+        lag += 5;
+    }
+
+    if coarse_scores.is_empty() {
+        return (0, 0.0);
+    }
+
+    let n = coarse_scores.len() as f64;
+    let mean = coarse_scores.iter().map(|(_, s)| *s).sum::<f64>() / n;
+    let var = coarse_scores
+        .iter()
+        .map(|(_, s)| {
+            let d = *s - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let std_dev = var.sqrt().max(1.0);
+
+    // Find top coarse peak
+    let &(best_coarse_lag, _) = coarse_scores
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+
+    // 2. Fine pass: 50 ms step within ±10 bins (±500 ms) of best coarse peak
+    let mut best_lag = best_coarse_lag;
+    let mut best_score = f64::NEG_INFINITY;
+    for fine_lag in (best_coarse_lag - 10).max(-max_lag_bins)..=(best_coarse_lag + 10).min(max_lag_bins) {
+        let sc = score_lag(fine_lag);
+        if sc > best_score {
+            best_score = sc;
+            best_lag = fine_lag;
+        }
+    }
+
+    let z_score = (best_score - mean) / std_dev;
+    let offset_ms = (best_lag as i64) * (STEP_MS as i64);
+    (offset_ms, z_score)
+}
+
+/// Extracts approximate speech-activity intervals from the first 12 minutes of a video
+/// using bundled FFmpeg's `silencedetect` audio filter (offline, zero extra deps).
+async fn extract_audio_speech_intervals(file_path: &str) -> Result<Vec<(f64, f64)>, String> {
+    let ffmpeg = crate::media_engine::find_ffmpeg();
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.kill_on_drop(true);
+    cmd.args([
+        "-hide_banner",
+        "-nostdin",
+        "-t", "720",
+        "-i", file_path,
+        "-vn",
+        "-af", "silencedetect=noise=-32dB:d=0.35",
+        "-f", "null",
+        "-",
+    ]);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "Audio VAD silencedetect timed out".to_string())?
+        .map_err(|e| format!("Audio VAD ffmpeg failed: {}", e))?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    static RE_SILENCE_START: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_SILENCE_END: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re_start = RE_SILENCE_START.get_or_init(|| regex::Regex::new(r"silence_start:\s*([0-9.]+)").unwrap());
+    let re_end = RE_SILENCE_END.get_or_init(|| regex::Regex::new(r"silence_end:\s*([0-9.]+)").unwrap());
+
+    let mut silences: Vec<(f64, f64)> = Vec::new();
+    let mut cur_start: Option<f64> = None;
+    for line in stderr.lines() {
+        if let Some(c) = re_start.captures(line) {
+            if let Ok(t) = c[1].parse::<f64>() {
+                cur_start = Some(t);
+            }
+        } else if let Some(c) = re_end.captures(line) {
+            if let Ok(t) = c[1].parse::<f64>() {
+                let s = cur_start.take().unwrap_or(0.0);
+                if t > s {
+                    silences.push((s, t));
+                }
+            }
+        }
+    }
+
+    // Invert silence spans into speech/active-audio spans
+    let mut speech: Vec<(f64, f64)> = Vec::new();
+    let mut cursor = 0.0_f64;
+    for (s_start, s_end) in silences {
+        if s_start > cursor + 0.15 {
+            speech.push((cursor, s_start));
+        }
+        cursor = s_end.max(cursor);
+    }
+    if cursor < 720.0 {
+        speech.push((cursor, 720.0));
+    }
+    Ok(speech)
+}
+
+/// Confidence-gated Subtitle Auto-Sync command:
+/// - Embedded MKV tracks -> 0 ms (already frame-locked)
+/// - Cached external `.srt` -> returns stored `subtitles.sync_offset_ms` immediately
+/// - Tier 1: Cross-correlates external `.srt` against any embedded text subtitle track (<10 ms, gated at z >= 4.5)
+/// - Tier 2: Falls back to FFmpeg audio `silencedetect` speech-activity correlation (gated at z >= 4.0)
+/// - Low-confidence results leave offset at 0 ms so good subtitles are never degraded.
+#[tauri::command]
+pub async fn auto_sync_subtitle(
+    pool: crate::commands::DbState<'_>,
+    subtitle_id: String,
+    file_path: String,
+    force_recompute: Option<bool>,
+) -> Result<AutoSyncResult, String> {
+    if subtitle_id.starts_with("embedded_") || subtitle_id.starts_with("embedded::") {
+        return Ok(AutoSyncResult {
+            offset_ms: 0,
+            confidence: 10.0,
+            method: "embedded".to_string(),
+            applied: true,
+        });
+    }
+
+    let row: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT file_path, sync_offset_ms FROM subtitles WHERE id = $1 LIMIT 1"
+    )
+    .bind(&subtitle_id)
+    .fetch_optional(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some((sub_file_path, cached_offset)) = row else {
+        return Ok(AutoSyncResult {
+            offset_ms: 0,
+            confidence: 0.0,
+            method: "not_found".to_string(),
+            applied: false,
+        });
+    };
+
+    if !force_recompute.unwrap_or(false) {
+        if let Some(ms) = cached_offset {
+            return Ok(AutoSyncResult {
+                offset_ms: ms,
+                confidence: 10.0,
+                method: "cached".to_string(),
+                applied: true,
+            });
+        }
+    }
+
+    let sub_path_buf = std::path::PathBuf::from(&sub_file_path);
+    let raw_sub = tokio::task::spawn_blocking(move || read_subtitle_file_tolerant(&sub_path_buf))
+        .await
+        .map_err(|e| format!("Subtitle read task error: {}", e))??;
+    let sub_intervals = parse_subtitle_intervals(&raw_sub);
+    if sub_intervals.len() < 8 {
+        return Ok(AutoSyncResult {
+            offset_ms: 0,
+            confidence: 0.0,
+            method: "too_few_cues".to_string(),
+            applied: false,
+        });
+    }
+
+    // Tier 1: Reference embedded text subtitle track (fast & highest accuracy)
+    if let Ok(info) = crate::media_engine::probe_universal_media(&file_path).await {
+        if let Some(ref_stream) = info.subtitle_streams.iter().find(|s| is_text_subtitle_codec(&s.codec_name)) {
+            if let Ok(ref_raw) = extract_embedded_subtitle_cached(&file_path, ref_stream.subtitle_stream_index).await {
+                let ref_intervals = parse_subtitle_intervals(&ref_raw);
+                let (offset_ms, confidence) = correlate_speech_timelines(&ref_intervals, &sub_intervals, 45.0);
+                if confidence >= 4.5 {
+                    let _ = sqlx::query("UPDATE subtitles SET sync_offset_ms = $1 WHERE id = $2")
+                        .bind(offset_ms)
+                        .bind(&subtitle_id)
+                        .execute(&*pool)
+                        .await;
+                    return Ok(AutoSyncResult {
+                        offset_ms,
+                        confidence,
+                        method: "reference_track".to_string(),
+                        applied: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // Tier 2: Audio speech-activity (silencedetect) cross-correlation
+    if let Ok(speech_intervals) = extract_audio_speech_intervals(&file_path).await {
+        let (offset_ms, confidence) = correlate_speech_timelines(&speech_intervals, &sub_intervals, 45.0);
+        if confidence >= 4.0 {
+            let _ = sqlx::query("UPDATE subtitles SET sync_offset_ms = $1 WHERE id = $2")
+                .bind(offset_ms)
+                .bind(&subtitle_id)
+                .execute(&*pool)
+                .await;
+            return Ok(AutoSyncResult {
+                offset_ms,
+                confidence,
+                method: "audio_vad".to_string(),
+                applied: true,
+            });
+        }
+    }
+
+    // Low confidence: store 0 so we don't re-run FFmpeg on every switch, and leave subtitles untouched
+    let _ = sqlx::query("UPDATE subtitles SET sync_offset_ms = 0 WHERE id = $1")
+        .bind(&subtitle_id)
+        .execute(&*pool)
+        .await;
+    Ok(AutoSyncResult {
+        offset_ms: 0,
+        confidence: 0.0,
+        method: "low_confidence".to_string(),
+        applied: false,
+    })
+}
+
+/// Persists a user's manual subtitle timing adjustment (`-100ms` / `+100ms` / `Reset`) in SQLite.
+#[tauri::command]
+pub async fn save_subtitle_offset(
+    pool: crate::commands::DbState<'_>,
+    subtitle_id: String,
+    offset_ms: i64,
+) -> Result<(), String> {
+    if subtitle_id.starts_with("embedded_") || subtitle_id.starts_with("embedded::") {
+        return Ok(());
+    }
+    let clamped = offset_ms.clamp(-120_000, 120_000);
+    sqlx::query("UPDATE subtitles SET sync_offset_ms = $1 WHERE id = $2")
+        .bind(clamped)
+        .bind(&subtitle_id)
+        .execute(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod subtitle_tests {
     use super::*;
@@ -261,5 +613,24 @@ mod subtitle_tests {
         assert!(is_text_subtitle_codec("mov_text"));
         assert!(!is_text_subtitle_codec("hdmv_pgs_subtitle"));
         assert!(!is_text_subtitle_codec("dvd_subtitle"));
+    }
+
+    #[test]
+    fn correlate_speech_timelines_recovers_exact_shift_with_high_confidence() {
+        // Synthetic dialogue pattern (non-periodic spacing so cross-correlation has a sharp unique peak)
+        let ref_intervals: Vec<(f64, f64)> = vec![
+            (12.0, 14.5), (19.2, 21.8), (33.0, 36.1), (41.5, 43.0),
+            (58.0, 62.2), (71.4, 74.0), (88.9, 92.5), (105.0, 108.4),
+            (121.3, 125.0), (144.0, 147.2), (168.5, 171.0), (195.0, 199.5),
+        ];
+        // External subtitle shifted +3.25s later than the reference
+        let sub_intervals: Vec<(f64, f64)> = ref_intervals
+            .iter()
+            .map(|&(s, e)| (s + 3.25, e + 3.25))
+            .collect();
+
+        let (offset_ms, confidence) = correlate_speech_timelines(&ref_intervals, &sub_intervals, 30.0);
+        assert!((offset_ms - 3250).abs() <= 50, "expected ~3250ms, got {}ms", offset_ms);
+        assert!(confidence >= 4.5, "expected high confidence z >= 4.5, got {}", confidence);
     }
 }

@@ -389,163 +389,242 @@ async fn fetch_raw_online_metadata(
         let key_trimmed = key.trim();
         if !key_trimmed.is_empty() {
             let client = get_http_client();
-            
-            let query_type = if media_type == "TVShow" || media_type == "Episode" || media_type == "Anime" { "tv" } else { "movie" };
-            let year_param = if let Some(y) = year {
-                if query_type == "tv" {
-                    format!("&first_air_date_year={}", y)
-                } else {
-                    format!("&year={}", y)
-                }
-            } else {
-                "".to_string()
-            };
-            
             let is_v4 = key_trimmed.len() > 45;
-            
-            let search_url = if is_v4 {
-                format!(
-                    "https://api.themoviedb.org/3/search/{}?query={}{}",
-                    query_type, urlencode(&search_title), year_param
-                )
-            } else {
-                format!(
-                    "https://api.themoviedb.org/3/search/{}?api_key={}&query={}{}",
-                    query_type, key_trimmed, urlencode(&search_title), year_param
-                )
-            };
 
-            let mut req = client.get(&search_url);
-            if is_v4 {
-                req = req.header("Authorization", format!("Bearer {}", key_trimmed));
+            // 1a. Support direct TMDb URLs (e.g. https://www.themoviedb.org/movie/901-city-lights?language=fr) or `tmdb:901`
+            static RE_TMDB_URL: OnceLock<regex::Regex> = OnceLock::new();
+            let re_tmdb_url = RE_TMDB_URL.get_or_init(|| {
+                regex::Regex::new(r"(?i)(?:themoviedb\.org/(movie|tv)/(\d+)|^tmdb:(?:(movie|tv):)?(\d+)$)").unwrap()
+            });
+
+            let query_type = if media_type == "TVShow" || media_type == "Episode" || media_type == "Anime" { "tv" } else { "movie" };
+            let mut resolved_id: Option<(String, i64, Option<Value>)> = None;
+
+            if let Some(caps) = re_tmdb_url.captures(search_title.trim()) {
+                let kind = caps.get(1)
+                    .or_else(|| caps.get(3))
+                    .map(|m| m.as_str().to_lowercase())
+                    .unwrap_or_else(|| query_type.to_string());
+                if let Some(id_val) = caps.get(2).or_else(|| caps.get(4)).and_then(|m| m.as_str().parse::<i64>().ok()) {
+                    resolved_id = Some((kind, id_val, None));
+                }
             }
 
-            match req.send().await {
-                Ok(res) => {
-                    let status = res.status();
-                    if !status.is_success() {
-                        eprintln!("TMDb search API error status: {}", status);
+            // 1b. Smart multi-stage search:
+            //     (1) cleaned title + year, (2) cleaned title without year, (3) drop 1..=2 leading words (e.g. "Charlie Chaplin City Lights" -> "City Lights")
+            if resolved_id.is_none() {
+                let (cleaned_query, extracted_year) = clean_filename(&search_title);
+                let effective_year = year.or(extracted_year);
+                let primary_query = if cleaned_query.trim().is_empty() {
+                    search_title.trim().to_string()
+                } else {
+                    cleaned_query
+                };
+
+                let mut candidate_queries: Vec<(String, Option<i32>)> = Vec::new();
+                if let Some(y) = effective_year {
+                    candidate_queries.push((primary_query.clone(), Some(y)));
+                }
+                candidate_queries.push((primary_query.clone(), None));
+
+                let words: Vec<&str> = primary_query.split_whitespace().collect();
+                if words.len() >= 3 {
+                    for skip in 1..=2.min(words.len() - 1) {
+                        let sub = words[skip..].join(" ");
+                        if sub.len() >= 3 {
+                            if let Some(y) = effective_year {
+                                candidate_queries.push((sub.clone(), Some(y)));
+                            }
+                            candidate_queries.push((sub, None));
+                        }
                     }
-                    match res.json::<Value>().await {
-                        Ok(parsed) => {
-                            if let Some(results) = parsed["results"].as_array() {
-                                if !results.is_empty() {
-                                    let first = &results[0];
-                                    let id = first["id"].as_i64().unwrap_or(0);
-                                    let synopsis = first["overview"].as_str().unwrap_or("").to_string();
-                                    let rating = first["vote_average"].as_f64().unwrap_or(7.0);
-                                    let poster = first["poster_path"].as_str().map(|p| format!("https://image.tmdb.org/t/p/w500{}", p));
-                                    let backdrop = first["backdrop_path"].as_str().map(|b| format!("https://image.tmdb.org/t/p/original{}", b));
+                }
 
-                                    let detail_url = if is_v4 {
-                                        format!(
-                                            "https://api.themoviedb.org/3/{}/{}?append_to_response=credits",
-                                            query_type, id
-                                        )
-                                    } else {
-                                        format!(
-                                            "https://api.themoviedb.org/3/{}/{}?api_key={}&append_to_response=credits",
-                                            query_type, id, key_trimmed
-                                        )
-                                    };
-                                    
-                                    let mut detail_req = client.get(&detail_url);
-                                    if is_v4 {
-                                        detail_req = detail_req.header("Authorization", format!("Bearer {}", key_trimmed));
-                                    }
+                for (q_text, q_year) in candidate_queries {
+                    let year_param = if let Some(y) = q_year {
+                        if query_type == "tv" {
+                            format!("&first_air_date_year={}", y)
+                        } else {
+                            format!("&year={}", y)
+                        }
+                    } else {
+                        String::new()
+                    };
 
-                                    let mut directors = Vec::new();
-                                    let mut cast = Vec::new();
-                                    let mut genres = Vec::new();
-                                    let mut online_runtime = None;
-                                    let mut imdb_id = None;
+                    let search_url = if is_v4 {
+                        format!(
+                            "https://api.themoviedb.org/3/search/{}?query={}{}",
+                            query_type, urlencode(&q_text), year_param
+                        )
+                    } else {
+                        format!(
+                            "https://api.themoviedb.org/3/search/{}?api_key={}&query={}{}",
+                            query_type, key_trimmed, urlencode(&q_text), year_param
+                        )
+                    };
 
-                                    match detail_req.send().await {
-                                        Ok(detail_res) => {
-                                            let detail_status = detail_res.status();
-                                            if !detail_status.is_success() {
-                                                eprintln!("TMDb detail API error status: {}", detail_status);
-                                            }
-                                            match detail_res.json::<Value>().await {
-                                                Ok(detail_parsed) => {
-                                                    imdb_id = detail_parsed["imdb_id"].as_str().map(|s| s.to_string());
-                                                    if let Some(genres_arr) = detail_parsed["genres"].as_array() {
-                                                        for g in genres_arr {
-                                                            if let Some(name) = g["name"].as_str() {
-                                                                genres.push(name.to_string());
-                                                            }
-                                                        }
-                                                    }
-                                                    if let Some(crew) = detail_parsed["credits"]["crew"].as_array() {
-                                                        for c in crew {
-                                                            if c["job"].as_str() == Some("Director") {
-                                                                if let Some(name) = c["name"].as_str() {
-                                                                    directors.push(name.to_string());
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    if let Some(cast_arr) = detail_parsed["credits"]["cast"].as_array() {
-                                                        for c in cast_arr.iter().take(5) {
-                                                            if let Some(name) = c["name"].as_str() {
-                                                                cast.push(name.to_string());
-                                                            }
-                                                        }
-                                                    }
-                                                    
-                                                    // Extract TMDb runtime (movies = runtime, tv shows = episode_run_time)
-                                                    if query_type == "movie" {
-                                                        if let Some(r_mins) = detail_parsed["runtime"].as_i64() {
-                                                            if r_mins > 0 {
-                                                                online_runtime = Some((r_mins * 60) as i32);
-                                                            }
-                                                        }
-                                                    } else {
-                                                        if let Some(run_times) = detail_parsed["episode_run_time"].as_array() {
-                                                            if !run_times.is_empty() {
-                                                                if let Some(rt) = run_times[0].as_i64() {
-                                                                    if rt > 0 {
-                                                                        online_runtime = Some((rt * 60) as i32);
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => eprintln!("TMDb detail JSON parse error: {}", e),
-                                            }
+                    let mut req = client.get(&search_url);
+                    if is_v4 {
+                        req = req.header("Authorization", format!("Bearer {}", key_trimmed));
+                    }
+
+                    match req.send().await {
+                        Ok(res) => {
+                            if !res.status().is_success() {
+                                eprintln!("TMDb search API error status: {}", res.status());
+                                continue;
+                            }
+                            if let Ok(parsed) = res.json::<Value>().await {
+                                if let Some(results) = parsed["results"].as_array() {
+                                    if !results.is_empty() {
+                                        let chosen = if let Some(ey) = effective_year {
+                                            let ey_str = ey.to_string();
+                                            results
+                                                .iter()
+                                                .find(|r| {
+                                                    r["release_date"]
+                                                        .as_str()
+                                                        .or_else(|| r["first_air_date"].as_str())
+                                                        .map(|d| d.starts_with(&ey_str))
+                                                        .unwrap_or(false)
+                                                })
+                                                .unwrap_or(&results[0])
+                                        } else {
+                                            &results[0]
+                                        };
+                                        let id = chosen["id"].as_i64().unwrap_or(0);
+                                        if id > 0 {
+                                            resolved_id = Some((query_type.to_string(), id, Some(chosen.clone())));
+                                            break;
                                         }
-                                        Err(e) => eprintln!("TMDb detail network error: {}", e),
                                     }
-
-                                    let rt_val = ((rating * 10.0) as i32).clamp(0, 100);
-                                    let rt_score = Some(format!("{}%", rt_val));
-                                    let imdb_score = Some(format!("{:.1}", rating));
-
-                                    return OnlineMetadata {
-                                        synopsis: if synopsis.is_empty() { "No description available.".to_string() } else { synopsis },
-                                        rating,
-                                        poster_path: poster,
-                                        backdrop_path: backdrop,
-                                        directors,
-                                        cast,
-                                        genres,
-                                        runtime: online_runtime,
-                                        rt_score,
-                                        imdb_score,
-                                        imdb_id,
-                                    };
-                                } else {
-                                    eprintln!("TMDb search returned no results for title: {}", search_title);
                                 }
                             }
                         }
-                        Err(e) => eprintln!("TMDb search JSON parse error: {}", e),
+                        Err(e) => eprintln!("TMDb search request failed: {}", e),
                     }
                 }
-                Err(e) => {
-                    eprintln!("TMDb search request failed: {}", e);
+            }
+
+            if let Some((resolved_type, id, first_opt)) = resolved_id {
+                let mut synopsis = first_opt.as_ref().and_then(|f| f["overview"].as_str()).unwrap_or("").to_string();
+                let mut rating = first_opt.as_ref().and_then(|f| f["vote_average"].as_f64()).unwrap_or(7.0);
+                let mut poster = first_opt.as_ref().and_then(|f| f["poster_path"].as_str()).map(|p| format!("https://image.tmdb.org/t/p/w500{}", p));
+                let mut backdrop = first_opt.as_ref().and_then(|f| f["backdrop_path"].as_str()).map(|b| format!("https://image.tmdb.org/t/p/original{}", b));
+
+                let detail_url = if is_v4 {
+                    format!(
+                        "https://api.themoviedb.org/3/{}/{}?append_to_response=credits",
+                        resolved_type, id
+                    )
+                } else {
+                    format!(
+                        "https://api.themoviedb.org/3/{}/{}?api_key={}&append_to_response=credits",
+                        resolved_type, id, key_trimmed
+                    )
+                };
+                
+                let mut detail_req = client.get(&detail_url);
+                if is_v4 {
+                    detail_req = detail_req.header("Authorization", format!("Bearer {}", key_trimmed));
                 }
+
+                let mut directors = Vec::new();
+                let mut cast = Vec::new();
+                let mut genres = Vec::new();
+                let mut online_runtime = None;
+                let mut imdb_id = None;
+
+                match detail_req.send().await {
+                    Ok(detail_res) => {
+                        let detail_status = detail_res.status();
+                        if !detail_status.is_success() {
+                            eprintln!("TMDb detail API error status: {}", detail_status);
+                        }
+                        match detail_res.json::<Value>().await {
+                            Ok(detail_parsed) => {
+                                if synopsis.is_empty() {
+                                    if let Some(ov) = detail_parsed["overview"].as_str() {
+                                        synopsis = ov.to_string();
+                                    }
+                                }
+                                if first_opt.is_none() {
+                                    if let Some(va) = detail_parsed["vote_average"].as_f64() {
+                                        rating = va;
+                                    }
+                                }
+                                if poster.is_none() {
+                                    poster = detail_parsed["poster_path"].as_str().map(|p| format!("https://image.tmdb.org/t/p/w500{}", p));
+                                }
+                                if backdrop.is_none() {
+                                    backdrop = detail_parsed["backdrop_path"].as_str().map(|b| format!("https://image.tmdb.org/t/p/original{}", b));
+                                }
+                                imdb_id = detail_parsed["imdb_id"].as_str().map(|s| s.to_string());
+                                if let Some(genres_arr) = detail_parsed["genres"].as_array() {
+                                    for g in genres_arr {
+                                        if let Some(name) = g["name"].as_str() {
+                                            genres.push(name.to_string());
+                                        }
+                                    }
+                                }
+                                if let Some(crew) = detail_parsed["credits"]["crew"].as_array() {
+                                    for c in crew {
+                                        if c["job"].as_str() == Some("Director") {
+                                            if let Some(name) = c["name"].as_str() {
+                                                directors.push(name.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(cast_arr) = detail_parsed["credits"]["cast"].as_array() {
+                                    for c in cast_arr.iter().take(5) {
+                                        if let Some(name) = c["name"].as_str() {
+                                            cast.push(name.to_string());
+                                        }
+                                    }
+                                }
+                                
+                                if resolved_type == "movie" {
+                                    if let Some(r_mins) = detail_parsed["runtime"].as_i64() {
+                                        if r_mins > 0 {
+                                            online_runtime = Some((r_mins * 60) as i32);
+                                        }
+                                    }
+                                } else if let Some(run_times) = detail_parsed["episode_run_time"].as_array() {
+                                    if !run_times.is_empty() {
+                                        if let Some(rt) = run_times[0].as_i64() {
+                                            if rt > 0 {
+                                                online_runtime = Some((rt * 60) as i32);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => eprintln!("TMDb detail JSON parse error: {}", e),
+                        }
+                    }
+                    Err(e) => eprintln!("TMDb detail network error: {}", e),
+                }
+
+                let rt_val = ((rating * 10.0) as i32).clamp(0, 100);
+                let rt_score = Some(format!("{}%", rt_val));
+                let imdb_score = Some(format!("{:.1}", rating));
+
+                return OnlineMetadata {
+                    synopsis: if synopsis.is_empty() { "No description available.".to_string() } else { synopsis },
+                    rating,
+                    poster_path: poster,
+                    backdrop_path: backdrop,
+                    directors,
+                    cast,
+                    genres,
+                    runtime: online_runtime,
+                    rt_score,
+                    imdb_score,
+                    imdb_id,
+                };
+            } else {
+                eprintln!("TMDb search returned no results for title: {}", search_title);
             }
         }
     }
@@ -965,9 +1044,13 @@ fn re_spaces() -> &'static regex::Regex {
 }
 
 fn clean_filename(filename: &str) -> (String, Option<i32>) {
+    // Match 4-digit release years (1900..2099) even when glued directly after letters (e.g. "Lights1931")
     static RE_YEAR: OnceLock<regex::Regex> = OnceLock::new();
-    let re_year = RE_YEAR.get_or_init(|| regex::Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
-    let matches: Vec<regex::Match> = re_year.find_iter(filename).collect();
+    let re_year = RE_YEAR.get_or_init(|| regex::Regex::new(r"(?:^|[^0-9])(19\d{2}|20\d{2})(?:[^0-9]|$)").unwrap());
+    let matches: Vec<regex::Match> = re_year
+        .captures_iter(filename)
+        .filter_map(|c| c.get(1))
+        .collect();
     
     let mut year = None;
     let mut split_index = filename.len();
@@ -988,6 +1071,15 @@ fn clean_filename(filename: &str) -> (String, Option<i32>) {
     
     let mut title = filename[..split_index].to_string();
     title = title.replace(['.', '_'], " ");
+
+    // Strip common scene/release tags if no year preceded them (e.g. "Brrip", "Yify", "1080p")
+    static RE_RELEASE_TAGS: OnceLock<regex::Regex> = OnceLock::new();
+    let re_release_tags = RE_RELEASE_TAGS.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(2160p|1080p|720p|480p|4k|brrip|bdrip|bluray|blu-ray|webrip|web-dl|webdl|dvdrip|hdtv|remux|x264|x265|h264|h265|hevc|av1|yify|yts|rarbg|aac|dts|ac3|dd5\.?1|xvid|divx)\b"
+        ).unwrap()
+    });
+    title = re_release_tags.replace_all(&title, " ").into_owned();
     
     let mut cleaned_title = String::new();
     let chars: Vec<char> = title.chars().collect();
@@ -2176,6 +2268,13 @@ mod scanner_tests {
     #[test]
     fn urlencode_encodes_utf8_bytes_correctly() {
         assert_eq!(urlencode("Été 2026"), "%C3%89t%C3%A9%202026");
+    }
+
+    #[test]
+    fn clean_filename_handles_glued_year_and_release_tags() {
+        let (title, year) = clean_filename("Charlie Chaplin City Lights1931 Brrip   Yify");
+        assert_eq!(title, "Charlie Chaplin City Lights");
+        assert_eq!(year, Some(1931));
     }
 
     #[cfg(unix)]

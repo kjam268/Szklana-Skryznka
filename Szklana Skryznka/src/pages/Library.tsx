@@ -368,8 +368,38 @@ export const Library: React.FC = () => {
 
   useEffect(() => {
     if (selectedItem?.files?.[0]?.file_path) {
+      const targetItemId = selectedItem.item.id;
+      const targetFileId = selectedItem.files[0].id;
       invoke("get_video_quality_score", { filePath: selectedItem.files[0].file_path })
-        .then((res: any) => setVqsDetails(res))
+        .then((res: any) => {
+          setVqsDetails(res);
+          // Sync the unified VQS back into the in-memory store & selectedItem so card badge & Inspector always match
+          if (res && typeof res.overall === "number") {
+            const freshScore = Number(res.overall);
+            useLibraryStore.setState((state) => ({
+              items: state.items.map((it) =>
+                it.item.id === targetItemId
+                  ? {
+                      ...it,
+                      files: it.files.map((f) =>
+                        f.id === targetFileId ? { ...f, quality_score: freshScore } : f
+                      ),
+                    }
+                  : it
+              ),
+            }));
+            setSelectedItem((prev) =>
+              prev && prev.item.id === targetItemId
+                ? {
+                    ...prev,
+                    files: prev.files.map((f) =>
+                      f.id === targetFileId ? { ...f, quality_score: freshScore } : f
+                    ),
+                  }
+                : prev
+            );
+          }
+        })
         .catch((err) => console.warn("VQS eval error:", err));
     } else {
       setVqsDetails(null);
@@ -2532,7 +2562,7 @@ export const Library: React.FC = () => {
                 <label className="text-[9px] text-gray-500 tracking-wider block">MANUAL SEARCH OVERRIDE (FOR ONLINE REFRESH)</label>
                 <input
                   type="text"
-                  placeholder="Enter custom title to query online..."
+                  placeholder="Custom title or TMDb URL (e.g. City Lights or themoviedb.org/movie/901)..."
                   value={manualSearchQuery}
                   onChange={(e) => setManualSearchQuery(e.target.value)}
                   className="w-full bg-gray-900 border border-gray-850 rounded px-2.5 py-1.5 focus:outline-none focus:border-accent text-xs text-gray-200 font-sans"
@@ -2543,8 +2573,8 @@ export const Library: React.FC = () => {
                 onClick={async () => {
                   setIsRefreshing(true);
                   try {
-                    
-                    await invoke("refresh_item_metadata", { itemId: selectedItem.item.id, searchOverride: manualSearchQuery || null });
+                    const effectiveOverride = manualSearchQuery.trim() || selectedItem.item.title.trim() || null;
+                    await invoke("refresh_item_metadata", { itemId: selectedItem.item.id, searchOverride: effectiveOverride });
                     showToast("Metadata successfully refreshed from online API!", "success");
                     await fetchItems();
                     const updated = useLibraryStore.getState().items.find(i => i.item.id === selectedItem.item.id);

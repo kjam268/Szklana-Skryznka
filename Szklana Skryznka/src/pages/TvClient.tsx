@@ -306,12 +306,15 @@ export const TvClient: React.FC = () => {
     }
   }, [activeEntry?.media_item_id]);
 
+  const [subOffsetMs, setSubOffsetMs] = useState<number>(0);
+
   // Load and parse selected subtitle track via Tauri IPC
   useEffect(() => {
     if (selectedSubtitleId === "off" || !selectedSubtitleId) {
       setCurrentCues([]);
       setActiveCueText("");
       setVttTrackUrl("");
+      setSubOffsetMs(0);
       return;
     }
 
@@ -320,6 +323,7 @@ export const TvClient: React.FC = () => {
       setCurrentCues([]);
       setActiveCueText("");
       setVttTrackUrl("");
+      setSubOffsetMs(0);
       return;
     }
 
@@ -339,6 +343,23 @@ export const TvClient: React.FC = () => {
         const blob = new Blob([vttText], { type: "text/vtt" });
         createdUrl = URL.createObjectURL(blob);
         setVttTrackUrl(createdUrl);
+
+        // Confidence-gated Auto-Sync (embedded = 0ms, cached DB offset, Tier 1 ref track, or Tier 2 audio VAD)
+        if (activeEntry?.file_path) {
+          invoke<{ offset_ms: number; confidence: number; method: string; applied: boolean }>(
+            "auto_sync_subtitle",
+            {
+              subtitleId: sub.id,
+              filePath: activeEntry.file_path,
+              forceRecompute: false,
+            }
+          )
+            .then((syncRes) => {
+              if (cancelled) return;
+              setSubOffsetMs(syncRes.offset_ms || 0);
+            })
+            .catch(() => {});
+        }
       })
       .catch(err => {
         if (cancelled) return;
@@ -379,14 +400,16 @@ export const TvClient: React.FC = () => {
         currentSec = playoutPosMsRef.current / 1000;
       }
 
+      const adjustedSec = currentSec + subOffsetMs / 1000;
+
       // Binary search sorted cues (O(log N)) and avoid redundant React state writes when unchanged
       let lo = 0, hi = currentCues.length - 1, found = "";
       while (lo <= hi) {
         const mid = (lo + hi) >>> 1;
         const c = currentCues[mid];
-        if (currentSec < c.start) {
+        if (adjustedSec < c.start) {
           hi = mid - 1;
-        } else if (currentSec > c.end) {
+        } else if (adjustedSec > c.end) {
           lo = mid + 1;
         } else {
           found = c.text;
@@ -396,9 +419,18 @@ export const TvClient: React.FC = () => {
       setActiveCueText((prev) => (prev === found ? prev : found));
     };
 
-    const interval = setInterval(updateCue, 200);
-    return () => clearInterval(interval);
-  }, [currentCues, activeEntry?.start_time]);
+    updateCue();
+    const hlsEl = tvHlsVideoRef.current;
+    const vidEl = videoRef.current;
+    hlsEl?.addEventListener("timeupdate", updateCue);
+    vidEl?.addEventListener("timeupdate", updateCue);
+    const interval = setInterval(updateCue, 100);
+    return () => {
+      clearInterval(interval);
+      hlsEl?.removeEventListener("timeupdate", updateCue);
+      vidEl?.removeEventListener("timeupdate", updateCue);
+    };
+  }, [currentCues, activeEntry?.start_time, subOffsetMs]);
 
   // Poll get_hls_status — pick up stream started by OnAir Monitor.
   // If no stream is running but we have an active EPG entry, auto-start the transcoder

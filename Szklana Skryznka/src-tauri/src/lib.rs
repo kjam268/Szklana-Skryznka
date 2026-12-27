@@ -1438,6 +1438,8 @@ pub fn run() {
             commands::get_subtitles,
             commands::get_media_subtitles,
             commands::read_subtitle_content,
+            subtitles::auto_sync_subtitle,
+            subtitles::save_subtitle_offset,
             commands::record_movie_played,
             commands::import_subtitle,
             commands::create_schedule,

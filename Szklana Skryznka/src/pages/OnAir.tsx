@@ -383,6 +383,23 @@ export const OnAir: React.FC = () => {
         setCurrentCues(cues);
         createdUrl = srtToVttBlobUrl(text);
         setVttTrackUrl(createdUrl);
+
+        // Confidence-gated Auto-Sync (embedded = 0ms, cached DB offset, Tier 1 ref track, or Tier 2 audio VAD)
+        if (activeEntry?.file_path) {
+          invoke<{ offset_ms: number; confidence: number; method: string; applied: boolean }>(
+            "auto_sync_subtitle",
+            {
+              subtitleId: sub.id,
+              filePath: activeEntry.file_path,
+              forceRecompute: false,
+            }
+          )
+            .then((syncRes) => {
+              if (cancelled) return;
+              setSubOffsetMs(syncRes.offset_ms || 0);
+            })
+            .catch(() => {});
+        }
       })
       .catch(err => {
         if (cancelled) return;
@@ -437,8 +454,16 @@ export const OnAir: React.FC = () => {
     };
 
     updateCue();
-    const interval = setInterval(updateCue, 150);
-    return () => clearInterval(interval);
+    const hlsEl = hlsVideoRef.current;
+    const vidEl = videoRef.current;
+    hlsEl?.addEventListener("timeupdate", updateCue);
+    vidEl?.addEventListener("timeupdate", updateCue);
+    const interval = setInterval(updateCue, 100);
+    return () => {
+      clearInterval(interval);
+      hlsEl?.removeEventListener("timeupdate", updateCue);
+      vidEl?.removeEventListener("timeupdate", updateCue);
+    };
   }, [currentCues, subOffsetMs]);
 
   // Handle audio track change: for direct playout use HTMLMediaElement API; for HLS restart transcode with new track
@@ -1141,7 +1166,16 @@ export const OnAir: React.FC = () => {
                           <div className="flex items-center justify-between space-x-1 font-mono">
                             <button
                               type="button"
-                              onClick={(e) => { e.stopPropagation(); setSubOffsetMs((prev) => prev - 250); }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSubOffsetMs((prev) => {
+                                  const next = prev - 250;
+                                  if (selectedSubtitleId && selectedSubtitleId !== "off") {
+                                    invoke("save_subtitle_offset", { subtitleId: selectedSubtitleId, offsetMs: next }).catch(() => {});
+                                  }
+                                  return next;
+                                });
+                              }}
                               className="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-[10px] text-gray-200 rounded cursor-pointer"
                               title="Delay -250ms"
                             >
@@ -1149,7 +1183,13 @@ export const OnAir: React.FC = () => {
                             </button>
                             <button
                               type="button"
-                              onClick={(e) => { e.stopPropagation(); setSubOffsetMs(0); }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSubOffsetMs(0);
+                                if (selectedSubtitleId && selectedSubtitleId !== "off") {
+                                  invoke("save_subtitle_offset", { subtitleId: selectedSubtitleId, offsetMs: 0 }).catch(() => {});
+                                }
+                              }}
                               className="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-[10px] text-gray-400 hover:text-gray-200 rounded cursor-pointer"
                               title="Reset offset"
                             >
@@ -1157,7 +1197,16 @@ export const OnAir: React.FC = () => {
                             </button>
                             <button
                               type="button"
-                              onClick={(e) => { e.stopPropagation(); setSubOffsetMs((prev) => prev + 250); }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSubOffsetMs((prev) => {
+                                  const next = prev + 250;
+                                  if (selectedSubtitleId && selectedSubtitleId !== "off") {
+                                    invoke("save_subtitle_offset", { subtitleId: selectedSubtitleId, offsetMs: next }).catch(() => {});
+                                  }
+                                  return next;
+                                });
+                              }}
                               className="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-[10px] text-gray-200 rounded cursor-pointer"
                               title="Advance +250ms"
                             >

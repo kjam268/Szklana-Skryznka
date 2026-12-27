@@ -500,17 +500,45 @@ async fn handle_http_connection(mut stream: TcpStream, hls_dir: std::path::PathB
                 }
             })
         });
-        let sub_path_opt = sub_id_opt.and_then(|id| {
+        let sub_path_opt = sub_id_opt.as_ref().and_then(|id| {
             now_playing_sub_paths()
                 .lock()
                 .ok()
-                .and_then(|m| m.get(&id).cloned())
+                .and_then(|m| m.get(id).cloned())
         });
         let offset_sec = now_playing_global()
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|info| info.position))
             .unwrap_or(0.0);
+
+        // Apply calibrated/auto-synced subtitle offset from SQLite when available
+        let sync_offset_sec: f64 = if let Some(ref sid) = sub_id_opt {
+            if !sid.starts_with("embedded_") {
+                if let Some(app_h) = player_app_handle().lock().ok().and_then(|h| h.clone()) {
+                    if let Some(pool) = app_h.try_state::<SqlitePool>() {
+                        let ms: Option<i64> = sqlx::query_scalar(
+                            "SELECT sync_offset_ms FROM subtitles WHERE id = $1 LIMIT 1"
+                        )
+                        .bind(sid)
+                        .fetch_optional(&*pool)
+                        .await
+                        .ok()
+                        .flatten()
+                        .flatten();
+                        ms.unwrap_or(0) as f64 / 1000.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
 
         let raw_sub_opt: Option<String> = match sub_path_opt {
             Some(p) => {
@@ -538,7 +566,7 @@ async fn handle_http_connection(mut stream: TcpStream, hls_dir: std::path::PathB
 
         match raw_sub_opt {
             Some(raw_sub) => {
-                let vtt = srt_to_webvtt_shifted(&raw_sub, offset_sec);
+                let vtt = srt_to_webvtt_shifted(&raw_sub, offset_sec + sync_offset_sec);
                 let bytes = vtt.as_bytes();
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\n\

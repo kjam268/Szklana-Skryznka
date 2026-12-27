@@ -2488,16 +2488,30 @@ pub async fn get_video_quality_score(
     file_path: String,
 ) -> Result<crate::models::VideoQualityScore, String> {
     // Include stored Phase 2 visual/loudness metrics when available so Inspector VQS matches Library badge
-    let stored: Option<(Option<f64>, Option<f64>)> = sqlx::query_as(
-        "SELECT vmaf_score, ebur128_loudness FROM media_files WHERE file_path = $1 LIMIT 1"
+    let stored: Option<(String, Option<f64>, Option<f64>)> = sqlx::query_as(
+        "SELECT id, vmaf_score, ebur128_loudness FROM media_files WHERE file_path = $1 LIMIT 1"
     )
     .bind(&file_path)
     .fetch_optional(&*pool)
     .await
     .unwrap_or(None);
 
-    let (vmaf, loudness) = stored.unwrap_or((None, None));
-    crate::media_engine::compute_video_quality_score(&file_path, vmaf, loudness).await
+    let (file_id, vmaf, loudness) = match stored {
+        Some((id, v, l)) => (Some(id), v, l),
+        None => (None, None, None),
+    };
+    let score = crate::media_engine::compute_video_quality_score(&file_path, vmaf, loudness).await?;
+
+    // Keep cached DB quality_score in sync with the unified live VQS so card badges & Inspector always match
+    if let Some(id) = file_id {
+        let _ = sqlx::query("UPDATE media_files SET quality_score = $1 WHERE id = $2")
+            .bind(score.overall as f64)
+            .bind(&id)
+            .execute(&*pool)
+            .await;
+    }
+
+    Ok(score)
 }
 
 #[tauri::command]

@@ -270,6 +270,7 @@ pub async fn start_transcode(
         "-readrate".into(), "1".into(),
         "-readrate_initial_burst".into(), "12".into(),
         "-readrate_catchup".into(), "1.5".into(),
+        "-accurate_seek".into(),
         "-ss".into(), format!("{:.3}", start_time_sec),
         "-i".into(), file_path.clone(),
     ];
