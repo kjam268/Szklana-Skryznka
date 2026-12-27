@@ -24,27 +24,36 @@ interface SubtitleCue {
 
 function parseSrtToCues(srtText: string): SubtitleCue[] {
   const cues: SubtitleCue[] = [];
-  const blocks = srtText.trim().split(/\n\r?\n/);
+  const normalized = srtText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const blocks = normalized.trim().split(/\n\s*\n/);
+  const parseSec = (str: string) => {
+    const token = str.trim().split(/\s+/)[0] || "";
+    const parts = token.replace(",", ".").split(":");
+    if (parts.length === 3) {
+      return parseFloat(parts[0]) * 3600 + parseFloat(parts[1]) * 60 + parseFloat(parts[2]);
+    }
+    if (parts.length === 2) {
+      return parseFloat(parts[0]) * 60 + parseFloat(parts[1]);
+    }
+    return NaN;
+  };
   for (const block of blocks) {
-    const lines = block.split(/\r?\n/);
-    if (lines.length >= 2) {
-      const timeLine = lines.find((l) => l.includes("-->"));
-      if (timeLine) {
-        const [startStr, endStr] = timeLine.split("-->").map((s) => s.trim());
-        const parseSec = (str: string) => {
-          const parts = str.replace(",", ".").split(":");
-          if (parts.length === 3) {
-            return parseFloat(parts[0]) * 3600 + parseFloat(parts[1]) * 60 + parseFloat(parts[2]);
-          }
-          return 0;
-        };
-        const start = parseSec(startStr);
-        const end = parseSec(endStr);
-        const textLines = lines.slice(lines.indexOf(timeLine) + 1).filter(l => !/^\d+$/.test(l.trim())).join("\n");
-        if (textLines) {
-          cues.push({ start, end, text: textLines });
-        }
-      }
+    const lines = block.split("\n");
+    const timeIdx = lines.findIndex((l) => l.includes("-->"));
+    if (timeIdx === -1) continue;
+    const [startStr, endStr] = lines[timeIdx].split("-->");
+    if (!startStr || !endStr) continue;
+    const start = parseSec(startStr);
+    const end = parseSec(endStr);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+    const textLines = lines
+      .slice(timeIdx + 1)
+      .filter((l) => !/^\d+$/.test(l.trim()))
+      .join("\n")
+      .replace(/<[^>]+>/g, "")
+      .trim();
+    if (textLines) {
+      cues.push({ start, end, text: textLines });
     }
   }
   return cues;
@@ -102,6 +111,8 @@ export const OnAir: React.FC = () => {
 
   const [timeStr, setTimeStr] = useState(new Date().toLocaleTimeString("en-US", { hour12: false }));
   const [localProgress, setLocalProgress] = useState(0);
+  const localProgressRef = useRef<number>(0);
+  useEffect(() => { localProgressRef.current = localProgress; }, [localProgress]);
   const [remainingTimeStr, setRemainingTimeStr] = useState("00:00:00");
   const [comingPrograms, setComingPrograms] = useState<ScheduleEntryDetails[]>([]);
 
@@ -371,9 +382,7 @@ export const OnAir: React.FC = () => {
     };
   }, [selectedSubtitleId, subtitles, activeEntry?.file_path]);
 
-  // Update active subtitle cue text on playback tick
-  // Uses hlsVideoRef.currentTime + hlsPlayoutStartRef for HLS (file-relative position),
-  // or videoRef.currentTime for direct playout, so cues always match SRT timestamps.
+  // Update active subtitle cue text on playback tick (150ms interval, never torn down by localProgress)
   useEffect(() => {
     if (currentCues.length === 0) {
       setActiveCueText("");
@@ -382,24 +391,27 @@ export const OnAir: React.FC = () => {
 
     const updateCue = () => {
       let currentSec: number;
-      if (hlsVideoRef.current && !hlsVideoRef.current.paused && hlsVideoRef.current.readyState >= 2) {
-        // HLS playout: video.currentTime is relative to the transcode start;
-        // add the file offset we started from so it aligns with SRT timestamps.
-        currentSec = hlsVideoRef.current.currentTime + hlsPlayoutStartRef.current;
-      } else if (videoRef.current && !videoRef.current.paused) {
+      if (hlsVideoRef.current && hlsVideoRef.current.readyState >= 1) {
+        const rawT = hlsVideoRef.current.currentTime;
+        const offset = hlsPlayoutStartRef.current;
+        // If HLS started at 0 while the programme is already underway, fallback to wall-clock progress
+        currentSec = (offset === 0 && rawT < 2 && localProgressRef.current > 5)
+          ? localProgressRef.current
+          : rawT + offset;
+      } else if (videoRef.current && videoRef.current.readyState >= 1 && (videoRef.current.currentTime > 0 || localProgressRef.current < 2)) {
         currentSec = videoRef.current.currentTime;
       } else {
-        // Fallback: wall-clock elapsed since programme start
-        currentSec = localProgress;
+        currentSec = localProgressRef.current;
       }
       const adjustedTime = currentSec + (subOffsetMs / 1000);
       const match = currentCues.find(c => adjustedTime >= c.start && adjustedTime <= c.end);
       setActiveCueText(match ? match.text : "");
     };
 
-    const interval = setInterval(updateCue, 200);
+    updateCue();
+    const interval = setInterval(updateCue, 150);
     return () => clearInterval(interval);
-  }, [localProgress, currentCues, subOffsetMs]);
+  }, [currentCues, subOffsetMs]);
 
   // Handle audio track change: for direct playout use HTMLMediaElement API; for HLS restart transcode with new track
   const handleAudioTrackSelect = (_track: AudioStreamInfo, newIdx: number) => {
@@ -946,7 +958,7 @@ export const OnAir: React.FC = () => {
             {activeCueText && monitorActive && (
               <div
                 style={getSubtitleOverlayStyle(subStyle, { compact: true })}
-                className="absolute left-1/2 -translate-x-1/2 font-sans font-bold rounded-lg backdrop-blur-md pointer-events-none z-30 max-w-[85%] text-center leading-relaxed"
+                className="absolute left-1/2 -translate-x-1/2 font-sans font-bold rounded-lg backdrop-blur-md pointer-events-none z-40 max-w-[88%] text-center leading-relaxed whitespace-pre-line"
               >
                 {activeCueText}
               </div>

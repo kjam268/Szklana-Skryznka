@@ -26,6 +26,12 @@ import {
   type SubtitlePosition,
   type SubtitleColor,
 } from "../utils/subtitleStyle";
+import {
+  normalizeAppLanguage,
+  broadcastAppLanguage,
+  t,
+  type AppLanguage,
+} from "../utils/i18n";
 
 type SettingsTab = "apis" | "broadcast" | "appearance" | "library" | "about";
 interface AppSettings {
@@ -36,6 +42,7 @@ interface AppSettings {
   sub_position: SubtitlePosition;
   sub_color: SubtitleColor;
   sub_bg_enabled: string;
+  app_language: AppLanguage;
 }
 const QUALITY_PRESETS = [
   { id: "low",          label: "Low",         desc: "720p · 1.5 Mbps — best for weak hardware" },
@@ -56,6 +63,7 @@ export const Settings: React.FC = () => {
     sub_position: DEFAULT_SUBTITLE_STYLE.position,
     sub_color: DEFAULT_SUBTITLE_STYLE.color,
     sub_bg_enabled: "true",
+    app_language: "en",
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState<Record<string, boolean>>({});
@@ -146,6 +154,7 @@ export const Settings: React.FC = () => {
         sub_position: parsedSub.position,
         sub_color: parsedSub.color,
         sub_bg_enabled: parsedSub.bgEnabled ? "true" : "false",
+        app_language: normalizeAppLanguage(all["app_language"]),
       });
       setWatchedPaths(paths);
     } catch (e) { console.error("Settings load failed:", e); }
@@ -223,12 +232,13 @@ export const Settings: React.FC = () => {
     await saveSetting("seasonal_theme_mode", mode);
   };
 
+  const uiLang = settings.app_language || "en";
   const tabs = [
-    { id: "apis" as SettingsTab,       label: "METADATA APIS", icon: <Key size={12} /> },
-    { id: "broadcast" as SettingsTab,  label: "BROADCAST",     icon: <Radio size={12} /> },
-    { id: "appearance" as SettingsTab, label: "APPEARANCE",    icon: <Palette size={12} /> },
-    { id: "library" as SettingsTab,    label: "LIBRARY",       icon: <BookOpen size={12} /> },
-    { id: "about" as SettingsTab,      label: "ABOUT",         icon: <Info size={12} /> },
+    { id: "apis" as SettingsTab,       label: t("tab_apis", uiLang).toUpperCase(),       icon: <Key size={12} /> },
+    { id: "broadcast" as SettingsTab,  label: t("tab_broadcast", uiLang).toUpperCase(),  icon: <Radio size={12} /> },
+    { id: "appearance" as SettingsTab, label: t("tab_appearance", uiLang).toUpperCase(), icon: <Palette size={12} /> },
+    { id: "library" as SettingsTab,    label: t("tab_library", uiLang).toUpperCase(),    icon: <BookOpen size={12} /> },
+    { id: "about" as SettingsTab,      label: t("tab_about", uiLang).toUpperCase(),      icon: <Info size={12} /> },
   ];
 
   return (
@@ -491,6 +501,41 @@ export const Settings: React.FC = () => {
               const { theme: resolvedToday, matchingToday } = resolveActiveSeasonalTheme(mode);
               return (
                 <div className="space-y-6 max-w-3xl">
+                  {/* Interface Language Selector (English default / Français) */}
+                  <div className="bg-panel border border-gray-800 rounded-lg p-4 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-[10px] font-bold text-gray-300 uppercase tracking-wider">
+                        {t("ui_language", uiLang)}
+                      </p>
+                      <p className="text-[10px] text-gray-500 mt-0.5">
+                        {t("ui_language_desc", uiLang)}
+                      </p>
+                    </div>
+                    <div className="flex items-center space-x-2 shrink-0">
+                      {([
+                        { id: "en", label: "🇬🇧 English" },
+                        { id: "fr", label: "🇫🇷 Français" },
+                      ] as { id: AppLanguage; label: string }[]).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setSettings(s => ({ ...s, app_language: opt.id }));
+                            broadcastAppLanguage(opt.id);
+                            saveSetting("app_language", opt.id);
+                          }}
+                          className={`px-3 py-1.5 rounded border text-[10px] font-bold transition-all ${
+                            settings.app_language === opt.id
+                              ? "bg-accent/15 border-accent/60 text-accent"
+                              : "bg-gray-900/60 border-gray-800 text-gray-400 hover:border-gray-600"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   {/* Hide / Auto Toggle Card */}
                   <div className="bg-panel border border-gray-800 rounded-lg p-4 space-y-4">
                     <div className="flex items-start justify-between gap-4">

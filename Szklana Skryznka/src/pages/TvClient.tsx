@@ -9,6 +9,7 @@ import {
   getSubtitleOverlayStyle,
   type SubtitleStyleConfig,
 } from "../utils/subtitleStyle";
+import { useAppLanguage, t } from "../utils/i18n";
 
 interface SubtitleCue {
   start: number;
@@ -94,9 +95,32 @@ export const TvClient: React.FC = () => {
   const [currentCues, setCurrentCues] = useState<SubtitleCue[]>([]);
   const [activeCueText, setActiveCueText] = useState<string>("");
   const [vttTrackUrl, setVttTrackUrl] = useState<string>("");
+  const uiLang = useAppLanguage();
   const [showControls, setShowControls] = useState(false);
+  const [cursorHidden, setCursorHidden] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const hideControlsTimerRef = useRef<number | null>(null);
   const [subStyle, setSubStyle] = useState<SubtitleStyleConfig>(DEFAULT_SUBTITLE_STYLE);
   const [showIntroCard, setShowIntroCard] = useState(false);
+
+  const revealControls = (persist = false) => {
+    setShowControls(true);
+    setCursorHidden(false);
+    if (hideControlsTimerRef.current) window.clearTimeout(hideControlsTimerRef.current);
+    if (!persist && !isPaused && !showAudioMenu && !showSubMenu) {
+      hideControlsTimerRef.current = window.setTimeout(() => {
+        setShowControls(false);
+        setCursorHidden(true);
+      }, 5000);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hideControlsTimerRef.current) window.clearTimeout(hideControlsTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     loadSubtitleStyle().then(setSubStyle);
@@ -198,13 +222,6 @@ export const TvClient: React.FC = () => {
   };
 
   const getFallbackPosterUrl = (_itemId: string) => "/no_poster42.png";
-
-  const formatDuration = (seconds?: number) => {
-    if (!seconds || seconds <= 0) return "";
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    return h > 0 ? `${h}h ${m}m` : `${m}m`;
-  };
 
   // Helper: build human-readable label for an audio stream
   const buildAudioLabel = (track: AudioStreamInfo): string => {
@@ -456,15 +473,18 @@ export const TvClient: React.FC = () => {
 
   return (
     <div 
-      className="w-screen h-screen bg-black overflow-hidden flex items-center justify-center relative select-none group"
-      onMouseEnter={() => setShowControls(true)}
-      onMouseLeave={() => { setShowControls(false); setShowAudioMenu(false); setShowSubMenu(false); }}
-      onMouseMove={() => setShowControls(true)}
+      className={`w-screen h-screen bg-black overflow-hidden flex items-center justify-center relative select-none group ${cursorHidden ? "cursor-none" : ""}`}
+      onMouseMove={() => revealControls(false)}
       onClick={(e) => {
         if ((e.target as HTMLElement).closest("[data-tv-controls]")) return;
-        setShowControls(false);
-        setShowAudioMenu(false);
-        setShowSubMenu(false);
+        if (showControls || showAudioMenu || showSubMenu) {
+          if (hideControlsTimerRef.current) window.clearTimeout(hideControlsTimerRef.current);
+          setShowControls(false);
+          setShowAudioMenu(false);
+          setShowSubMenu(false);
+        } else {
+          revealControls(false);
+        }
       }}
     >
       {activeEntry?.file_path ? (
@@ -538,7 +558,7 @@ export const TvClient: React.FC = () => {
           {activeEntry && showIntroCard && !showControls && (
             <div className="absolute bottom-10 left-8 z-20 max-w-lg bg-black/80 backdrop-blur-md border border-white/15 rounded-xl px-5 py-4 shadow-2xl pointer-events-none">
               <div className="text-[10px] font-mono font-bold uppercase tracking-widest text-cyan-400 mb-1">
-                NOW PLAYING{activeEntry.year ? ` · ${activeEntry.year}` : ""}{activeEntry.director ? ` · Dir. ${activeEntry.director}` : ""}
+                {t("now_playing", uiLang)}{activeEntry.year ? ` · ${activeEntry.year}` : ""}{activeEntry.director ? ` · ${uiLang === "fr" ? "Réal." : "Dir."} ${activeEntry.director}` : ""}
               </div>
               <div className="text-white font-extrabold text-xl leading-tight mb-1.5 drop-shadow">
                 {activeEntry.item_title}
@@ -551,114 +571,20 @@ export const TvClient: React.FC = () => {
             </div>
           )}
 
-          {/* TV CLIENT CONTROLS OVERLAY (Shown on mouse hover) */}
-          <div data-tv-controls="true" className={`absolute top-4 right-4 flex items-center space-x-3 transition-opacity duration-300 z-30 font-mono ${showControls || showAudioMenu || showSubMenu ? "opacity-100" : "opacity-0 pointer-events-none"}`}>
-            {/* Pause / Resume (local only — does not affect other streams) */}
-            <button
-              onClick={() => {
-                const vid = isWebCompatible ? videoRef.current : tvHlsVideoRef.current;
-                if (!vid) return;
-                if (isPaused) { vid.play().catch(() => {}); setIsPaused(false); }
-                else          { vid.pause(); setIsPaused(true); }
-              }}
-              className="flex items-center space-x-1.5 px-3 py-1.5 bg-black/80 hover:bg-black text-xs text-white border border-gray-700 hover:border-cyan-400 rounded-lg shadow-xl backdrop-blur-md transition-all"
-              title={isPaused ? "Resume" : "Pause (local only)"}
-            >
-              <span className="text-sm">{isPaused ? "▶" : "⏸"}</span>
-              <span className="font-bold">{isPaused ? "RESUME" : "PAUSE"}</span>
-            </button>
-            <div className="relative">
-              <button
-                onClick={() => { setShowAudioMenu(!showAudioMenu); setShowSubMenu(false); }}
-                className="flex items-center space-x-1.5 px-3 py-1.5 bg-black/80 hover:bg-black text-xs text-white border border-gray-700 hover:border-cyan-400 rounded-lg shadow-xl backdrop-blur-md transition-all"
-                title="Audio Language Selection"
-              >
-                <Globe size={14} className="text-cyan-400" />
-                <span className="text-xs font-bold max-w-[120px] truncate">
-                  {availableAudioTracks[selectedAudioTrackIdx]
-                    ? buildAudioLabel(availableAudioTracks[selectedAudioTrackIdx])
-                    : "Audio"}
-                </span>
-                <ChevronDown size={12} />
-              </button>
+          {/* UNIFIED BOTTOM CINEMATIC OVERLAY (matches Web Player: metadata above, frosted control bar below, no remaining-time bar) */}
+          <div
+            data-tv-controls="true"
+            className={`absolute bottom-0 left-0 right-0 z-30 flex flex-col transition-all duration-300 ${
+              showControls || showAudioMenu || showSubMenu
+                ? "opacity-100 translate-y-0 pointer-events-auto"
+                : "opacity-0 translate-y-2 pointer-events-none"
+            }`}
+          >
+            <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent pointer-events-none" />
 
-              {showAudioMenu && (
-                <div className="absolute top-full right-0 mt-1 w-60 bg-gray-950 border border-gray-700 rounded-lg shadow-2xl z-40 py-1 font-sans text-xs">
-                  <div className="px-3 py-1 text-[10px] font-bold text-gray-400 border-b border-gray-800 uppercase">Audio Track</div>
-                  {availableAudioTracks.map((trk, i) => (
-                    <button
-                      key={trk.index}
-                      onClick={() => handleAudioTrackSelect(trk, i)}
-                      className={`w-full text-left px-3 py-2 flex items-center justify-between hover:bg-gray-800 transition-colors ${
-                        selectedAudioTrackIdx === i ? "text-cyan-400 font-bold" : "text-gray-200"
-                      }`}
-                    >
-                      <span className="truncate">{buildAudioLabel(trk)}</span>
-                      {selectedAudioTrackIdx === i && <Check size={14} className="text-cyan-400 shrink-0 ml-1" />}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Subtitles Selector */}
-            <div className="relative">
-              <button
-                onClick={() => { setShowSubMenu(!showSubMenu); setShowAudioMenu(false); }}
-                className="flex items-center space-x-1.5 px-3 py-1.5 bg-black/80 hover:bg-black text-xs text-white border border-gray-700 hover:border-cyan-400 rounded-lg shadow-xl backdrop-blur-md transition-all"
-                title="Subtitle Track Selection"
-              >
-                <Subtitles size={14} className="text-cyan-400" />
-                <span className="text-xs font-bold max-w-[120px] truncate">
-                  {selectedSubtitleId === "off"
-                    ? "Subtitles: Off"
-                    : subtitles.find(s => s.id === selectedSubtitleId)?.label || "Subtitles"}
-                </span>
-                <ChevronDown size={12} />
-              </button>
-
-              {showSubMenu && (
-                <div className="absolute top-full right-0 mt-1 w-52 bg-gray-950 border border-gray-700 rounded-lg shadow-2xl z-40 py-1 font-sans text-xs">
-                  <div className="px-3 py-1 text-[10px] font-bold text-gray-400 border-b border-gray-800 uppercase">Subtitles</div>
-                  <button
-                    onClick={() => { setSelectedSubtitleId("off"); setShowSubMenu(false); }}
-                    className={`w-full text-left px-3 py-2 flex items-center justify-between hover:bg-gray-800 transition-colors ${
-                      selectedSubtitleId === "off" ? "text-cyan-400 font-bold" : "text-gray-200"
-                    }`}
-                  >
-                    <span>Off</span>
-                    {selectedSubtitleId === "off" && <Check size={14} className="text-cyan-400" />}
-                  </button>
-
-                  {subtitles.map((sub) => (
-                    <button
-                      key={sub.id}
-                      onClick={() => { setSelectedSubtitleId(sub.id); setShowSubMenu(false); }}
-                      className={`w-full text-left px-3 py-2 flex items-center justify-between hover:bg-gray-800 transition-colors ${
-                        selectedSubtitleId === sub.id ? "text-cyan-400 font-bold" : "text-gray-200"
-                      }`}
-                    >
-                      <span className="truncate">{sub.label}</span>
-                      {selectedSubtitleId === sub.id && <Check size={14} className="text-cyan-400 shrink-0 ml-1" />}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* CINEMATIC HOVER INFO OVERLAY (bottom-left, shown on mouse hover) */}
-          {activeEntry && (
-            <div
-              className={`absolute bottom-0 left-0 right-0 z-20 pointer-events-none transition-all duration-500 ${
-                showControls ? "opacity-100 translate-y-0" : "opacity-0 translate-y-4"
-              }`}
-            >
-              {/* Gradient fade from black at bottom */}
-              <div className="absolute inset-0 bg-gradient-to-t from-black via-black/70 to-transparent" />
-              <div className="relative z-10 flex items-end gap-5 px-8 pb-8 pt-24">
-                {/* Poster thumbnail with convertFileSrc and fallback */}
-                <div className="w-20 h-28 rounded-lg overflow-hidden shadow-2xl border border-white/10 shrink-0 hidden sm:flex items-center justify-center bg-zinc-950">
+            {activeEntry && (
+              <div className="relative z-10 flex items-end gap-5 px-7 pt-14 pb-3">
+                <div className="w-16 h-24 rounded-lg overflow-hidden shadow-2xl border border-white/15 shrink-0 hidden sm:flex items-center justify-center bg-zinc-950">
                   <img
                     src={activeEntry.poster_path ? getPosterUrl(activeEntry.poster_path) : getFallbackPosterUrl(activeEntry.media_item_id || activeEntry.id)}
                     alt={activeEntry.item_title}
@@ -668,43 +594,181 @@ export const TvClient: React.FC = () => {
                     className="w-full h-full object-cover"
                   />
                 </div>
-                <div className="flex-1 min-w-0 space-y-1.5">
-                  {/* Title + year */}
+                <div className="flex-1 min-w-0 space-y-1">
                   <div className="flex items-baseline gap-3 flex-wrap">
-                    <h2 className="text-white font-extrabold text-2xl leading-tight tracking-tight drop-shadow-lg">
+                    <h2 className="text-white font-extrabold text-xl leading-tight tracking-tight drop-shadow-lg">
                       {activeEntry.item_title}
                     </h2>
                     {activeEntry.year && (
-                      <span className="text-gray-400 text-sm font-mono shrink-0">{activeEntry.year}</span>
+                      <span className="text-gray-400 text-xs font-mono shrink-0">{activeEntry.year}</span>
                     )}
                   </div>
-                  {/* Director */}
                   {activeEntry.director && (
                     <div className="text-cyan-400 text-xs font-semibold tracking-wide">
-                      Dir. {activeEntry.director}
+                      {uiLang === "fr" ? "Réal." : "Dir."} {activeEntry.director}
                     </div>
                   )}
-                  {/* Synopsis */}
                   {activeEntry.synopsis && activeEntry.synopsis !== "Scanned local content" && (
-                    <p className="text-gray-300 text-xs leading-relaxed line-clamp-3 max-w-2xl">
+                    <p className="text-gray-300 text-xs leading-relaxed line-clamp-2 max-w-2xl font-sans">
                       {activeEntry.synopsis}
                     </p>
                   )}
-                  {/* Badges row */}
                   <div className="flex items-center gap-2 pt-0.5 flex-wrap">
                     <span className="text-[9px] font-bold tracking-widest uppercase px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
                       {activeEntry.media_type}
                     </span>
-                    {activeEntry.duration > 0 && (
-                      <span className="text-[9px] font-mono text-gray-500">
-                        {formatDuration(activeEntry.duration)}
-                      </span>
-                    )}
                   </div>
                 </div>
               </div>
+            )}
+
+            {/* DEDICATED FROSTED CONTROL BAR */}
+            <div className="relative z-20 flex items-center gap-2.5 flex-wrap px-7 py-3 bg-[#090b12]/80 backdrop-blur-md border-t border-white/10 font-sans">
+              <button
+                onClick={() => {
+                  const vid = isWebCompatible ? videoRef.current : tvHlsVideoRef.current;
+                  if (!vid) return;
+                  if (isPaused) { vid.play().catch(() => {}); setIsPaused(false); revealControls(false); }
+                  else          { vid.pause(); setIsPaused(true); revealControls(true); }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white/15 hover:bg-white/25 text-xs text-white border border-white/20 rounded-lg font-semibold transition-all"
+              >
+                <span>{isPaused ? "▶" : "⏸"}</span>
+                <span>{isPaused ? t("play", uiLang) : t("pause", uiLang)}</span>
+              </button>
+
+              <div className="inline-flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    const vid = isWebCompatible ? videoRef.current : tvHlsVideoRef.current;
+                    const nextMuted = !isMuted;
+                    setIsMuted(nextMuted);
+                    if (vid) vid.muted = nextMuted;
+                  }}
+                  className="inline-flex items-center px-3 py-2 bg-white/15 hover:bg-white/25 text-xs text-white border border-white/20 rounded-lg font-semibold transition-all"
+                >
+                  {isMuted || volume === 0 ? "🔇" : "🔊"}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={isMuted ? 0 : volume}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    setVolume(v);
+                    setIsMuted(v === 0);
+                    const vid = isWebCompatible ? videoRef.current : tvHlsVideoRef.current;
+                    if (vid) { vid.volume = v; vid.muted = v === 0; }
+                  }}
+                  className="w-24 accent-cyan-400 cursor-pointer"
+                />
+              </div>
+
+              <div className="flex-1 min-w-[8px]" />
+
+              {/* Audio Language Upward Popup */}
+              <div className="relative">
+                <button
+                  onClick={() => { setShowAudioMenu(!showAudioMenu); setShowSubMenu(false); revealControls(true); }}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs border rounded-lg font-semibold transition-all ${
+                    showAudioMenu
+                      ? "bg-cyan-500/25 border-cyan-400/70 text-cyan-200"
+                      : "bg-white/15 hover:bg-white/25 text-white border-white/20"
+                  }`}
+                >
+                  <Globe size={13} className="text-cyan-400" />
+                  <span className="max-w-[130px] truncate">
+                    {availableAudioTracks[selectedAudioTrackIdx]
+                      ? buildAudioLabel(availableAudioTracks[selectedAudioTrackIdx])
+                      : t("audio", uiLang)}
+                  </span>
+                  <ChevronDown size={12} />
+                </button>
+
+                {showAudioMenu && (
+                  <div className="absolute bottom-full right-0 mb-2 w-60 bg-[#0f121c]/95 backdrop-blur-xl border border-white/20 rounded-xl shadow-2xl z-40 p-1.5 text-xs">
+                    <div className="px-2.5 py-1.5 text-[10px] font-bold text-cyan-400 border-b border-white/10 uppercase tracking-wider mb-1">
+                      {t("audio", uiLang)}
+                    </div>
+                    {availableAudioTracks.map((trk, i) => (
+                      <button
+                        key={trk.index}
+                        onClick={() => handleAudioTrackSelect(trk, i)}
+                        className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between hover:bg-white/10 transition-colors ${
+                          selectedAudioTrackIdx === i ? "bg-cyan-500/20 text-cyan-300 font-bold" : "text-gray-200"
+                        }`}
+                      >
+                        <span className="truncate">{buildAudioLabel(trk)}</span>
+                        {selectedAudioTrackIdx === i && <Check size={14} className="text-cyan-400 shrink-0 ml-1" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Subtitles Upward Popup */}
+              <div className="relative">
+                <button
+                  onClick={() => { setShowSubMenu(!showSubMenu); setShowAudioMenu(false); revealControls(true); }}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs border rounded-lg font-semibold transition-all ${
+                    selectedSubtitleId !== "off" || showSubMenu
+                      ? "bg-cyan-500/25 border-cyan-400/70 text-cyan-200"
+                      : "bg-white/15 hover:bg-white/25 text-white border-white/20"
+                  }`}
+                >
+                  <Subtitles size={13} className="text-cyan-400" />
+                  <span className="max-w-[130px] truncate">
+                    {selectedSubtitleId === "off"
+                      ? t("subtitles", uiLang)
+                      : subtitles.find(s => s.id === selectedSubtitleId)?.label || t("subtitles", uiLang)}
+                  </span>
+                  <ChevronDown size={12} />
+                </button>
+
+                {showSubMenu && (
+                  <div className="absolute bottom-full right-0 mb-2 w-56 bg-[#0f121c]/95 backdrop-blur-xl border border-white/20 rounded-xl shadow-2xl z-40 p-1.5 text-xs">
+                    <div className="px-2.5 py-1.5 text-[10px] font-bold text-cyan-400 border-b border-white/10 uppercase tracking-wider mb-1">
+                      {t("subtitles", uiLang)}
+                    </div>
+                    <button
+                      onClick={() => { setSelectedSubtitleId("off"); setShowSubMenu(false); revealControls(false); }}
+                      className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between hover:bg-white/10 transition-colors ${
+                        selectedSubtitleId === "off" ? "bg-cyan-500/20 text-cyan-300 font-bold" : "text-gray-200"
+                      }`}
+                    >
+                      <span>{t("subtitles_off", uiLang)}</span>
+                      {selectedSubtitleId === "off" && <Check size={14} className="text-cyan-400" />}
+                    </button>
+                    {subtitles.map((sub) => (
+                      <button
+                        key={sub.id}
+                        onClick={() => { setSelectedSubtitleId(sub.id); setShowSubMenu(false); revealControls(false); }}
+                        className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between hover:bg-white/10 transition-colors ${
+                          selectedSubtitleId === sub.id ? "bg-cyan-500/20 text-cyan-300 font-bold" : "text-gray-200"
+                        }`}
+                      >
+                        <span className="truncate">{sub.label}</span>
+                        {selectedSubtitleId === sub.id && <Check size={14} className="text-cyan-400 shrink-0 ml-1" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <button
+                onClick={() => {
+                  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+                  else document.exitFullscreen?.().catch(() => {});
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white/15 hover:bg-white/25 text-xs text-white border border-white/20 rounded-lg font-semibold transition-all"
+              >
+                <span>⛶</span>
+                <span>{t("fullscreen", uiLang)}</span>
+              </button>
             </div>
-          )}
+          </div>
 
         </div>
       ) : hlsSrc ? (

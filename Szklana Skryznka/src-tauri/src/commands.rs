@@ -55,11 +55,24 @@ impl Default for SubtitleStylePayload {
 static SUBTITLE_STYLE_GLOBAL: std::sync::OnceLock<std::sync::Mutex<SubtitleStylePayload>> =
     std::sync::OnceLock::new();
 
+static APP_LANGUAGE_GLOBAL: std::sync::OnceLock<std::sync::Mutex<String>> =
+    std::sync::OnceLock::new();
+
 fn subtitle_style_global() -> &'static std::sync::Mutex<SubtitleStylePayload> {
     SUBTITLE_STYLE_GLOBAL.get_or_init(|| std::sync::Mutex::new(SubtitleStylePayload::default()))
 }
 
+fn app_language_global() -> &'static std::sync::Mutex<String> {
+    APP_LANGUAGE_GLOBAL.get_or_init(|| std::sync::Mutex::new("en".to_string()))
+}
+
 fn update_subtitle_style_cache(key: &str, value: &str) {
+    if key == "app_language" {
+        if let Ok(mut l) = app_language_global().lock() {
+            *l = if value.trim().eq_ignore_ascii_case("fr") { "fr".to_string() } else { "en".to_string() };
+        }
+        return;
+    }
     if let Ok(mut s) = subtitle_style_global().lock() {
         match key {
             "sub_font_size" => s.size = value.to_string(),
@@ -88,6 +101,7 @@ pub struct NowPlayingInfo {
     pub active_audio_track: usize,
     pub subtitles:          Vec<NowPlayingSubtitle>,
     pub sub_style:          SubtitleStylePayload,
+    pub app_lang:           String,
     #[serde(skip)]
     pub file_path:          String,
     #[serde(skip)]
@@ -130,11 +144,13 @@ pub fn set_now_playing(info: Option<NowPlayingInfo>) {
 
 pub fn get_now_playing_json() -> String {
     let style = subtitle_style_global().lock().map(|g| g.clone()).unwrap_or_default();
+    let app_lang = app_language_global().lock().map(|g| g.clone()).unwrap_or_else(|_| "en".to_string());
     let guard = now_playing_global().lock().ok();
     match guard.as_deref() {
         Some(Some(info)) => {
             let mut copy = info.clone();
             copy.sub_style = style;
+            copy.app_lang = app_lang;
             serde_json::to_string(&copy).unwrap_or_else(|_| "{}".into())
         }
         _ => serde_json::json!({
@@ -142,7 +158,7 @@ pub fn get_now_playing_json() -> String {
             "director": null, "synopsis": null, "poster_url": null, "duration": 0,
             "position": 0, "next_title": null, "next_year": null, "started_at": 0,
             "audio_tracks": [], "active_audio_track": 0, "subtitles": [],
-            "sub_style": style
+            "sub_style": style, "app_lang": app_lang
         }).to_string(),
     }
 }
@@ -2839,9 +2855,9 @@ pub async fn start_transcode(
                         *guard = sub_map;
                     }
 
-                    // Load persisted subtitle style from SQLite so /player matches Settings immediately
+                    // Load persisted subtitle style & UI language from SQLite so /player matches Settings immediately
                     if let Ok(sub_rows) = sqlx::query(
-                        "SELECT key, value FROM settings WHERE key IN ('sub_font_size','sub_position','sub_color','sub_bg_enabled')"
+                        "SELECT key, value FROM settings WHERE key IN ('sub_font_size','sub_position','sub_color','sub_bg_enabled','app_language')"
                     )
                     .fetch_all(&*pool)
                     .await {
@@ -2852,6 +2868,7 @@ pub async fn start_transcode(
                         }
                     }
                     let current_sub_style = subtitle_style_global().lock().map(|g| g.clone()).unwrap_or_default();
+                    let current_app_lang = app_language_global().lock().map(|g| g.clone()).unwrap_or_else(|_| "en".to_string());
 
                     Some(NowPlayingInfo {
                         title:      active.item_title.clone(),
@@ -2872,6 +2889,7 @@ pub async fn start_transcode(
                         active_audio_track: active_audio_idx,
                         subtitles: sub_list,
                         sub_style: current_sub_style,
+                        app_lang: current_app_lang,
                         file_path: file_path.clone(),
                         channel_id: active_ch.clone(),
                     })
@@ -3301,9 +3319,6 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
              padding: 2px 7px; border-radius: 4px; }
     .badge-type { background: rgba(6,182,212,.15); color: #67e8f9; border: 1px solid rgba(6,182,212,.35); }
     .badge-year { color: #9ca3af; font-family: monospace; font-size: 10px; }
-    /* Progress bar */
-    #ov-progress { width: 100%; height: 4px; background: rgba(255,255,255,.18); border-radius: 2px; overflow: hidden; }
-    #ov-progress-bar { height: 100%; background: var(--accent); width: 0%; transition: width 1s linear; }
 
     /* DEDICATED CONTROL BAR (sits cleanly below metadata — always visible & easy to click) */
     #controls {
@@ -3359,17 +3374,30 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
     }
     .menu-empty { font-size: 11px; color: #9ca3af; padding: 6px 10px; }
 
-    /* AUTOPLAY UNMUTE BANNER (shown only when browser blocks unmuted autoplay) */
+    /* CENTERED CLASSY AUTOPLAY UNMUTE CARD (shown only when browser blocks unmuted autoplay) */
     #unmute-banner {
-      position: absolute; top: 20px; left: 50%; transform: translateX(-50%);
-      z-index: 25; display: none; align-items: center; gap: 10px;
-      background: rgba(6, 182, 212, 0.92); color: #041016;
-      border: 1px solid rgba(255,255,255,.45); border-radius: 999px;
-      padding: 10px 22px; font-size: 13px; font-weight: 800; letter-spacing: .02em;
-      cursor: pointer; box-shadow: 0 10px 30px rgba(0,0,0,.6);
-      animation: pulse 1.8s ease-in-out infinite;
+      position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      z-index: 25; display: none; flex-direction: column; align-items: center; gap: 6px;
+      background: rgba(10, 13, 20, 0.78); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+      color: #f8fafc; border: 1px solid rgba(255,255,255,.22); border-radius: 18px;
+      padding: 20px 34px; cursor: pointer; text-align: center;
+      box-shadow: 0 24px 60px rgba(0,0,0,.72), inset 0 1px 0 rgba(255,255,255,.12);
+      transition: transform .22s ease, background .22s ease, border-color .22s ease;
+    }
+    #unmute-banner:hover {
+      transform: translate(-50%, -50%) scale(1.03);
+      background: rgba(15, 20, 32, 0.88);
+      border-color: rgba(255,255,255,.4);
     }
     #unmute-banner.show { display: inline-flex; }
+    .unmute-icon {
+      width: 40px; height: 40px; border-radius: 999px;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.16);
+      font-size: 18px; margin-bottom: 2px;
+    }
+    #unmute-title { font-size: 14px; font-weight: 700; letter-spacing: .02em; color: #f8fafc; }
+    #unmute-sub   { font-size: 11px; font-weight: 400; letter-spacing: .03em; color: rgba(226,232,240,.68); }
 
     /* FIRST 2 MINUTES MOVIE INTRO CARD (Title + Description) */
     #intro-card {
@@ -3442,7 +3470,11 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
 
     <video id="player" autoplay playsinline crossorigin="anonymous"></video>
 
-    <button id="unmute-banner" onclick="unmuteNow()">🔇 Click anywhere to enable sound</button>
+    <button id="unmute-banner" onclick="unmuteNow()">
+      <span class="unmute-icon">🔇</span>
+      <span id="unmute-title">Click anywhere to enable sound</span>
+      <span id="unmute-sub">Tap or press any key to unmute</span>
+    </button>
 
     <div id="intro-card">
       <div id="intro-kicker">NOW PLAYING</div>
@@ -3459,7 +3491,6 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
           <div id="ov-dir"></div>
           <div id="ov-synopsis"></div>
           <div id="ov-badges"></div>
-          <div id="ov-progress"><div id="ov-progress-bar"></div></div>
         </div>
       </div>
 
@@ -3974,12 +4005,19 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
         ? 'Up next: <span>' + escapeHtml(d.next_title) + (d.next_year ? ' (' + escapeHtml(d.next_year) + ')' : '') + '</span>'
         : '';
 
-      // Language, Subtitle menus, Subtitle Style & Intro Card content
+      // Language, Subtitle menus, Subtitle Style, UI Locale & Intro Card content
+      const isFr = d.app_lang === 'fr';
+      document.getElementById('unmute-title').textContent = isFr ? "Cliquez n'importe où pour activer le son" : 'Click anywhere to enable sound';
+      document.getElementById('unmute-sub').textContent   = isFr ? "Touchez l'écran ou appuyez sur une touche" : 'Tap or press any key to unmute';
+      document.getElementById('btn-sync').textContent     = isFr ? '↻ Direct' : '↻ Live';
+      document.getElementById('btn-fs').textContent       = isFr ? '⛶ Plein écran' : '⛶ Fullscreen';
+      document.getElementById('btn-play').textContent     = video.paused ? (isFr ? '▶ Lecture' : '▶ Play') : '⏸ Pause';
+
       renderAudioMenu(d);
       renderSubtitleMenu(d);
       if (d.sub_style) applySubtitleStyle(d.sub_style);
 
-      const kicker = ['NOW PLAYING', d.year ? String(d.year) : '', d.director ? ('Dir. ' + d.director) : ''].filter(Boolean).join(' · ');
+      const kicker = [isFr ? 'EN COURS' : 'NOW PLAYING', d.year ? String(d.year) : '', d.director ? ((isFr ? 'Réal. ' : 'Dir. ') + d.director) : ''].filter(Boolean).join(' · ');
       document.getElementById('intro-kicker').textContent = kicker;
       document.getElementById('intro-title').textContent = d.title || '';
       const introDesc = (d.synopsis && d.synopsis !== 'Scanned local content') ? d.synopsis : '';
@@ -3992,16 +4030,13 @@ pub fn start_hls_server(hls_dir: std::path::PathBuf) {
   // Show controls initially so buttons are immediately visible
   showControls(false);
 
-  // Update progress bar & 2-minute movie intro card every second
+  // Update 2-minute movie intro card every second (no remaining-time bar)
   function updateProgress() {
     if (!nowPlaying || !nowPlaying.duration || nowPlaying.duration <= 0) {
       document.getElementById('intro-card').classList.remove('show');
       return;
     }
     const elapsed = (Date.now() / 1000) - nowPlaying.started_at + nowPlaying.position;
-    const pct = Math.min(100, Math.max(0, (elapsed / nowPlaying.duration) * 100));
-    document.getElementById('ov-progress-bar').style.width = pct.toFixed(2) + '%';
-
     const introEl = document.getElementById('intro-card');
     if (nowPlaying.title && elapsed >= 0 && elapsed < 120) {
       introEl.classList.add('show');

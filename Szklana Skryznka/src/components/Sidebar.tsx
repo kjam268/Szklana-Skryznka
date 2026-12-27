@@ -6,6 +6,7 @@ import {
   ChevronLeft, Settings, Bookmark
 } from "lucide-react";
 import { SEASONAL_THEMES, getSeasonalIconUrl, type SeasonalTheme } from "../themes/seasonalThemes";
+import { useAppLanguage, t } from "../utils/i18n";
 
 interface SidebarProps {
   activeTab: string;
@@ -13,6 +14,7 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => {
+  const uiLang = useAppLanguage();
   const [isCollapsed, setIsCollapsed] = useState(true);
   const [tmdbStatus, setTmdbStatus] = useState<"checking" | "connected" | "disconnected" | "none">("checking");
   const [omdbStatus, setOmdbStatus] = useState<"checking" | "connected" | "disconnected" | "none">("checking");
@@ -99,14 +101,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
   }, [activeTab]);
 
   const menuItems = [
-    { id: "onair", label: "Szklana Skryznka", icon: Tv, highlight: true },
-    { id: "library", label: "The Library", icon: Film },
-    { id: "grid", label: "The Grid", icon: CalendarDays },
-    { id: "database", label: "Database Viewer", icon: Database },
-    { id: "health", label: "Statistics", icon: BarChart3 },
-    { id: "suggestions", label: "Smart Suggestions", icon: Lightbulb },
-    { id: "watchlist", label: "Watchlist", icon: Bookmark },
-    { id: "settings", label: "Settings", icon: Settings },
+    { id: "onair", label: t("nav_onair", uiLang), icon: Tv, highlight: true },
+    { id: "library", label: t("nav_library", uiLang), icon: Film },
+    { id: "grid", label: t("nav_grid", uiLang), icon: CalendarDays },
+    { id: "database", label: t("nav_database", uiLang), icon: Database },
+    { id: "health", label: t("nav_health", uiLang), icon: BarChart3 },
+    { id: "suggestions", label: t("nav_suggestions", uiLang), icon: Lightbulb },
+    { id: "watchlist", label: t("nav_watchlist", uiLang), icon: Bookmark },
+    { id: "settings", label: t("nav_settings", uiLang), icon: Settings },
   ];
 
   const isAllConnected = tmdbStatus === "connected" && omdbStatus === "connected";
