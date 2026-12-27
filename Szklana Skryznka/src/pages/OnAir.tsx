@@ -3,12 +3,13 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useChannelStore, ScheduleEntryDetails, SubtitleRecordInfo, AudioStreamInfo } from "../store";
 import { 
-  Clock, Eye, AlertTriangle, StopCircle, RefreshCw, Globe, Subtitles, 
+  Eye, AlertTriangle, StopCircle, RefreshCw, Globe, Subtitles, 
   ChevronDown, Check, Tv, Calendar, Play, Volume2, VolumeX, Maximize2, Sparkles,
   Radio, Plus, Trash2, Copy, ExternalLink
 } from "lucide-react";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useKeyBindings } from "../utils/keybindings";
+import { BroadcastClock } from "../components/BroadcastClock";
 import {
   DEFAULT_SUBTITLE_STYLE,
   loadSubtitleStyle,
@@ -110,7 +111,6 @@ export const OnAir: React.FC = () => {
   const [inspectorSubtitles, setInspectorSubtitles] = useState<SubtitleRecordInfo[]>([]);
   const [inspectorAudioTracks, setInspectorAudioTracks] = useState<AudioStreamInfo[]>([]);
 
-  const [timeStr, setTimeStr] = useState(new Date().toLocaleTimeString("en-US", { hour12: false }));
   const [localProgress, setLocalProgress] = useState(0);
   const localProgressRef = useRef<number>(0);
   const hlsRetryCountRef = useRef<number>(0);
@@ -557,8 +557,6 @@ export const OnAir: React.FC = () => {
     fetchPlayoutState(channelId, new Date().toISOString());
 
     const fastInterval = setInterval(() => {
-      setTimeStr(new Date().toLocaleTimeString("en-US", { hour12: false }));
-      
       if (playoutState?.active_entry) {
         const startMs = new Date(playoutState.active_entry.start_time).getTime();
         const nowMs = new Date().getTime();
@@ -844,11 +842,8 @@ export const OnAir: React.FC = () => {
 
           <div className="h-4 w-px bg-gray-800" />
 
-          {/* Master Clock */}
-          <div className="flex items-center space-x-2 bg-gray-900/90 border border-gray-800 px-3 py-1 rounded shadow-inner">
-            <Clock size={14} className="text-accent" />
-            <span className="text-xs text-accent font-bold tracking-wider">{timeStr}</span>
-          </div>
+          {/* Master Clock (isolated component to avoid 1 Hz parent re-renders) */}
+          <BroadcastClock />
         </div>
       </header>
 

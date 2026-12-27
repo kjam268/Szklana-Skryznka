@@ -145,36 +145,7 @@ pub async fn generate_auto_schedule(
         return Ok(0);
     }
 
-    // Ensure we have a schedule active for this range.
-    // If not, create one.
-    let mut schedule_id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM schedules WHERE channel_id = $1 AND start_time <= $2 AND end_time >= $3 LIMIT 1"
-    )
-    .bind(channel_id)
-    .bind(start_time)
-    .bind(end_time)
-    .fetch_optional(pool)
-    .await?;
-
-    if schedule_id.is_none() {
-        let new_id = format!("sched_{}", uuid::Uuid::new_v4());
-        sqlx::query(
-            "INSERT INTO schedules (id, channel_id, name, start_time, end_time) VALUES ($1, $2, $3, $4, $5)"
-        )
-        .bind(&new_id)
-        .bind(channel_id)
-        .bind(format!("Auto Schedule - {}", profile.name))
-        .bind(start_time)
-        .bind(end_time)
-        .execute(pool)
-        .await?;
-        schedule_id = Some(new_id);
-    }
-
-    let schedule_id_val = schedule_id.unwrap();
-    let mut added_entries = 0;
-
-    // Load candidate library items
+    // Load candidate library items before opening write transaction
     let library_items: Vec<MediaItem> = sqlx::query_as::<_, MediaItem>(
         "SELECT * FROM media_items"
     )
@@ -188,8 +159,47 @@ pub async fn generate_auto_schedule(
         return Err("No media items with valid runtime available in library for scheduling".into());
     }
 
+    // Precompute horror classification once per item instead of lowercasing synopses in the O(slots * items) loop
+    let horror_ids: std::collections::HashSet<&str> = library_items
+        .iter()
+        .filter(|i| is_horror_item(i))
+        .map(|i| i.id.as_str())
+        .collect();
+
     // Preload real airing history in-memory (avoids N+1 queries and avoids polluting playback_history with unaired slots)
     let mut last_airings = load_channel_airing_history(pool, channel_id, start_time).await;
+
+    // Wrap schedule creation + all schedule_entries inserts in a single atomic SQLite transaction
+    let mut tx = pool.begin().await?;
+
+    // Ensure we have a schedule active for this range.
+    // If not, create one.
+    let mut schedule_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM schedules WHERE channel_id = $1 AND start_time <= $2 AND end_time >= $3 LIMIT 1"
+    )
+    .bind(channel_id)
+    .bind(start_time)
+    .bind(end_time)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if schedule_id.is_none() {
+        let new_id = format!("sched_{}", uuid::Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO schedules (id, channel_id, name, start_time, end_time) VALUES ($1, $2, $3, $4, $5)"
+        )
+        .bind(&new_id)
+        .bind(channel_id)
+        .bind(format!("Auto Schedule - {}", profile.name))
+        .bind(start_time)
+        .bind(end_time)
+        .execute(&mut *tx)
+        .await?;
+        schedule_id = Some(new_id);
+    }
+
+    let schedule_id_val = schedule_id.unwrap();
+    let mut added_entries = 0;
 
     // Keep track of the last station ID time to insert station IDs every 30 mins
     let mut last_station_id_time = start_time - Duration::minutes(30);
@@ -220,7 +230,7 @@ pub async fn generate_auto_schedule(
                         .bind(entry_end)
                         .bind(0)
                         .bind("Station Identity Rule (Runs every 30 minutes)")
-                        .execute(pool)
+                        .execute(&mut *tx)
                         .await?;
 
                         last_station_id_time = t;
@@ -265,7 +275,7 @@ pub async fn generate_auto_schedule(
                     && profile.forbid_horror_before_hour > 6
                     && local_hour >= 6
                     && local_hour < profile.forbid_horror_before_hour
-                    && is_horror_item(item)
+                    && horror_ids.contains(item.id.as_str())
                 {
                     continue; // Daytime horror restriction
                 }
@@ -339,7 +349,7 @@ pub async fn generate_auto_schedule(
                             .bind(bumper_end)
                             .bind(0)
                             .bind("Bumper Identity Rule (Pre-film bumper)")
-                            .execute(pool)
+                            .execute(&mut *tx)
                             .await?;
 
                             t = bumper_end;
@@ -367,7 +377,7 @@ pub async fn generate_auto_schedule(
                 .bind(entry_end)
                 .bind(0)
                 .bind(&choice_explanation)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
 
                 // Track in-memory for rotation calculations during this run without polluting real playback_history
@@ -382,6 +392,8 @@ pub async fn generate_auto_schedule(
             }
         }
     }
+
+    tx.commit().await?;
 
     Ok(added_entries)
 }

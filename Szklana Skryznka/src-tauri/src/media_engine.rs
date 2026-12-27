@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use serde_json::Value;
 use crate::models::{
     AudioStreamInfo, ContainerInfo, MediaFileMetadata, QualityIssue, Recommendation,
@@ -774,13 +775,21 @@ async fn probe_universal_via_ffmpeg(file_path: &str) -> Result<UniversalMediaInf
     let mut subtitle_streams: Vec<SubtitleStreamInfo> = Vec::new();
     let mut sub_idx: usize = 0;
 
-    let dur_re = regex::Regex::new(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)").ok();
-    let br_re = regex::Regex::new(r"bitrate:\s*(\d+)\s*kb/s").ok();
-    let stream_re = regex::Regex::new(
-        r"Stream #0:(\d+)(?:\(([^)]+)\))?(?:\[[^\]]+\])?:\s*(Video|Audio|Subtitle):\s*([a-zA-Z0-9_]+)(.*)"
-    ).ok();
-    let dim_re = regex::Regex::new(r"\b(\d{3,4})x(\d{3,4})\b").ok();
-    let hz_re = regex::Regex::new(r"(\d+)\s*Hz").ok();
+    static DUR_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    static BR_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    static STREAM_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    static DIM_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    static HZ_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+
+    let dur_re = DUR_RE.get_or_init(|| regex::Regex::new(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)").ok());
+    let br_re = BR_RE.get_or_init(|| regex::Regex::new(r"bitrate:\s*(\d+)\s*kb/s").ok());
+    let stream_re = STREAM_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"Stream #0:(\d+)(?:\(([^)]+)\))?(?:\[[^\]]+\])?:\s*(Video|Audio|Subtitle):\s*([a-zA-Z0-9_]+)(.*)"
+        ).ok()
+    });
+    let dim_re = DIM_RE.get_or_init(|| regex::Regex::new(r"\b(\d{3,4})x(\d{3,4})\b").ok());
+    let hz_re = HZ_RE.get_or_init(|| regex::Regex::new(r"(\d+)\s*Hz").ok());
 
     let mut last_stream_kind: Option<&str> = None;
 

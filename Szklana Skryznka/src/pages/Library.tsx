@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo, useCallback } from "react";
+import React, { useEffect, useState, useMemo, useCallback, useDeferredValue } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useLibraryStore, MediaItemDetails, MediaFile, useNotificationStore, useAnalysisStore } from "../store";
@@ -639,96 +639,221 @@ export const Library: React.FC = () => {
     return 1;
   };
 
-  // Filter items based on search query, tab filter, AND advanced filter panel
-  const filteredItems = items.filter((details) => {
-    const titleMatch = details.item.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                       (details.item.original_title && details.item.original_title.toLowerCase().includes(searchQuery.toLowerCase()));
+  // Defer search input so typing stays responsive even across 15,000+ items
+  const deferredSearchQuery = useDeferredValue(searchQuery);
 
-    let tagMatch = false;
-    if (selectedTab === "All") {
-      tagMatch = true;
-    } else if (selectedTab === "Not Found") {
-      const poster = details.item.poster_path;
-      const hasPoster = Boolean(poster && poster.trim().length > 0);
-      tagMatch = !hasPoster;
-    } else {
-      tagMatch = details.tags.includes(selectedTab);
-    }
+  // Filter items based on search query, tab filter, AND advanced filter panel (memoized)
+  const filteredItems = useMemo(() => {
+    const q = deferredSearchQuery.toLowerCase();
+    return items.filter((details) => {
+      const titleMatch =
+        !q ||
+        details.item.title.toLowerCase().includes(q) ||
+        Boolean(details.item.original_title && details.item.original_title.toLowerCase().includes(q));
 
-    // Advanced filters
-    if (filterGenres.size > 0) {
-      const itemGenres = new Set(details.genres || []);
-      const hasMatch = [...filterGenres].some(g => itemGenres.has(g));
-      if (!hasMatch) return false;
-    }
-    if ((filterMinYear > libMinYear || filterMaxYear < libMaxYear) && filterMinYear > 0 && filterMaxYear > 0) {
-      const y = details.item.year || 0;
-      if (y < filterMinYear || y > filterMaxYear) return false;
-    }
-    if (filterResolutions.size > 0) {
-      const res = details.files?.[0]?.resolution || "";
-      const normalized = res.includes("2160") || res.includes("4K") ? "4K"
-        : res.includes("1080") ? "1080p"
-        : res.includes("720") ? "720p" : "SD";
-      if (!filterResolutions.has(normalized)) return false;
-    }
-    if (filterCodecs.size > 0) {
-      const codec = (details.files?.[0]?.video_codec || "").toLowerCase();
-      const normalized = codec.includes("hevc") || codec.includes("h265") ? "H.265"
-        : codec.includes("avc") || codec.includes("h264") ? "H.264"
-        : codec.includes("av1") ? "AV1"
-        : codec.includes("vp9") ? "VP9" : "Other";
-      if (!filterCodecs.has(normalized)) return false;
-    }
-    if (filterMinQuality > 0) {
-      const q = details.files?.[0]?.quality_score || 0;
-      if (q < filterMinQuality) return false;
-    }
-    if (filterHasSubs && !(details.subtitles && details.subtitles.length > 0)) return false;
-    if (filterHasPoster) {
-      const poster = details.item.poster_path;
-      const hasPoster = Boolean(poster && poster.trim().length > 0);
-      if (!hasPoster) return false;
-    }
+      if (!titleMatch) return false;
 
-    return titleMatch && tagMatch;
-  });
+      let tagMatch = false;
+      if (selectedTab === "All") {
+        tagMatch = true;
+      } else if (selectedTab === "Not Found") {
+        const poster = details.item.poster_path;
+        const hasPoster = Boolean(poster && poster.trim().length > 0);
+        tagMatch = !hasPoster;
+      } else {
+        tagMatch = details.tags.includes(selectedTab);
+      }
+      if (!tagMatch) return false;
 
-  const sortedFilteredItems = [...filteredItems].sort((a, b) => {
+      // Advanced filters
+      if (filterGenres.size > 0) {
+        const itemGenres = new Set(details.genres || []);
+        const hasMatch = [...filterGenres].some(g => itemGenres.has(g));
+        if (!hasMatch) return false;
+      }
+      if ((filterMinYear > libMinYear || filterMaxYear < libMaxYear) && filterMinYear > 0 && filterMaxYear > 0) {
+        const y = details.item.year || 0;
+        if (y < filterMinYear || y > filterMaxYear) return false;
+      }
+      if (filterResolutions.size > 0) {
+        const res = details.files?.[0]?.resolution || "";
+        const normalized = res.includes("2160") || res.includes("4K") ? "4K"
+          : res.includes("1080") ? "1080p"
+          : res.includes("720") ? "720p" : "SD";
+        if (!filterResolutions.has(normalized)) return false;
+      }
+      if (filterCodecs.size > 0) {
+        const codec = (details.files?.[0]?.video_codec || "").toLowerCase();
+        const normalized = codec.includes("hevc") || codec.includes("h265") ? "H.265"
+          : codec.includes("avc") || codec.includes("h264") ? "H.264"
+          : codec.includes("av1") ? "AV1"
+          : codec.includes("vp9") ? "VP9" : "Other";
+        if (!filterCodecs.has(normalized)) return false;
+      }
+      if (filterMinQuality > 0) {
+        const qScore = details.files?.[0]?.quality_score || 0;
+        if (qScore < filterMinQuality) return false;
+      }
+      if (filterHasSubs && !(details.subtitles && details.subtitles.length > 0)) return false;
+      if (filterHasPoster) {
+        const poster = details.item.poster_path;
+        const hasPoster = Boolean(poster && poster.trim().length > 0);
+        if (!hasPoster) return false;
+      }
+
+      return true;
+    });
+  }, [
+    items,
+    deferredSearchQuery,
+    selectedTab,
+    filterGenres,
+    filterMinYear,
+    filterMaxYear,
+    libMinYear,
+    libMaxYear,
+    filterResolutions,
+    filterCodecs,
+    filterMinQuality,
+    filterHasSubs,
+    filterHasPoster,
+  ]);
+
+  const sortedFilteredItems = useMemo(() => {
     const numOrder = sortDirection === "desc" ? 1 : -1;
     const alphaOrder = sortDirection === "asc" ? 1 : -1;
 
-    if (sortBy === "alphabetical") {
-      return a.item.title.localeCompare(b.item.title) * alphaOrder;
-    }
-    if (sortBy === "quality_score") {
-      const qA = a.files?.[0]?.quality_score ?? 0;
-      const qB = b.files?.[0]?.quality_score ?? 0;
-      return (qB - qA) * numOrder;
-    }
-    if (sortBy === "imdb_score") {
-      const imdbA = parseFloat(a.item.imdb_score || "0");
-      const imdbB = parseFloat(b.item.imdb_score || "0");
-      return (imdbB - imdbA) * numOrder;
-    }
-    if (sortBy === "rotten_tomatoes") {
-      const rtA = parseInt(a.item.rt_score?.replace("%", "") || "0");
-      const rtB = parseInt(b.item.rt_score?.replace("%", "") || "0");
-      return (rtB - rtA) * numOrder;
-    }
-    if (sortBy === "duration") {
-      const durA = a.item.runtime ?? 0;
-      const durB = b.item.runtime ?? 0;
-      return (durB - durA) * numOrder;
-    }
-    if (sortBy === "release_date") {
-      const yA = a.item.year ?? 0;
-      const yB = b.item.year ?? 0;
-      if (yA !== yB) return (yB - yA) * numOrder;
-      return a.item.title.localeCompare(b.item.title) * alphaOrder;
-    }
-    return 0;
-  });
+    return [...filteredItems].sort((a, b) => {
+      if (sortBy === "alphabetical") {
+        return a.item.title.localeCompare(b.item.title) * alphaOrder;
+      }
+      if (sortBy === "quality_score") {
+        const qA = a.files?.[0]?.quality_score ?? 0;
+        const qB = b.files?.[0]?.quality_score ?? 0;
+        return (qB - qA) * numOrder;
+      }
+      if (sortBy === "imdb_score") {
+        const imdbA = parseFloat(a.item.imdb_score || "0");
+        const imdbB = parseFloat(b.item.imdb_score || "0");
+        return (imdbB - imdbA) * numOrder;
+      }
+      if (sortBy === "rotten_tomatoes") {
+        const rtA = parseInt(a.item.rt_score?.replace("%", "") || "0");
+        const rtB = parseInt(b.item.rt_score?.replace("%", "") || "0");
+        return (rtB - rtA) * numOrder;
+      }
+      if (sortBy === "duration") {
+        const durA = a.item.runtime ?? 0;
+        const durB = b.item.runtime ?? 0;
+        return (durB - durA) * numOrder;
+      }
+      if (sortBy === "release_date") {
+        const yA = a.item.year ?? 0;
+        const yB = b.item.year ?? 0;
+        if (yA !== yB) return (yB - yA) * numOrder;
+        return a.item.title.localeCompare(b.item.title) * alphaOrder;
+      }
+      return 0;
+    });
+  }, [filteredItems, sortBy, sortDirection]);
+
+  // Single-pass grouped & sorted render list for flat/All tabs (avoids re-sorting in JSX)
+  const sortedRenderList = useMemo(() => {
+    const renderList: (MediaItemDetails | { isShowFolder: true; showName: string; episodes: MediaItemDetails[] })[] = [];
+    const groupedEpisodes: { [showName: string]: MediaItemDetails[] } = {};
+
+    filteredItems.forEach((details) => {
+      if (details.item.media_type === "Episode") {
+        const showName = getShowName(details.item.title);
+        if (!groupedEpisodes[showName]) {
+          groupedEpisodes[showName] = [];
+        }
+        groupedEpisodes[showName].push(details);
+      } else {
+        renderList.push(details);
+      }
+    });
+
+    Object.keys(groupedEpisodes).forEach((showName) => {
+      renderList.push({
+        isShowFolder: true,
+        showName,
+        episodes: groupedEpisodes[showName],
+      });
+    });
+
+    const numOrder = sortDirection === "desc" ? 1 : -1;
+    const alphaOrder = sortDirection === "asc" ? 1 : -1;
+
+    const getQuality = (x: MediaItemDetails | { isShowFolder: true; showName: string; episodes: MediaItemDetails[] }) => {
+      if ("isShowFolder" in x) {
+        const scores = x.episodes.map((e) => e.files?.[0]?.quality_score).filter((s): s is number => s !== undefined && s !== null);
+        return scores.length === 0 ? 0 : scores.reduce((sum, s) => sum + s, 0) / scores.length;
+      }
+      return x.files?.[0]?.quality_score ?? 0;
+    };
+
+    const getRT = (x: MediaItemDetails | { isShowFolder: true; showName: string; episodes: MediaItemDetails[] }) => {
+      if ("isShowFolder" in x) {
+        const scores = x.episodes.map((e) => parseInt(e.item.rt_score?.replace("%", "") || "0")).filter((s) => s > 0);
+        return scores.length === 0 ? 0 : scores.reduce((sum, s) => sum + s, 0) / scores.length;
+      }
+      return parseInt(x.item.rt_score?.replace("%", "") || "0");
+    };
+
+    const getIMDb = (x: MediaItemDetails | { isShowFolder: true; showName: string; episodes: MediaItemDetails[] }) => {
+      if ("isShowFolder" in x) {
+        const scores = x.episodes.map((e) => parseFloat(e.item.imdb_score || "0")).filter((s) => s > 0);
+        return scores.length === 0 ? 0 : scores.reduce((sum, s) => sum + s, 0) / scores.length;
+      }
+      return parseFloat(x.item.imdb_score || "0");
+    };
+
+    const getDur = (x: MediaItemDetails | { isShowFolder: true; showName: string; episodes: MediaItemDetails[] }) => {
+      if ("isShowFolder" in x) {
+        const runtimes = x.episodes.map((e) => e.item.runtime).filter((r) => r > 0);
+        return runtimes.length === 0 ? 0 : runtimes.reduce((sum, s) => sum + s, 0) / runtimes.length;
+      }
+      return x.item.runtime ?? 0;
+    };
+
+    const getYear = (x: MediaItemDetails | { isShowFolder: true; showName: string; episodes: MediaItemDetails[] }) => {
+      if ("isShowFolder" in x) {
+        const years = x.episodes.map((e) => e.item.year).filter((y): y is number => y !== undefined && y !== null);
+        return years.length === 0 ? 0 : Math.max(...years);
+      }
+      return x.item.year ?? 0;
+    };
+
+    const getTitleStr = (x: MediaItemDetails | { isShowFolder: true; showName: string; episodes: MediaItemDetails[] }) => {
+      return "isShowFolder" in x ? x.showName : x.item.title;
+    };
+
+    return renderList.sort((a, b) => {
+      if (sortBy === "alphabetical") {
+        return getTitleStr(a).localeCompare(getTitleStr(b)) * alphaOrder;
+      }
+      if (sortBy === "quality_score") {
+        return (getQuality(b) - getQuality(a)) * numOrder;
+      }
+      if (sortBy === "imdb_score") {
+        return (getIMDb(b) - getIMDb(a)) * numOrder;
+      }
+      if (sortBy === "rotten_tomatoes") {
+        return (getRT(b) - getRT(a)) * numOrder;
+      }
+      if (sortBy === "duration") {
+        return (getDur(b) - getDur(a)) * numOrder;
+      }
+      if (sortBy === "release_date") {
+        if (getYear(b) !== getYear(a)) {
+          return (getYear(b) - getYear(a)) * numOrder;
+        }
+        return getTitleStr(a).localeCompare(getTitleStr(b)) * alphaOrder;
+      }
+      return 0;
+    });
+  }, [filteredItems, sortBy, sortDirection]);
 
   const libraryTabs = ["All", "Movie", "TV show", "Documentary", "Animation", "Shorts", "Favorites", "Kids", "Classic", "Not Found"];
 
@@ -1603,126 +1728,23 @@ export const Library: React.FC = () => {
               );
             })()
           ) : (
-            // Flat grid of items for other tabs (AND "All" tab, but with TV show folder cards substituted!)
-            (() => {
-              // If selectedTab === "All", we substitute all media_type === "Episode" items with their Show folder card
-              const renderList: (MediaItemDetails | { isShowFolder: true, showName: string, episodes: MediaItemDetails[] })[] = [];
-              const groupedEpisodes: { [showName: string]: MediaItemDetails[] } = {};
+            // Flat grid of items for other tabs (AND "All" tab, with TV show folder cards substituted)
+            <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 py-2">
+              {sortedRenderList.map((entry) => {
+                if ("isShowFolder" in entry) {
+                  // Render TV Show Folder Card in "All" view
+                  const group = entry.episodes;
+                  const firstItem = group[0];
+                  const posterItem = group.find(item => item.item.poster_path && item.item.runtime > 0) || group.find(item => item.item.poster_path) || firstItem;
+                  const posterPath = posterItem ? posterItem.item.poster_path : undefined;
+                  const isZeroDuration = group.every(item => item.item.runtime === 0);
 
-              sortedFilteredItems.forEach((details) => {
-                if (details.item.media_type === "Episode") {
-                  const showName = getShowName(details.item.title);
-                  if (!groupedEpisodes[showName]) {
-                    groupedEpisodes[showName] = [];
-                  }
-                  groupedEpisodes[showName].push(details);
-                } else {
-                  renderList.push(details);
-                }
-              });
-
-              // Add TV Show folders to the list
-              Object.keys(groupedEpisodes).forEach((showName) => {
-                renderList.push({
-                  isShowFolder: true,
-                  showName,
-                  episodes: groupedEpisodes[showName],
-                });
-              });
-
-              // Sort the final mixed renderList using the chosen sortBy
-              const sortedRenderList = [...renderList].sort((a, b) => {
-                const numOrder = sortDirection === "desc" ? 1 : -1;
-                const alphaOrder = sortDirection === "asc" ? 1 : -1;
-
-                const getQuality = (x: any) => {
-                  if ('isShowFolder' in x) {
-                    const scores = x.episodes.map((e: any) => e.files?.[0]?.quality_score).filter((s: any) => s !== undefined && s !== null);
-                    return scores.length === 0 ? 0 : scores.reduce((sum: number, s: number) => sum + s, 0) / scores.length;
-                  }
-                  return x.files?.[0]?.quality_score ?? 0;
-                };
-
-                const getRT = (x: any) => {
-                  if ('isShowFolder' in x) {
-                    const scores = x.episodes.map((e: any) => parseInt(e.item.rt_score?.replace("%", "") || "0")).filter((s: number) => s > 0);
-                    return scores.length === 0 ? 0 : scores.reduce((sum: number, s: number) => sum + s, 0) / scores.length;
-                  }
-                  return parseInt(x.item.rt_score?.replace("%", "") || "0");
-                };
-
-                const getIMDb = (x: any) => {
-                  if ('isShowFolder' in x) {
-                    const scores = x.episodes.map((e: any) => parseFloat(e.item.imdb_score || "0")).filter((s: number) => s > 0);
-                    return scores.length === 0 ? 0 : scores.reduce((sum: number, s: number) => sum + s, 0) / scores.length;
-                  }
-                  return parseFloat(x.item.imdb_score || "0");
-                };
-
-                const getDur = (x: any) => {
-                  if ('isShowFolder' in x) {
-                    const runtimes = x.episodes.map((e: any) => e.item.runtime).filter((r: number) => r > 0);
-                    return runtimes.length === 0 ? 0 : runtimes.reduce((sum: number, s: number) => sum + s, 0) / runtimes.length;
-                  }
-                  return x.item.runtime ?? 0;
-                };
-
-                const getYear = (x: any) => {
-                  if ('isShowFolder' in x) {
-                    const years = x.episodes.map((e: any) => e.item.year).filter((y: any) => y !== undefined && y !== null);
-                    return years.length === 0 ? 0 : Math.max(...years);
-                  }
-                  return x.item.year ?? 0;
-                };
-
-                const getTitleStr = (x: any) => {
-                  if ('isShowFolder' in x) {
-                    return x.showName;
-                  }
-                  return x.item.title;
-                };
-
-                if (sortBy === "alphabetical") {
-                  return getTitleStr(a).localeCompare(getTitleStr(b)) * alphaOrder;
-                }
-                if (sortBy === "quality_score") {
-                  return (getQuality(b) - getQuality(a)) * numOrder;
-                }
-                if (sortBy === "imdb_score") {
-                  return (getIMDb(b) - getIMDb(a)) * numOrder;
-                }
-                if (sortBy === "rotten_tomatoes") {
-                  return (getRT(b) - getRT(a)) * numOrder;
-                }
-                if (sortBy === "duration") {
-                  return (getDur(b) - getDur(a)) * numOrder;
-                }
-                if (sortBy === "release_date") {
-                  if (getYear(b) !== getYear(a)) {
-                    return (getYear(b) - getYear(a)) * numOrder;
-                  }
-                  return getTitleStr(a).localeCompare(getTitleStr(b)) * alphaOrder;
-                }
-                return 0;
-              });
-
-              return (
-                <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 py-2">
-                  {sortedRenderList.map((entry) => {
-                    if ("isShowFolder" in entry) {
-                      // Render TV Show Folder Card in "All" view
-                      const group = entry.episodes;
-                      const firstItem = group[0];
-                      const posterItem = group.find(item => item.item.poster_path && item.item.runtime > 0) || group.find(item => item.item.poster_path) || firstItem;
-                      const posterPath = posterItem ? posterItem.item.poster_path : undefined;
-                      const isZeroDuration = group.every(item => item.item.runtime === 0);
-
-                      return (
-                        <div
-                          key={entry.showName}
-                          onClick={() => { setSelectedShow(entry.showName); setSelectedSeason(null); }}
-                          className="bg-panel border border-gray-800 hover:border-accent/40 rounded-lg overflow-hidden cursor-pointer hover:scale-[1.02] transition-all duration-200 shadow-lg"
-                        >
+                  return (
+                    <div
+                      key={entry.showName}
+                      onClick={() => { setSelectedShow(entry.showName); setSelectedSeason(null); }}
+                      className="media-card-opt bg-panel border border-gray-800 hover:border-accent/40 rounded-lg overflow-hidden cursor-pointer hover:scale-[1.02] transition-all duration-200 shadow-lg"
+                    >
                           <div className="aspect-[2/3] bg-gray-950 flex items-center justify-center relative overflow-hidden">
                             <img
                               src={(!isZeroDuration && posterPath) ? getPosterUrl(posterPath) : getFallbackPosterUrl(entry.showName)}
@@ -1822,7 +1844,7 @@ export const Library: React.FC = () => {
                       <div
                         key={details.item.id}
                         onClick={() => isSelecting ? toggleSelect(details.item.id, {} as any) : handleSelectCard(details)}
-                        className={`bg-panel border rounded-lg overflow-hidden cursor-pointer hover:scale-[1.02] transition-all duration-200 shadow-lg ${
+                        className={`media-card-opt bg-panel border rounded-lg overflow-hidden cursor-pointer hover:scale-[1.02] transition-all duration-200 shadow-lg ${
                           isSelecting && selectedIds.has(details.item.id)
                             ? "border-accent shadow-[0_0_12px_rgba(6,182,212,0.3)] scale-[1.01]"
                             : isSelected 
@@ -2039,8 +2061,6 @@ export const Library: React.FC = () => {
                     );
                   })}
                 </div>
-              );
-            })()
           )}
         </div>
       </div>

@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use sqlx::{SqlitePool, Row};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -370,7 +371,10 @@ async fn fetch_raw_online_metadata(
     // If it is a TV show, episode, or anime, clean the query title to extract series name
     let mut search_title = title.to_string();
     if media_type == "TVShow" || media_type == "Episode" || media_type == "Anime" {
-        let re_episode = regex::Regex::new(r"(?i)\b(s\d{1,2}e\d{1,2}|season\s+\d+|episode\s+\d+|\d+x\d+)\b").unwrap();
+        static RE_EPISODE: OnceLock<regex::Regex> = OnceLock::new();
+        let re_episode = RE_EPISODE.get_or_init(|| {
+            regex::Regex::new(r"(?i)\b(s\d{1,2}e\d{1,2}|season\s+\d+|episode\s+\d+|\d+x\d+)\b").unwrap()
+        });
         if let Some(mat) = re_episode.find(title) {
             let idx = mat.start();
             search_title = title[..idx].trim().trim_end_matches('-').trim().to_string();
@@ -955,8 +959,14 @@ pub fn capitalize_title(title: &str) -> String {
     capitalized
 }
 
+fn re_spaces() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\s+").unwrap())
+}
+
 fn clean_filename(filename: &str) -> (String, Option<i32>) {
-    let re_year = regex::Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap();
+    static RE_YEAR: OnceLock<regex::Regex> = OnceLock::new();
+    let re_year = RE_YEAR.get_or_init(|| regex::Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
     let matches: Vec<regex::Match> = re_year.find_iter(filename).collect();
     
     let mut year = None;
@@ -994,14 +1004,15 @@ fn clean_filename(filename: &str) -> (String, Option<i32>) {
         }
     }
 
-    let re_spaces = regex::Regex::new(r"\s+").unwrap();
-    let final_title = re_spaces.replace_all(&cleaned_title, " ").trim().to_string();
+    let final_title = re_spaces().replace_all(&cleaned_title, " ").trim().to_string();
 
     (capitalize_title(&final_title), year)
 }
 
 fn clean_tv_filename(filename: &str) -> Option<(String, String, String)> {
-    let re_se = regex::Regex::new(r"(?i)\b(s\d{2}e\d{2})\b").unwrap();
+    static RE_SE: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_BRACKETS: OnceLock<regex::Regex> = OnceLock::new();
+    let re_se = RE_SE.get_or_init(|| regex::Regex::new(r"(?i)\b(s\d{2}e\d{2})\b").unwrap());
     if let Some(mat) = re_se.find(filename) {
         let se_str = mat.as_str().to_uppercase();
         let idx_start = mat.start();
@@ -1009,7 +1020,7 @@ fn clean_tv_filename(filename: &str) -> Option<(String, String, String)> {
 
         let mut show_name = filename[..idx_start].to_string();
         show_name = show_name.replace(['.', '_'], " ");
-        show_name = regex::Regex::new(r"\s+").unwrap().replace_all(&show_name, " ").trim().to_string();
+        show_name = re_spaces().replace_all(&show_name, " ").trim().to_string();
 
         let mut ep_raw = filename[idx_end..].to_string();
         if let Some(pos) = ep_raw.rfind('.') {
@@ -1019,7 +1030,7 @@ fn clean_tv_filename(filename: &str) -> Option<(String, String, String)> {
             }
         }
         
-        let re_brackets = regex::Regex::new(r"\[[^\]]*\]|\([^\)]*\)").unwrap();
+        let re_brackets = RE_BRACKETS.get_or_init(|| regex::Regex::new(r"\[[^\]]*\]|\([^\)]*\)").unwrap());
         ep_raw = re_brackets.replace_all(&ep_raw, "").into_owned();
         ep_raw = ep_raw.replace(['.', '_'], " ");
 
@@ -1039,7 +1050,7 @@ fn clean_tv_filename(filename: &str) -> Option<(String, String, String)> {
             }
         }
 
-        let ep_name = regex::Regex::new(r"\s+").unwrap().replace_all(&cleaned_ep, " ").trim().to_string();
+        let ep_name = re_spaces().replace_all(&cleaned_ep, " ").trim().to_string();
 
         return Some((show_name, se_str, ep_name));
     }
@@ -1051,7 +1062,10 @@ pub fn parse_filename(path: &Path) -> (String, Option<i32>, String) {
     let filename = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown");
     let name_lower = filename.to_lowercase();
 
-    let re_episode_marker = regex::Regex::new(r"(?i)\b(s\d{1,2}e\d{1,2}|\d{1,2}x\d{2})\b").unwrap();
+    static RE_EPISODE_MARKER: OnceLock<regex::Regex> = OnceLock::new();
+    let re_episode_marker = RE_EPISODE_MARKER.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(s\d{1,2}e\d{1,2}|\d{1,2}x\d{2})\b").unwrap()
+    });
 
     // Check for identity markers
     let media_type = if name_lower.contains("bumper") {

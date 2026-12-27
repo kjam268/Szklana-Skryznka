@@ -6,6 +6,10 @@ pub mod scheduler;
 pub mod commands;
 pub mod media_engine;
 pub mod secrets;
+pub mod os_icons;
+pub mod subtitles;
+pub mod transcoder;
+pub mod hls_server;
 
 use tauri::Manager;
 use tauri::Emitter;
@@ -1463,9 +1467,9 @@ pub fn run() {
             commands::select_subtitle_file,
             commands::get_watched_paths,
             commands::remove_watched_path,
-            commands::start_transcode,
-            commands::stop_transcode,
-            commands::get_hls_status,
+            transcoder::start_transcode,
+            transcoder::stop_transcode,
+            transcoder::get_hls_status,
             commands::open_tv_window,
             commands::get_video_quality_score,
             commands::open_media,
@@ -1496,7 +1500,7 @@ pub fn run() {
             // Phase 3: Genre Heatmap
             commands::get_genre_heatmap,
             // Seasonal Theme Native Icons (Tray + Alt-Tab + macOS Dock/Cmd+Tab)
-            commands::set_app_theme_icon,
+            os_icons::set_app_theme_icon,
             // Offline / Air-Gapped Mode artwork cacher
             commands::cache_all_remote_artwork
         ])
