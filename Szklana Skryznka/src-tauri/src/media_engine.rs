@@ -700,9 +700,9 @@ async fn probe_universal_via_ffmpeg(file_path: &str) -> Result<UniversalMediaInf
     let stderr = String::from_utf8_lossy(&output.stderr);
     let mut duration_sec = 0.0_f64;
     let mut bitrate = 0_i64;
-    let mut video_streams = Vec::new();
-    let mut audio_streams = Vec::new();
-    let mut subtitle_streams = Vec::new();
+    let mut video_streams: Vec<VideoStreamInfo> = Vec::new();
+    let mut audio_streams: Vec<AudioStreamInfo> = Vec::new();
+    let mut subtitle_streams: Vec<SubtitleStreamInfo> = Vec::new();
     let mut sub_idx: usize = 0;
 
     let dur_re = regex::Regex::new(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)").ok();
@@ -713,8 +713,35 @@ async fn probe_universal_via_ffmpeg(file_path: &str) -> Result<UniversalMediaInf
     let dim_re = regex::Regex::new(r"\b(\d{3,4})x(\d{3,4})\b").ok();
     let hz_re = regex::Regex::new(r"(\d+)\s*Hz").ok();
 
+    let mut last_stream_kind: Option<&str> = None;
+
     for line in stderr.lines() {
         let trimmed = line.trim();
+        // Capture per-stream `title : ...` metadata lines immediately following a Stream #0:N line
+        if let Some(rest_title) = trimmed.strip_prefix("title") {
+            if let Some(colon_pos) = rest_title.find(':') {
+                let title_val = rest_title[colon_pos + 1..].trim();
+                if !title_val.is_empty() {
+                    match last_stream_kind {
+                        Some("Audio") => {
+                            if let Some(last) = audio_streams.last_mut() {
+                                if last.title.is_none() {
+                                    last.title = Some(title_val.to_string());
+                                }
+                            }
+                        }
+                        Some("Subtitle") => {
+                            if let Some(last) = subtitle_streams.last_mut() {
+                                if last.title.is_none() {
+                                    last.title = Some(title_val.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         if let Some(ref re) = dur_re {
             if let Some(cap) = re.captures(trimmed) {
                 let h: f64 = cap[1].parse().unwrap_or(0.0);
@@ -740,6 +767,7 @@ async fn probe_universal_via_ffmpeg(file_path: &str) -> Result<UniversalMediaInf
 
                 match kind {
                     "Video" => {
+                        last_stream_kind = Some("Video");
                         let (w, h) = dim_re
                             .as_ref()
                             .and_then(|r| r.captures(rest))
@@ -762,6 +790,7 @@ async fn probe_universal_via_ffmpeg(file_path: &str) -> Result<UniversalMediaInf
                         });
                     }
                     "Audio" => {
+                        last_stream_kind = Some("Audio");
                         let sr = hz_re
                             .as_ref()
                             .and_then(|r| r.captures(rest))
@@ -790,6 +819,7 @@ async fn probe_universal_via_ffmpeg(file_path: &str) -> Result<UniversalMediaInf
                         });
                     }
                     "Subtitle" => {
+                        last_stream_kind = Some("Subtitle");
                         subtitle_streams.push(SubtitleStreamInfo {
                             index: abs_idx,
                             subtitle_stream_index: sub_idx,
@@ -801,7 +831,9 @@ async fn probe_universal_via_ffmpeg(file_path: &str) -> Result<UniversalMediaInf
                         });
                         sub_idx += 1;
                     }
-                    _ => {}
+                    _ => {
+                        last_stream_kind = None;
+                    }
                 }
             }
         }
@@ -882,9 +914,9 @@ pub async fn probe_universal_media(file_path: &str) -> Result<UniversalMediaInfo
         start_time: 0.0,
     };
 
-    let mut video_streams = Vec::new();
-    let mut audio_streams = Vec::new();
-    let mut subtitle_streams = Vec::new();
+    let mut video_streams: Vec<VideoStreamInfo> = Vec::new();
+    let mut audio_streams: Vec<AudioStreamInfo> = Vec::new();
+    let mut subtitle_streams: Vec<SubtitleStreamInfo> = Vec::new();
     let mut subtitle_counter: usize = 0;
 
     if let Some(arr) = streams_arr {

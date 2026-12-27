@@ -2850,35 +2850,65 @@ pub async fn start_transcode(
                     let next_title = ps.next_entry.as_ref().map(|n| n.item_title.clone());
                     let next_year  = ps.next_entry.as_ref().and_then(|n| n.year);
 
-                    // Parse audio tracks from stored metadata (or fallback to primary audio_language)
+                    // Populate audio tracks directly from live media_info probe first (works even without ffprobe),
+                    // falling back to stored SQLite audio_tracks metadata if unavailable.
                     let mut parsed_audio: Vec<NowPlayingAudioTrack> = Vec::new();
-                    if let Some(ref raw_tracks) = active.audio_tracks {
-                        let trimmed = raw_tracks.trim();
-                        if trimmed.starts_with('[') {
-                            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
-                                for (idx, v) in arr.iter().enumerate() {
-                                    let lang = v.get("language").or_else(|| v.get("lang"))
-                                        .and_then(|x| x.as_str()).unwrap_or("und").to_string();
-                                    let title = v.get("title").or_else(|| v.get("codec"))
-                                        .and_then(|x| x.as_str()).unwrap_or("");
-                                    let label = if !title.is_empty() {
-                                        format!("{} — {}", lang.to_uppercase(), title)
-                                    } else {
-                                        lang.to_uppercase()
-                                    };
-                                    parsed_audio.push(NowPlayingAudioTrack { index: idx, label, lang });
+                    if let Some(ref info) = media_info {
+                        for (idx, a) in info.audio_streams.iter().enumerate() {
+                            let lang = if a.language.is_empty() || a.language == "und" {
+                                format!("track{}", idx + 1)
+                            } else {
+                                a.language.clone()
+                            };
+                            let layout = if !a.channel_layout.is_empty() {
+                                a.channel_layout.clone()
+                            } else if a.channels >= 6 {
+                                "5.1".to_string()
+                            } else if a.channels == 1 {
+                                "Mono".to_string()
+                            } else {
+                                "Stereo".to_string()
+                            };
+                            let title_part = a.title.as_ref().map(|t| format!(" — {}", t)).unwrap_or_default();
+                            let label = format!(
+                                "{} — {} ({}{})",
+                                lang.to_uppercase(),
+                                layout,
+                                a.codec_name.to_uppercase(),
+                                title_part
+                            );
+                            parsed_audio.push(NowPlayingAudioTrack { index: idx, label, lang });
+                        }
+                    }
+                    if parsed_audio.is_empty() {
+                        if let Some(ref raw_tracks) = active.audio_tracks {
+                            let trimmed = raw_tracks.trim();
+                            if trimmed.starts_with('[') {
+                                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
+                                    for (idx, v) in arr.iter().enumerate() {
+                                        let lang = v.get("language").or_else(|| v.get("lang"))
+                                            .and_then(|x| x.as_str()).unwrap_or("und").to_string();
+                                        let title = v.get("title").or_else(|| v.get("codec"))
+                                            .and_then(|x| x.as_str()).unwrap_or("");
+                                        let label = if !title.is_empty() {
+                                            format!("{} — {}", lang.to_uppercase(), title)
+                                        } else {
+                                            lang.to_uppercase()
+                                        };
+                                        parsed_audio.push(NowPlayingAudioTrack { index: idx, label, lang });
+                                    }
                                 }
-                            }
-                        } else if !trimmed.is_empty() {
-                            for (idx, part) in trimmed.split(',').enumerate() {
-                                let p = part.trim();
-                                if !p.is_empty() {
-                                    let lang = p.split_whitespace().next().unwrap_or(p).to_string();
-                                    parsed_audio.push(NowPlayingAudioTrack {
-                                        index: idx,
-                                        label: p.to_string(),
-                                        lang,
-                                    });
+                            } else if !trimmed.is_empty() {
+                                for (idx, part) in trimmed.split(',').enumerate() {
+                                    let p = part.trim();
+                                    if !p.is_empty() {
+                                        let lang = p.split_whitespace().next().unwrap_or(p).to_string();
+                                        parsed_audio.push(NowPlayingAudioTrack {
+                                            index: idx,
+                                            label: p.to_string(),
+                                            lang,
+                                        });
+                                    }
                                 }
                             }
                         }
