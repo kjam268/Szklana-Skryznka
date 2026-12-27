@@ -20,7 +20,7 @@ jobs:
           - platform: macos-latest
             target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
-          - platform: macos-15-intel
+          - platform: macos-latest
             target: x86_64-apple-darwin
             args: "--target x86_64-apple-darwin"
           - platform: windows-latest
@@ -33,7 +33,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Setup Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -56,6 +56,8 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "Szklana Skryznka/src-tauri -> target"
+          shared-key: "release-${{ matrix.target }}"
+          cache-on-failure: true
 
       - name: Install frontend dependencies
         working-directory: "Szklana Skryznka"
@@ -78,7 +80,9 @@ jobs:
             curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/${asset}" -o "$dest"
             echo "${expected_sha}  ${dest}" | shasum -a 256 -c -
             chmod +x "$dest"
-            "$dest" -version | head -n 1
+            if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ] || [ "$(uname -m)" = "x86_64" ]; then
+              "$dest" -version | head -n 1
+            fi
           fi
 
       - name: Prepare FFmpeg sidecar (Windows — pinned SHA-256 static binary)
@@ -89,8 +93,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path "src-tauri/binaries" | Out-Null
           $dest = "src-tauri/binaries/ffmpeg-${{ matrix.target }}.exe"
           if (-not (Test-Path $dest)) {
+            $ProgressPreference = 'SilentlyContinue'
             $expectedSha = "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00"
-            Invoke-WebRequest -Uri "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64" -OutFile $dest
+            curl.exe -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64" -o $dest
             $actualSha = (Get-FileHash -Algorithm SHA256 -Path $dest).Hash.ToLowerInvariant()
             if ($actualSha -ne $expectedSha) {
               Remove-Item -Force $dest
