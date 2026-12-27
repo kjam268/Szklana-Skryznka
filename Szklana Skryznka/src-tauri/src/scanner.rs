@@ -1428,23 +1428,67 @@ pub async fn extract_metadata(path: &Path) -> ExtractedFileMetadata {
     }
 }
 
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
+}
+
+fn is_roman_numeral_token(word_upper: &str) -> bool {
+    matches!(
+        word_upper,
+        "II" | "III" | "IV" | "VI" | "VII" | "VIII" | "IX" | "XI" | "XII" | "XIII" | "XIV" | "XV"
+    )
+}
+
+/// Title-cases a string while:
+/// - Preserving macOS NFD combining diacritics (so `Ame\u{0301}lie` stays `Amélie`, never `AméLie`)
+/// - Keeping English contractions/possessives lowercase (`Schindler's`, `Don't`, `We're`)
+/// - Keeping standalone Roman numerals uppercase (`Part II`, `Rocky III`, `Episode IV`)
 pub fn capitalize_title(title: &str) -> String {
-    let mut capitalized = String::new();
-    let mut start_word = true;
-    for c in title.to_lowercase().chars() {
-        if c.is_alphanumeric() {
-            if start_word {
-                capitalized.extend(c.to_uppercase());
-                start_word = false;
+    let mut out = String::with_capacity(title.len());
+    let chars: Vec<char> = title.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+
+    while i < len {
+        // Collect a word token (letters, digits, combining marks, and internal apostrophes)
+        if chars[i].is_alphanumeric() {
+            let word_start = i;
+            let mut word = String::new();
+            while i < len && (chars[i].is_alphanumeric() || is_combining_mark(chars[i])) {
+                word.push(chars[i]);
+                i += 1;
+            }
+            let word_upper = word.to_uppercase();
+            if is_roman_numeral_token(&word_upper) {
+                out.push_str(&word_upper);
             } else {
-                capitalized.push(c);
+                // Check if this word immediately follows an English apostrophe contraction/possessive
+                let preceded_by_apos = word_start >= 2
+                    && matches!(chars[word_start - 1], '\'' | '\u{2019}')
+                    && chars[word_start - 2].is_alphanumeric();
+                let word_lower = word.to_lowercase();
+                let is_en_suffix = preceded_by_apos
+                    && matches!(word_lower.as_str(), "s" | "t" | "re" | "ve" | "ll" | "d" | "m");
+
+                if is_en_suffix {
+                    out.push_str(&word_lower);
+                } else {
+                    let mut wchars = word_lower.chars();
+                    if let Some(first) = wchars.next() {
+                        out.extend(first.to_uppercase());
+                        out.extend(wchars);
+                    }
+                }
             }
         } else {
-            capitalized.push(c);
-            start_word = true;
+            out.push(chars[i]);
+            i += 1;
         }
     }
-    capitalized
+    out
 }
 
 fn re_spaces() -> &'static regex::Regex {
@@ -1452,172 +1496,406 @@ fn re_spaces() -> &'static regex::Regex {
     RE.get_or_init(|| regex::Regex::new(r"\s+").unwrap())
 }
 
-fn clean_filename(filename: &str) -> (String, Option<i32>) {
-    // Match 4-digit release years (1900..2099) even when glued directly after letters (e.g. "Lights1931")
-    static RE_YEAR: OnceLock<regex::Regex> = OnceLock::new();
-    let re_year = RE_YEAR.get_or_init(|| regex::Regex::new(r"(?:^|[^0-9])(19\d{2}|20\d{2})(?:[^0-9]|$)").unwrap());
-    let matches: Vec<regex::Match> = re_year
-        .captures_iter(filename)
-        .filter_map(|c| c.get(1))
-        .collect();
-    
-    let mut year = None;
-    let mut split_index = filename.len();
-    
-    if !matches.is_empty() {
-        // If the first match is at the very beginning (index 0) and there is another match, use the last match
-        let chosen_match = if matches.len() > 1 && matches[0].start() == 0 {
-            matches[matches.len() - 1]
-        } else {
-            matches[0]
-        };
-        
-        if let Ok(y_val) = chosen_match.as_str().parse::<i32>() {
-            year = Some(y_val);
-            split_index = chosen_match.start();
-        }
-    }
-    
-    let mut title = filename[..split_index].to_string();
-    title = title.replace(['.', '_'], " ");
-
-    // Strip common scene/release tags if no year preceded them (e.g. "Brrip", "Yify", "1080p")
-    static RE_RELEASE_TAGS: OnceLock<regex::Regex> = OnceLock::new();
-    let re_release_tags = RE_RELEASE_TAGS.get_or_init(|| {
+fn re_tech_cut() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)\b(2160p|1080p|720p|480p|4k|brrip|bdrip|bluray|blu-ray|webrip|web-dl|webdl|dvdrip|hdtv|remux|x264|x265|h264|h265|hevc|av1|yify|yts|rarbg|aac|dts|ac3|dd5\.?1|xvid|divx)\b"
+            r"(?i)\b(2160p|1080p|720p|576p|480p|4k|uhd|brrip|bdrip|bluray|blu-ray|webrip|web-dl|webdl|dvdrip|hdtv|hdcam|remux|x264|x265|h\.?264|h\.?265|hevc|avc|av1|vp9|xvid|divx|10bit|8bit|hdr10\+?|hdr|dovi|dv|yify|yts|rarbg|aac|dts(?:-hd)?|truehd|atmos|ac3|eac3|ddp?5\.?1|flac|opus|multi|truefrench|french|vostfr|subfrench|vff|vfq|vf|dubbed|dual\.?audio|nf|amzn|dsnp|atvp|hmax|hulu|extended|unrated|remastered|directors?\.?cut|criterion|proper|repack|internal|cd[1-4]|disc\.?[1-4])\b"
         ).unwrap()
-    });
-    title = re_release_tags.replace_all(&title, " ").into_owned();
-    
-    let mut cleaned_title = String::new();
-    let chars: Vec<char> = title.chars().collect();
-    for i in 0..chars.len() {
-        let c = chars[i];
-        if c.is_alphanumeric() || c.is_whitespace() {
-            cleaned_title.push(c);
-        } else {
-            let prev_is_word = i > 0 && chars[i-1].is_alphanumeric();
-            let next_is_word = i + 1 < chars.len() && chars[i+1].is_alphanumeric();
-            if prev_is_word || next_is_word {
-                cleaned_title.push(c);
-            }
-        }
-    }
-
-    let final_title = re_spaces().replace_all(&cleaned_title, " ").trim().to_string();
-
-    (capitalize_title(&final_title), year)
+    })
 }
 
-fn clean_tv_filename(filename: &str) -> Option<(String, String, String)> {
-    static RE_SE: OnceLock<regex::Regex> = OnceLock::new();
-    static RE_BRACKETS: OnceLock<regex::Regex> = OnceLock::new();
-    let re_se = RE_SE.get_or_init(|| regex::Regex::new(r"(?i)\b(s\d{2}e\d{2})\b").unwrap());
-    if let Some(mat) = re_se.find(filename) {
-        let se_str = mat.as_str().to_uppercase();
-        let idx_start = mat.start();
-        let idx_end = mat.end();
-
-        let mut show_name = filename[..idx_start].to_string();
-        show_name = show_name.replace(['.', '_'], " ");
-        show_name = re_spaces().replace_all(&show_name, " ").trim().to_string();
-
-        let mut ep_raw = filename[idx_end..].to_string();
-        if let Some(pos) = ep_raw.rfind('.') {
-            let ext = &ep_raw[pos..];
-            if ext.len() <= 5 {
-                ep_raw = ep_raw[..pos].to_string();
-            }
-        }
-        
-        let re_brackets = RE_BRACKETS.get_or_init(|| regex::Regex::new(r"\[[^\]]*\]|\([^\)]*\)").unwrap());
-        ep_raw = re_brackets.replace_all(&ep_raw, "").into_owned();
-        ep_raw = ep_raw.replace(['.', '_'], " ");
-
-        let tags_to_remove = [
-            "1080p", "720p", "4k", "2160p", "bluray", "h264", "h265", "x264", "x265",
-            "web-dl", "webrip", "aac", "dts", "dd5.1", "yify", "rarbg", "hevc", "remux"
-        ];
-        for tag in tags_to_remove {
-            ep_raw = ep_raw.replace(tag, "");
-            ep_raw = ep_raw.replace(&tag.to_uppercase(), "");
-        }
-
-        let mut cleaned_ep = String::new();
-        for c in ep_raw.chars() {
-            if c.is_alphanumeric() || c.is_whitespace() || c == '\'' || c == '-' {
-                cleaned_ep.push(c);
-            }
-        }
-
-        let ep_name = re_spaces().replace_all(&cleaned_ep, " ").trim().to_string();
-
-        return Some((show_name, se_str, ep_name));
+/// Extracts an embedded Plex/Jellyfin/Radarr database ID from a filename
+/// (e.g. `{tmdb-901}` -> `"tmdb:901"`, `[imdb-tt0098936]` -> `"tt0098936"`).
+pub fn extract_embedded_external_id(raw: &str) -> Option<String> {
+    static RE_TMDB_TAG: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_IMDB_TAG: OnceLock<regex::Regex> = OnceLock::new();
+    let re_tmdb = RE_TMDB_TAG.get_or_init(|| {
+        regex::Regex::new(r"(?i)[\{\[]\s*tmdb(?:id)?[-=:]\s*(\d+)\s*[\}\]]").unwrap()
+    });
+    if let Some(c) = re_tmdb.captures(raw) {
+        return Some(format!("tmdb:{}", &c[1]));
+    }
+    let re_imdb = RE_IMDB_TAG.get_or_init(|| {
+        regex::Regex::new(r"(?i)[\{\[]\s*imdb(?:id)?[-=:]\s*(tt\d+)\s*[\}\]]").unwrap()
+    });
+    if let Some(c) = re_imdb.captures(raw) {
+        return Some(c[1].to_lowercase());
     }
     None
 }
 
-/// Parse filename to retrieve Title, Year, and Media Type
-pub fn parse_filename(path: &Path) -> (String, Option<i32>, String) {
-    let filename = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown");
-    let name_lower = filename.to_lowercase();
+/// Strips website prefixes, embedded ID tags, and bracketed release/CRC32 groups,
+/// returning `(cleaned_text, bracketed_year_opt, had_fansub_bracket)`.
+fn pre_sanitize_filename(filename: &str) -> (String, Option<i32>, bool) {
+    use chrono::Datelike;
+    let max_year = chrono::Utc::now().year() + 1;
 
-    static RE_EPISODE_MARKER: OnceLock<regex::Regex> = OnceLock::new();
-    let re_episode_marker = RE_EPISODE_MARKER.get_or_init(|| {
-        regex::Regex::new(r"(?i)\b(s\d{1,2}e\d{1,2}|\d{1,2}x\d{2})\b").unwrap()
+    static RE_EMBEDDED_IDS: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_SITE_PREFIX: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_BRACKET_YEAR: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_SQUARE_BRACKETS: OnceLock<regex::Regex> = OnceLock::new();
+
+    let mut s = filename.to_string();
+
+    // 1. Strip embedded ID tags ({tmdb-901}, [imdb-tt0098936], [tvdbid-12345])
+    let re_ids = RE_EMBEDDED_IDS.get_or_init(|| {
+        regex::Regex::new(r"(?i)[\{\[]\s*(?:tmdb|imdb|tvdb)(?:id)?[-=:]\s*[a-z0-9]+\s*[\}\]]").unwrap()
     });
+    s = re_ids.replace_all(&s, " ").into_owned();
 
-    // Check for identity markers
-    let media_type = if name_lower.contains("bumper") {
-        "Bumper".to_string()
-    } else if name_lower.contains("stationid") || name_lower.contains("station_id") || name_lower.contains("station-id") {
-        "StationID".to_string()
-    } else if name_lower.contains("trailer") {
-        "Trailer".to_string()
-    } else if name_lower.contains("commercial") || name_lower.contains("advertisement") {
-        "Commercial".to_string()
-    } else if name_lower.contains("documentary") {
-        "Documentary".to_string()
-    } else if name_lower.contains("educational") {
-        "Educational".to_string()
-    } else if name_lower.contains("anime") {
-        "Anime".to_string()
-    } else if name_lower.contains("musicvideo") || name_lower.contains("music_video") || name_lower.contains("music-video") {
-        "MusicVideo".to_string()
-    } else if re_episode_marker.is_match(filename) {
-        "Episode".to_string() // standard S01E01 / 1x01 tv shows
+    // 2. Strip leading website / torrent portal watermarks (e.g. "www.Cpasbien.pw - ", "YTS.MX - ")
+    let re_site = RE_SITE_PREFIX.get_or_init(|| {
+        regex::Regex::new(r"(?i)^\s*(?:\[?\s*(?:www\.[a-z0-9.-]+\.[a-z]{2,}|yts\.[a-z]{2,})\s*\]?\s*[-_·:]?\s*)+").unwrap()
+    });
+    s = re_site.replace_all(&s, "").into_owned();
+
+    // 3. Detect if filename starts with a fansub group bracket like `[SubsPlease]`
+    let trimmed_start = s.trim_start();
+    let had_fansub_bracket = trimmed_start.starts_with('[')
+        && !trimmed_start[1..].chars().take(4).all(|c| c.is_ascii_digit());
+
+    // 4. Extract any valid year inside `[1997]` before stripping square brackets
+    let re_by = RE_BRACKET_YEAR.get_or_init(|| regex::Regex::new(r"\[\s*(19\d{2}|20\d{2})\s*\]").unwrap());
+    let bracket_year = re_by
+        .captures_iter(&s)
+        .filter_map(|c| c.get(1)?.as_str().parse::<i32>().ok())
+        .filter(|&y| (1900..=max_year).contains(&y))
+        .last();
+
+    // 5. Strip all `[...]` release-group / CRC32 / edition brackets
+    let re_sq = RE_SQUARE_BRACKETS.get_or_init(|| regex::Regex::new(r"\[[^\]]*\]").unwrap());
+    s = re_sq.replace_all(&s, " ").into_owned();
+
+    (s.trim().to_string(), bracket_year, had_fansub_bracket)
+}
+
+fn clean_filename(filename: &str) -> (String, Option<i32>) {
+    use chrono::Datelike;
+    let max_year = chrono::Utc::now().year() + 1;
+    let (sanitized, bracket_year, _) = pre_sanitize_filename(filename);
+
+    // Match parenthesized years `(1931)` first, then any non-digit-bounded 4-digit year (handles `2049.2017` and `Lights1931`)
+    static RE_PAREN_YEAR: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_YEAR: OnceLock<regex::Regex> = OnceLock::new();
+    let re_paren = RE_PAREN_YEAR.get_or_init(|| regex::Regex::new(r"\(\s*(19\d{2}|20\d{2})\s*\)").unwrap());
+    let re_year = RE_YEAR.get_or_init(|| regex::Regex::new(r"19\d{2}|20\d{2}").unwrap());
+
+    let mut year = bracket_year;
+    let mut split_index = sanitized.len();
+
+    // Priority 1: Last valid parenthesized year `(1931)` / `(2017)`
+    let paren_matches: Vec<(usize, i32)> = re_paren
+        .captures_iter(&sanitized)
+        .filter_map(|c| {
+            let full = c.get(0)?;
+            let y = c.get(1)?.as_str().parse::<i32>().ok()?;
+            if (1900..=max_year).contains(&y) { Some((full.start(), y)) } else { None }
+        })
+        .collect();
+
+    if let Some(&(pos, y_val)) = paren_matches.last() {
+        year = Some(y_val);
+        if pos > 0 && !sanitized[..pos].trim().is_empty() {
+            split_index = pos;
+        }
     } else {
-        "Movie".to_string()
-    };
+        // Priority 2: Last valid bare/glued year `1900..=max_year` (not adjacent to another digit)
+        let bytes = sanitized.as_bytes();
+        let bare_matches: Vec<(usize, i32)> = re_year
+            .find_iter(&sanitized)
+            .filter_map(|m| {
+                let prev_is_digit = m.start() > 0 && bytes[m.start() - 1].is_ascii_digit();
+                let next_is_digit = m.end() < bytes.len() && bytes[m.end()].is_ascii_digit();
+                if prev_is_digit || next_is_digit {
+                    return None;
+                }
+                let y = m.as_str().parse::<i32>().ok()?;
+                if (1900..=max_year).contains(&y) { Some((m.start(), y)) } else { None }
+            })
+            .collect();
 
-    let mut year = None;
-    let mut title = String::new();
-
-    if media_type == "Episode" {
-        if let Some((show_name, se_str, ep_name)) = clean_tv_filename(filename) {
-            if ep_name.is_empty() {
-                title = format!("{} - {}", show_name, se_str);
-            } else {
-                title = format!("{} - {} - {}", show_name, se_str, ep_name);
+        if let Some(&(pos, y_val)) = bare_matches.last() {
+            // Never split at index 0 if that would wipe out a year-titled movie like `1917.mkv`
+            if pos > 0 && !sanitized[..pos].trim().is_empty() {
+                year = Some(y_val);
+                split_index = pos;
             }
         }
     }
 
-    if title.is_empty() {
-        let (mut cleaned_title, parsed_year) = clean_filename(filename);
-        year = parsed_year;
+    let mut title = sanitized[..split_index].to_string();
+    // Remove remaining empty or parenthesized release junk like `(1080p)` or `(FRENCH)`
+    static RE_PARENS: OnceLock<regex::Regex> = OnceLock::new();
+    let re_parens = RE_PARENS.get_or_init(|| regex::Regex::new(r"\([^\)]*\)").unwrap());
+    title = re_parens.replace_all(&title, " ").into_owned();
+    title = title.replace(['.', '_'], " ");
 
-        // Clean up common video metadata tags in title
-        let tags_to_remove = [
-            "1080p", "720p", "4k", "2160p", "bluray", "h264", "h265", "x264", "x265",
-            "web-dl", "webrip", "aac", "dts", "dd5.1", "yify", "rarbg", "hevc", "remux"
-        ];
-        for tag in tags_to_remove {
-            cleaned_title = cleaned_title.replace(tag, "");
-            cleaned_title = cleaned_title.replace(&tag.to_uppercase(), "");
+    // Cut at the FIRST technical/language/edition tag (also drops trailing `-SPARKS`/`-FLUX` release groups)
+    if let Some(m) = re_tech_cut().find(&title) {
+        if m.start() > 0 && !title[..m.start()].trim().is_empty() {
+            title.truncate(m.start());
+        } else {
+            title = re_tech_cut().replace_all(&title, " ").into_owned();
         }
-        title = cleaned_title.trim().to_string();
+    }
+
+    let mut cleaned_title = String::new();
+    let chars: Vec<char> = title.chars().collect();
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if c.is_alphanumeric() || is_combining_mark(c) || c.is_whitespace() {
+            cleaned_title.push(c);
+        } else if matches!(c, '\'' | '\u{2019}' | '-' | '&' | '!') {
+            let prev_is_word = i > 0 && (chars[i - 1].is_alphanumeric() || is_combining_mark(chars[i - 1]));
+            let next_is_word = i + 1 < chars.len() && chars[i + 1].is_alphanumeric();
+            if prev_is_word && (next_is_word || c == '!') {
+                cleaned_title.push(c);
+            } else {
+                cleaned_title.push(' ');
+            }
+        } else {
+            cleaned_title.push(' ');
+        }
+    }
+
+    let final_title = re_spaces()
+        .replace_all(&cleaned_title, " ")
+        .trim()
+        .trim_matches('-')
+        .trim()
+        .to_string();
+
+    (capitalize_title(&final_title), year)
+}
+
+/// Parses TV show, miniseries, and anime episode filenames into `(show_name, normalized_se, ep_name)`.
+/// Handles `S01E02`, `S1E2`, `S01E01E02`, `S01E01-E02`, `S01E01-02`, `1x01`, `Season 1 Episode 2`,
+/// `Part 01`, `Episode 04`, `Ep03`, and anime fansub `- 012`.
+fn clean_tv_filename(filename: &str, anime_context: bool) -> Option<(String, String, String)> {
+    let (sanitized, _, had_fansub_bracket) = pre_sanitize_filename(filename);
+
+    // 1. Standard SxxExx (with optional multi-episode E02 / -E02 / -02)
+    static RE_SXXEXX: OnceLock<regex::Regex> = OnceLock::new();
+    // 2. NxNN (e.g. 1x01, 02x14)
+    static RE_NXNN: OnceLock<regex::Regex> = OnceLock::new();
+    // 3. Season X Episode Y
+    static RE_SEASON_EP: OnceLock<regex::Regex> = OnceLock::new();
+    // 4. Miniseries / Doc parts: Part 01, Episode 04, Ep03
+    static RE_PART_EP: OnceLock<regex::Regex> = OnceLock::new();
+    // 5. Anime fansub absolute numbering: `Cowboy Bebop - 01`
+    static RE_ANIME_ABS: OnceLock<regex::Regex> = OnceLock::new();
+
+    let re_sxxexx = RE_SXXEXX.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9])s(\d{1,2})e(\d{1,3})(?:[- ]?e(\d{1,3})|-(\d{1,3}))?(?:[^a-z0-9]|$)").unwrap()
+    });
+    let re_nxnn = RE_NXNN.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{2,3})(?:[^a-z0-9]|$)").unwrap()
+    });
+    let re_season_ep = RE_SEASON_EP.get_or_init(|| {
+        regex::Regex::new(r"(?i)\bseason[\s._-]*(\d{1,2})[\s._-]*episode[\s._-]*(\d{1,3})\b").unwrap()
+    });
+    let re_part_ep = RE_PART_EP.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(?:episode|ep\.?|part)[\s._-]*0*(\d{1,3})\b").unwrap()
+    });
+    let re_anime_abs = RE_ANIME_ABS.get_or_init(|| {
+        regex::Regex::new(r"\s+-\s+0*(\d{1,3})(?:\s|$|\()").unwrap()
+    });
+
+    let matched: Option<(usize, usize, String)> = if let Some(c) = re_sxxexx.captures(&sanitized) {
+        let full = c.get(0).unwrap();
+        let s: u32 = c[1].parse().ok()?;
+        let e1: u32 = c[2].parse().ok()?;
+        let se = if let Some(e2_m) = c.get(3).or_else(|| c.get(4)) {
+            let e2: u32 = e2_m.as_str().parse().ok()?;
+            format!("S{:02}E{:02}-E{:02}", s, e1, e2)
+        } else {
+            format!("S{:02}E{:02}", s, e1)
+        };
+        Some((full.start(), full.end(), se))
+    } else if let Some(c) = re_nxnn.captures(&sanitized) {
+        let full = c.get(0).unwrap();
+        let s: u32 = c[1].parse().ok()?;
+        let e: u32 = c[2].parse().ok()?;
+        Some((full.start(), full.end(), format!("S{:02}E{:02}", s, e)))
+    } else if let Some(c) = re_season_ep.captures(&sanitized) {
+        let full = c.get(0).unwrap();
+        let s: u32 = c[1].parse().ok()?;
+        let e: u32 = c[2].parse().ok()?;
+        Some((full.start(), full.end(), format!("S{:02}E{:02}", s, e)))
+    } else if let Some(c) = re_part_ep.captures(&sanitized) {
+        let full = c.get(0).unwrap();
+        let e: u32 = c[1].parse().ok()?;
+        Some((full.start(), full.end(), format!("S01E{:02}", e)))
+    } else if (anime_context || had_fansub_bracket) && re_anime_abs.is_match(&sanitized) {
+        let c = re_anime_abs.captures(&sanitized)?;
+        let full = c.get(0).unwrap();
+        let e: u32 = c[1].parse().ok()?;
+        Some((full.start(), full.end(), format!("S01E{:02}", e)))
+    } else {
+        None
+    };
+
+    let (idx_start, idx_end, se_str) = matched?;
+
+    // Clean show name: strip trailing `(1990)` / year / dashes so all episodes group into one Show folder
+    let raw_show = sanitized[..idx_start].trim();
+    let (show_name, _) = if raw_show.is_empty() {
+        (String::new(), None)
+    } else {
+        clean_filename(raw_show)
+    };
+
+    // Clean episode title after SxxExx marker: strip parens, cut at first technical tag (case-insensitive)
+    let mut ep_raw = sanitized[idx_end..].to_string();
+    static RE_PARENS_EP: OnceLock<regex::Regex> = OnceLock::new();
+    let re_parens = RE_PARENS_EP.get_or_init(|| regex::Regex::new(r"\([^\)]*\)").unwrap());
+    ep_raw = re_parens.replace_all(&ep_raw, " ").into_owned();
+    ep_raw = ep_raw.replace(['.', '_'], " ");
+
+    if let Some(m) = re_tech_cut().find(&ep_raw) {
+        ep_raw.truncate(m.start());
+    }
+
+    let mut cleaned_ep = String::new();
+    for c in ep_raw.chars() {
+        if c.is_alphanumeric() || is_combining_mark(c) || c.is_whitespace() || matches!(c, '\'' | '\u{2019}' | '-') {
+            cleaned_ep.push(c);
+        } else {
+            cleaned_ep.push(' ');
+        }
+    }
+
+    let ep_trimmed = re_spaces()
+        .replace_all(&cleaned_ep, " ")
+        .trim()
+        .trim_matches('-')
+        .trim()
+        .to_string();
+    let ep_name = if ep_trimmed.is_empty() {
+        String::new()
+    } else {
+        capitalize_title(&ep_trimmed)
+    };
+
+    Some((show_name, se_str, ep_name))
+}
+
+fn is_season_folder_name(name: &str) -> bool {
+    static RE_SEASON_DIR: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE_SEASON_DIR.get_or_init(|| regex::Regex::new(r"(?i)^(?:season\s*\d+|s\d{1,2}|specials)$").unwrap());
+    re.is_match(name.trim())
+}
+
+fn is_generic_filename(cleaned_title: &str) -> bool {
+    let lower = cleaned_title.trim().to_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "movie" | "film" | "video" | "video ts" | "main" | "disc 1" | "disc 2" | "cd1" | "cd2" | "unknown"
+        )
+}
+
+/// Parse filename (with parent-folder context) to retrieve `(Title, Year, MediaType)`.
+pub fn parse_filename(path: &Path) -> (String, Option<i32>, String) {
+    let filename = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown");
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let grandparent_name = path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    let folder_chain_lower = format!("{} {}", parent_name.to_lowercase(), grandparent_name.to_lowercase());
+    let anime_folder_ctx = folder_chain_lower.contains("anime");
+
+    // 1. Check TV / Miniseries / Anime episode patterns FIRST (so "Trailer Park Boys S01E01" is Episode, not Trailer)
+    if let Some((mut show_name, se_str, ep_name)) = clean_tv_filename(filename, anime_folder_ctx) {
+        if show_name.is_empty() {
+            // Inherit show name from parent folder (skipping `Season 1` / `S01` to read grandparent)
+            let show_dir = if is_season_folder_name(parent_name) && !grandparent_name.is_empty() {
+                grandparent_name
+            } else {
+                parent_name
+            };
+            if !show_dir.is_empty() && !matches!(show_dir.to_lowercase().as_str(), "tv" | "shows" | "series" | "movies" | "media") {
+                let (dir_title, _) = clean_filename(show_dir);
+                show_name = dir_title;
+            }
+        }
+        let title = if show_name.is_empty() && ep_name.is_empty() {
+            se_str
+        } else if show_name.is_empty() {
+            format!("{} - {}", se_str, ep_name)
+        } else if ep_name.is_empty() {
+            format!("{} - {}", show_name, se_str)
+        } else {
+            format!("{} - {} - {}", show_name, se_str, ep_name)
+        };
+        return (title, None, "Episode".to_string());
+    }
+
+    // 2. Word-boundary & folder-aware station identity / genre markers
+    static RE_BUMPER: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_STATION_ID: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_TRAILER: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_COMMERCIAL: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_DOC: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_EDU: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_ANIME: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_MVID: OnceLock<regex::Regex> = OnceLock::new();
+
+    let parent_lower = parent_name.to_lowercase();
+    let media_type = if RE_BUMPER.get_or_init(|| regex::Regex::new(r"(?i)\bbumpers?\b").unwrap()).is_match(filename)
+        || matches!(parent_lower.as_str(), "bumpers" | "bumper")
+    {
+        "Bumper".to_string()
+    } else if RE_STATION_ID.get_or_init(|| regex::Regex::new(r"(?i)\bstation[_ -]?id\b").unwrap()).is_match(filename)
+        || matches!(parent_lower.as_str(), "stationid" | "station_id" | "station-id")
+    {
+        "StationID".to_string()
+    } else if RE_TRAILER.get_or_init(|| regex::Regex::new(r"(?i)\btrailers?\b").unwrap()).is_match(filename)
+        || matches!(parent_lower.as_str(), "trailers" | "extras" | "featurettes")
+    {
+        "Trailer".to_string()
+    } else if RE_COMMERCIAL.get_or_init(|| regex::Regex::new(r"(?i)\b(?:commercials?|advertisements?)\b").unwrap()).is_match(filename)
+        || matches!(parent_lower.as_str(), "commercials" | "ads")
+    {
+        "Commercial".to_string()
+    } else if RE_DOC.get_or_init(|| regex::Regex::new(r"(?i)\bdocumentar(?:y|ies)\b").unwrap()).is_match(filename)
+        || folder_chain_lower.contains("documentar")
+    {
+        "Documentary".to_string()
+    } else if RE_EDU.get_or_init(|| regex::Regex::new(r"(?i)\beducational\b").unwrap()).is_match(filename)
+        || folder_chain_lower.contains("educational")
+    {
+        "Educational".to_string()
+    } else if RE_ANIME.get_or_init(|| regex::Regex::new(r"(?i)\banime\b").unwrap()).is_match(filename)
+        || anime_folder_ctx
+    {
+        "Anime".to_string()
+    } else if RE_MVID.get_or_init(|| regex::Regex::new(r"(?i)\bmusic[_ -]?videos?\b").unwrap()).is_match(filename) {
+        "MusicVideo".to_string()
+    } else {
+        "Movie".to_string()
+    };
+
+    let (mut title, mut year) = clean_filename(filename);
+
+    // 3. Parent-folder fallback when filename is generic (e.g. `/Movies/City Lights (1931)/movie.mkv`)
+    if is_generic_filename(&title) && !parent_name.is_empty()
+        && !matches!(parent_lower.as_str(), "movies" | "films" | "media" | "videos" | "downloads" | "documentaries")
+    {
+        let (dir_title, dir_year) = clean_filename(parent_name);
+        if !dir_title.is_empty() {
+            title = dir_title;
+            year = year.or(dir_year);
+        }
     }
 
     if title.is_empty() {
@@ -2266,6 +2544,10 @@ pub async fn scan_directory(
 
         // Perform instant filename and filesystem scan
         let (title, year, media_type) = parse_filename(&path);
+        let embedded_ext_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(extract_embedded_external_id);
         let file_size = fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
 
         // Determine if matching MediaItem already exists (same title, year, and media_type)
@@ -2297,7 +2579,11 @@ pub async fn scan_directory(
                     imdb_id: None,
                 }
             } else {
-                fetch_online_metadata(&title, year, &media_type, api_key.clone(), omdb_key.clone()).await
+                let lookup_query = embedded_ext_id
+                    .as_deref()
+                    .filter(|id| id.starts_with("tmdb:"))
+                    .unwrap_or(&title);
+                fetch_online_metadata(lookup_query, year, &media_type, api_key.clone(), omdb_key.clone()).await
             };
 
             // Local reference database fallback if TMDb did not return a poster
@@ -2684,6 +2970,106 @@ mod scanner_tests {
         let (title, year) = clean_filename("Charlie Chaplin City Lights1931 Brrip   Yify");
         assert_eq!(title, "Charlie Chaplin City Lights");
         assert_eq!(year, Some(1931));
+    }
+
+    #[test]
+    fn parse_filename_covers_all_15_complex_edge_cases() {
+        // 1. Years inside movie titles & identical title/year
+        assert_eq!(
+            parse_filename(Path::new("/movies/Blade.Runner.2049.2017.1080p.mkv")),
+            ("Blade Runner 2049".to_string(), Some(2017), "Movie".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/movies/2046.2004.BluRay.mkv")),
+            ("2046".to_string(), Some(2004), "Movie".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/movies/1984 (1984).mkv")),
+            ("1984".to_string(), Some(1984), "Movie".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/movies/1917.mkv")),
+            ("1917".to_string(), None, "Movie".to_string())
+        );
+
+        // 2. Leading bracketed year & Criterion tag
+        assert_eq!(
+            parse_filename(Path::new("/movies/[1997] Perfect Blue [Criterion].mkv")),
+            ("Perfect Blue".to_string(), Some(1997), "Movie".to_string())
+        );
+
+        // 3. Embedded Plex/Jellyfin/Radarr IDs
+        assert_eq!(
+            parse_filename(Path::new("/movies/City Lights (1931) {tmdb-901}.mkv")),
+            ("City Lights".to_string(), Some(1931), "Movie".to_string())
+        );
+        assert_eq!(
+            extract_embedded_external_id("City Lights (1931) {tmdb-901}"),
+            Some("tmdb:901".to_string())
+        );
+        assert_eq!(
+            extract_embedded_external_id("Twin Peaks [imdb-tt0098936]"),
+            Some("tt0098936".to_string())
+        );
+
+        // 4 & 5. Website watermarks + French/streaming/Atmos/release-group cut
+        assert_eq!(
+            parse_filename(Path::new("/movies/www.Cpasbien.pw - Le.Parrain.TRUEFRENCH.1080p.NF.WEB-DL.Atmos-FLUX.mkv")),
+            ("Le Parrain".to_string(), None, "Movie".to_string())
+        );
+
+        // 7. Disc-split movies
+        assert_eq!(
+            parse_filename(Path::new("/movies/Satantango.1994.CD1.1080p.mkv")),
+            ("Satantango".to_string(), Some(1994), "Movie".to_string())
+        );
+
+        // 8, 9, 10. TV 1x01, multi-episode, mixed-case tags, and year inside show name
+        assert_eq!(
+            parse_filename(Path::new("/tv/Twin.Peaks.1x01.Pilot.BluRay.Hevc.mkv")),
+            ("Twin Peaks - S01E01 - Pilot".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/tv/Twin.Peaks.(1990).S01E01E02.1080p.mkv")),
+            ("Twin Peaks - S01E01-E02".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/tv/The.Vietnam.War.Part.01.1080p.mkv")),
+            ("The Vietnam War - S01E01".to_string(), None, "Episode".to_string())
+        );
+
+        // 6 & 11. Anime fansub brackets, CRC32 & absolute numbering
+        assert_eq!(
+            parse_filename(Path::new("/anime/[SubsPlease] Cowboy Bebop - 01 (1080p) [A1B2C3D4].mkv")),
+            ("Cowboy Bebop - S01E01".to_string(), None, "Episode".to_string())
+        );
+
+        // 12 & 13. macOS NFD decomposed accents, apostrophes & Roman numerals
+        assert_eq!(capitalize_title("Ame\u{0301}lie"), "Ame\u{0301}lie");
+        assert_eq!(capitalize_title("schindler's list"), "Schindler's List");
+        assert_eq!(capitalize_title("don't look up"), "Don't Look Up");
+        assert_eq!(capitalize_title("the godfather part ii"), "The Godfather Part II");
+        assert_eq!(capitalize_title("rocky iii"), "Rocky III");
+
+        // 14. Generic filename & Season-folder parent fallback
+        assert_eq!(
+            parse_filename(Path::new("/Movies/City Lights (1931)/movie.mkv")),
+            ("City Lights".to_string(), Some(1931), "Movie".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/TV/Twin Peaks/Season 1/S01E01.mkv")),
+            ("Twin Peaks - S01E01".to_string(), None, "Episode".to_string())
+        );
+
+        // 15. False-positive Trailer vs TV Show & Documentary folder inheritance
+        assert_eq!(
+            parse_filename(Path::new("/tv/Trailer.Park.Boys.S01E01.mkv")),
+            ("Trailer Park Boys - S01E01".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Documentaries/Grizzly Man (2005).mkv")),
+            ("Grizzly Man".to_string(), Some(2005), "Documentary".to_string())
+        );
     }
 
     #[test]
