@@ -10,14 +10,52 @@ pub mod os_icons;
 pub mod subtitles;
 pub mod transcoder;
 pub mod hls_server;
+pub mod tray_icons;
 
 use tauri::Manager;
 use tauri::Emitter;
 use tauri::Listener;
-use tauri::menu::{Menu, MenuItem, Submenu, CheckMenuItem};
+use tauri::menu::{Menu, MenuItem, IconMenuItem, Submenu, CheckMenuItem};
 
 pub struct RecentHistory {
     pub items: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+/// Cross-platform clipboard writer (zero extra crate dependencies) used by the tray's "Copy LAN Stream URL".
+fn copy_text_to_os_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    drop(stdin);
+                    if child.wait().map(|s| s.success()).unwrap_or(false) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -78,15 +116,99 @@ pub fn run() {
                 });
             }
 
-            let status_item = MenuItem::with_id(&handle, "status", "Szklana Skryznka: Idle", false, None::<&str>).unwrap();
-            let progress_item = MenuItem::with_id(&handle, "progress", "", false, None::<&str>).unwrap();
-            let watched_path_item = MenuItem::with_id(&handle, "watched_path", "Watched: None", false, None::<&str>).unwrap();
-            let tmdb_status_item = MenuItem::with_id(&handle, "tmdb_status", "TMDb: Checking...", false, None::<&str>).unwrap();
-            let anilist_status_item = MenuItem::with_id(&handle, "anilist_status", "AniList: Checking...", false, None::<&str>).unwrap();
-            let omdb_status_item = MenuItem::with_id(&handle, "omdb_status", "OMDb: Checking...", false, None::<&str>).unwrap();
+            // --- Broadcast Header (Live On Air & Up Next) ---
+            let on_air_item = IconMenuItem::with_id(
+                &handle,
+                "on_air_status",
+                "Standby — No Program On Air",
+                false,
+                Some(tray_icons::orb_slate()),
+                None::<&str>,
+            ).unwrap();
+            let up_next_item = IconMenuItem::with_id(
+                &handle,
+                "up_next_status",
+                "Up Next: None Scheduled",
+                false,
+                Some(tray_icons::orb_cyan()),
+                None::<&str>,
+            ).unwrap();
 
+            // --- One-Click Broadcast Actions ---
+            let open_web_player_item = IconMenuItem::with_id(
+                &handle,
+                "open_web_player",
+                "Open Web Player (Browser)",
+                true,
+                Some(tray_icons::web_player_icon()),
+                None::<&str>,
+            ).unwrap();
+            let copy_lan_url_item = IconMenuItem::with_id(
+                &handle,
+                "copy_lan_url",
+                "Copy LAN Stream URL",
+                true,
+                Some(tray_icons::copy_link_icon()),
+                None::<&str>,
+            ).unwrap();
+            let open_tv_window_item = IconMenuItem::with_id(
+                &handle,
+                "open_tv_window",
+                "Open TV Window",
+                true,
+                Some(tray_icons::tv_window_icon()),
+                None::<&str>,
+            ).unwrap();
+            let stop_transcode_item = IconMenuItem::with_id(
+                &handle,
+                "stop_transcode",
+                "Stop Live Transcode",
+                true,
+                Some(tray_icons::stop_badge_icon()),
+                None::<&str>,
+            ).unwrap();
+
+            // --- Library & Background Worker Status ---
+            let status_item = IconMenuItem::with_id(
+                &handle,
+                "status",
+                "Szklana Skryznka: Idle",
+                false,
+                Some(tray_icons::orb_emerald()),
+                None::<&str>,
+            ).unwrap();
+            let progress_item = MenuItem::with_id(&handle, "progress", "Ready", false, None::<&str>).unwrap();
+            let watched_path_item = IconMenuItem::with_id(
+                &handle,
+                "watched_path",
+                "Watched: None",
+                false,
+                Some(tray_icons::folder_badge_icon()),
+                None::<&str>,
+            ).unwrap();
+            let scan_now_item = IconMenuItem::with_id(
+                &handle,
+                "scan_now",
+                "Scan Watched Folders Now",
+                true,
+                Some(tray_icons::orb_cyan()),
+                None::<&str>,
+            ).unwrap();
             let pause_scans_item = CheckMenuItem::with_id(&handle, "pause_scans", "Pause Background Scans", true, false, None::<&str>).unwrap();
+            let offline_mode_item = CheckMenuItem::with_id(&handle, "offline_mode", "Offline Mode (No Internet Calls)", true, false, None::<&str>).unwrap();
 
+            // --- Metadata Providers Submenu (declutters top level) ---
+            let providers_submenu = Submenu::with_id(&handle, "providers_menu", "Metadata Providers", true).unwrap();
+            let tmdb_status_item = IconMenuItem::with_id(&handle, "tmdb_status", "TMDb: Checking...", false, Some(tray_icons::orb_slate()), None::<&str>).unwrap();
+            let tvdb_status_item = IconMenuItem::with_id(&handle, "tvdb_status", "TheTVDB: Checking...", false, Some(tray_icons::orb_slate()), None::<&str>).unwrap();
+            let anilist_status_item = IconMenuItem::with_id(&handle, "anilist_status", "AniList: Checking...", false, Some(tray_icons::orb_slate()), None::<&str>).unwrap();
+            let omdb_status_item = IconMenuItem::with_id(&handle, "omdb_status", "OMDb: Checking...", false, Some(tray_icons::orb_slate()), None::<&str>).unwrap();
+            let _ = providers_submenu.append(&tmdb_status_item);
+            let _ = providers_submenu.append(&tvdb_status_item);
+            let _ = providers_submenu.append(&anilist_status_item);
+            let _ = providers_submenu.append(&omdb_status_item);
+
+            // --- Recent Analyses Submenu ---
             let history_submenu = Submenu::with_id(&handle, "history", "Recent Analyses", true).unwrap();
             let recent_1 = MenuItem::with_id(&handle, "recent_1", "None", true, None::<&str>).unwrap();
             let recent_2 = MenuItem::with_id(&handle, "recent_2", "None", true, None::<&str>).unwrap();
@@ -95,24 +217,56 @@ pub fn run() {
             let _ = history_submenu.append(&recent_2);
             let _ = history_submenu.append(&recent_3);
 
+            // --- Quick Navigation Submenu ---
+            let nav_submenu = Submenu::with_id(&handle, "go_to_menu", "Go To", true).unwrap();
+            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_onair", "On Air", true, Some(tray_icons::orb_onair()), None::<&str>).unwrap());
+            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_grid", "The Grid", true, Some(tray_icons::orb_emerald()), None::<&str>).unwrap());
+            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_library", "Library", true, Some(tray_icons::orb_cyan()), None::<&str>).unwrap());
+            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_health", "Health & Stats", true, Some(tray_icons::orb_amber()), None::<&str>).unwrap());
+            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_settings", "Settings", true, Some(tray_icons::orb_indigo()), None::<&str>).unwrap());
+
             let tray_menu = Menu::with_items(&handle, &[
+                &on_air_item,
+                &up_next_item,
+                &tauri::menu::PredefinedMenuItem::separator(&handle).unwrap(),
+                &open_web_player_item,
+                &copy_lan_url_item,
+                &open_tv_window_item,
+                &stop_transcode_item,
+                &tauri::menu::PredefinedMenuItem::separator(&handle).unwrap(),
                 &status_item,
                 &progress_item,
                 &watched_path_item,
-                &tauri::menu::PredefinedMenuItem::separator(&handle).unwrap(),
-                &tmdb_status_item,
-                &anilist_status_item,
-                &omdb_status_item,
+                &scan_now_item,
                 &pause_scans_item,
+                &offline_mode_item,
+                &providers_submenu,
                 &history_submenu,
                 &tauri::menu::PredefinedMenuItem::separator(&handle).unwrap(),
-                &MenuItem::with_id(&handle, "open", "Open Szklana Skryznka", true, None::<&str>).unwrap(),
-                &MenuItem::with_id(&handle, "quit", "Quit", true, None::<&str>).unwrap(),
+                &nav_submenu,
+                &IconMenuItem::with_id(&handle, "open", "Open Szklana Skryznka", true, Some(tray_icons::open_app_icon()), None::<&str>).unwrap(),
+                &IconMenuItem::with_id(&handle, "quit", "Quit", true, Some(tray_icons::stop_badge_icon()), None::<&str>).unwrap(),
             ]).unwrap();
 
             let _tray = tauri::tray::TrayIconBuilder::with_id("main-tray")
                 .icon(tray_image)
                 .menu(&tray_menu)
+                .show_menu_on_left_click(cfg!(target_os = "macos"))
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event {
+                        if !cfg!(target_os = "macos") {
+                            let app = tray.app_handle();
+                            if let Some(window) = app.get_webview_window("main") {
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                        }
+                    }
+                })
                 .build(app)?;
 
             // Listen to scan-progress event to display initial importation stats inside the status tray
@@ -457,18 +611,23 @@ pub fn run() {
                 // Spawn background worker thread for quality score processing
                 let worker_pool = pool.clone();
                 let worker_handle = handle.clone();
+                let on_air_item_clone = on_air_item.clone();
+                let up_next_item_clone = up_next_item.clone();
                 let status_item_clone = status_item.clone();
                 let progress_item_clone = progress_item.clone();
                 let tmdb_status_item_clone = tmdb_status_item.clone();
+                let tvdb_status_item_clone = tvdb_status_item.clone();
                 let anilist_status_item_clone = anilist_status_item.clone();
                 let omdb_status_item_clone = omdb_status_item.clone();
                 let pause_scans_item_clone = pause_scans_item.clone();
+                let offline_mode_item_clone = offline_mode_item.clone();
                 let recent_1_clone = recent_1.clone();
                 let recent_2_clone = recent_2.clone();
                 let recent_3_clone = recent_3.clone();
 
                 tauri::async_runtime::spawn(async move {
                     let mut last_poster_sweep: Option<std::time::Instant> = None;
+                    let mut last_broadcast_tray_tick: Option<std::time::Instant> = None;
                     let mut poster_cooldowns: std::collections::HashMap<String, std::time::Instant> = std::collections::HashMap::new();
                     let mut last_api_fingerprint: (Option<String>, Option<String>) = (None, None);
                     let mut failed_av1_files: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -478,8 +637,16 @@ pub fn run() {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-                        // Check Connection Statuses
+                        // Check Offline Mode & API Connection Statuses
+                        let offline_val: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'offline_mode'")
+                            .fetch_optional(&worker_pool)
+                            .await
+                            .unwrap_or(None);
+                        let is_offline = offline_val.as_deref() == Some("true");
+                        let _ = offline_mode_item_clone.set_checked(is_offline);
+
                         let tmdb_key = secrets::get_secret(&worker_pool, "tmdb_api_key").await;
+                        let tvdb_key = secrets::get_secret(&worker_pool, "tvdb_api_key").await;
                         let anilist_key = secrets::get_secret(&worker_pool, "anilist_api_key").await;
                         let omdb_key = secrets::get_secret(&worker_pool, "omdb_api_key").await;
 
@@ -491,25 +658,68 @@ pub fn run() {
                             last_poster_sweep = None;
                         }
 
-                        let tmdb_status = if tmdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
-                            "TMDb: Connected ✓"
-                        } else {
-                            "TMDb: Not Configured ✗"
+                        let update_provider = |item: &IconMenuItem<tauri::Wry>, name: &str, configured: bool| {
+                            if is_offline {
+                                let _ = item.set_text(format!("{}: Offline Mode", name));
+                                let _ = item.set_icon(Some(tray_icons::orb_amber()));
+                            } else if configured {
+                                let _ = item.set_text(format!("{}: Connected", name));
+                                let _ = item.set_icon(Some(tray_icons::orb_emerald()));
+                            } else {
+                                let _ = item.set_text(format!("{}: Not Configured", name));
+                                let _ = item.set_icon(Some(tray_icons::orb_rose()));
+                            }
                         };
-                        let anilist_status = if anilist_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
-                            "AniList: Connected ✓"
-                        } else {
-                            "AniList: Not Configured ✗"
-                        };
-                        let omdb_status = if omdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
-                            "OMDb: Connected ✓"
-                        } else {
-                            "OMDb: Not Configured ✗"
-                        };
+                        update_provider(&tmdb_status_item_clone, "TMDb", tmdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false));
+                        update_provider(&tvdb_status_item_clone, "TheTVDB", tvdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false));
+                        update_provider(&anilist_status_item_clone, "AniList", anilist_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false));
+                        update_provider(&omdb_status_item_clone, "OMDb", omdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false));
 
-                        let _ = tmdb_status_item_clone.set_text(tmdb_status);
-                        let _ = anilist_status_item_clone.set_text(anilist_status);
-                        let _ = omdb_status_item_clone.set_text(omdb_status);
+                        // Update Live Broadcast ("On Air" & "Up Next") tray header every ~10 seconds
+                        if last_broadcast_tray_tick.map(|t| t.elapsed() >= std::time::Duration::from_secs(10)).unwrap_or(true) {
+                            last_broadcast_tray_tick = Some(std::time::Instant::now());
+                            let now_utc = chrono::Utc::now();
+                            let active_ch_id: String = sqlx::query_scalar("SELECT id FROM channels ORDER BY created_at ASC LIMIT 1")
+                                .fetch_optional(&worker_pool)
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or_else(|| "chan_default".to_string());
+                            if let Ok(state) = playout::get_playout_state(&worker_pool, &active_ch_id, now_utc).await {
+                                if let Some(ref active) = state.active_entry {
+                                    let rem_min = (active.entry.end_time - now_utc).num_minutes().max(0);
+                                    let short_title: String = if active.item_title.chars().count() > 28 {
+                                        format!("{}…", active.item_title.chars().take(27).collect::<String>())
+                                    } else {
+                                        active.item_title.clone()
+                                    };
+                                    let label = format!("ON AIR: {} ({}m left)", short_title, rem_min);
+                                    let _ = on_air_item_clone.set_text(&label);
+                                    let _ = on_air_item_clone.set_icon(Some(tray_icons::orb_onair()));
+                                    if let Some(tray) = worker_handle.tray_by_id("main-tray") {
+                                        let _ = tray.set_tooltip(Some(format!("Szklana Skryznka — {}", label)));
+                                    }
+                                } else {
+                                    let _ = on_air_item_clone.set_text("Standby — No Program On Air");
+                                    let _ = on_air_item_clone.set_icon(Some(tray_icons::orb_slate()));
+                                    if let Some(tray) = worker_handle.tray_by_id("main-tray") {
+                                        let _ = tray.set_tooltip(Some("Szklana Skryznka — Standby"));
+                                    }
+                                }
+
+                                if let Some(ref next) = state.next_entry {
+                                    let start_hhmm = next.entry.start_time.with_timezone(&chrono::Local).format("%H:%M").to_string();
+                                    let short_next: String = if next.item_title.chars().count() > 24 {
+                                        format!("{}…", next.item_title.chars().take(23).collect::<String>())
+                                    } else {
+                                        next.item_title.clone()
+                                    };
+                                    let _ = up_next_item_clone.set_text(format!("Up Next: {} ({})", short_next, start_hhmm));
+                                } else {
+                                    let _ = up_next_item_clone.set_text("Up Next: None Scheduled");
+                                }
+                            }
+                        }
 
                         // Check if low resource mode/pause is enabled
                         let pause_scans: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'pause_background_scans'")
@@ -1386,18 +1596,118 @@ pub fn run() {
              Ok(())
          })
          .on_menu_event(|app, event| {
-             if event.id() == "tmdb_api_key" {
+             let id = event.id().0.as_str();
+             if id == "tmdb_api_key" {
                  let _ = app.emit("menu-set-api-key", ());
-             } else if event.id() == "purge_database" {
+             } else if id == "purge_database" {
                  let _ = app.emit("menu-purge-database", ());
-             } else if event.id() == "open" {
+             } else if id == "open" {
                  if let Some(window) = app.get_webview_window("main") {
                      let _ = window.show();
                      let _ = window.set_focus();
                  }
-             } else if event.id() == "quit" {
+             } else if id == "quit" {
                  app.exit(0);
-             } else if event.id() == "pause_scans" {
+             } else if id == "open_web_player" {
+                 use tauri_plugin_opener::OpenerExt;
+                 let _ = app.opener().open_url("http://127.0.0.1:8098/player", None::<&str>);
+             } else if id == "copy_lan_url" {
+                 let lan_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+                     .and_then(|s| {
+                         s.connect("8.8.8.8:80")?;
+                         s.local_addr()
+                     })
+                     .map(|addr| addr.ip().to_string())
+                     .unwrap_or_else(|_| "127.0.0.1".to_string());
+                 let url = format!("http://{}:8098/player", lan_ip);
+                 let url_for_clip = url.clone();
+                 let handle = app.clone();
+                 std::thread::spawn(move || {
+                     let copied = copy_text_to_os_clipboard(&url_for_clip);
+                     let msg = if copied {
+                         format!("Copied LAN Stream URL: {}", url_for_clip)
+                     } else {
+                         format!("LAN Stream URL: {}", url_for_clip)
+                     };
+                     let _ = handle.emit("tray-toast", serde_json::json!({ "message": msg, "level": "success" }));
+                 });
+             } else if id == "open_tv_window" {
+                 if let Some(win) = app.get_webview_window("tv-client") {
+                     let _ = win.show();
+                     let _ = win.set_focus();
+                 } else {
+                     let _ = tauri::WebviewWindowBuilder::new(
+                         app,
+                         "tv-client",
+                         tauri::WebviewUrl::App("/?view=tv&channel=chan_default".into()),
+                     )
+                     .title("Szklana Skryznka - Live TV")
+                     .inner_size(960.0, 540.0)
+                     .resizable(true)
+                     .build();
+                 }
+             } else if id == "stop_transcode" {
+                 let handle = app.clone();
+                 tauri::async_runtime::spawn(async move {
+                     if let Some(state) = handle.try_state::<commands::TranscoderState>() {
+                         let mut lock = state.process.lock().await;
+                         transcoder::kill_transcoder_locked(&mut lock, &state.process_group_id).await;
+                     }
+                     let _ = handle.emit("tray-toast", serde_json::json!({
+                         "message": "Live HLS transcode stopped",
+                         "level": "info"
+                     }));
+                 });
+             } else if id == "scan_now" {
+                 let handle = app.clone();
+                 tauri::async_runtime::spawn(async move {
+                     let pool = handle.state::<sqlx::SqlitePool>();
+                     let paths_str: String = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'scanned_paths'")
+                         .fetch_optional(&*pool)
+                         .await
+                         .ok()
+                         .flatten()
+                         .unwrap_or_default();
+                     let dirs: Vec<String> = paths_str
+                         .split(',')
+                         .map(|s| s.trim().to_string())
+                         .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
+                         .collect();
+                     if dirs.is_empty() {
+                         let _ = handle.emit("tray-toast", serde_json::json!({
+                             "message": "No watched folders configured in Settings",
+                             "level": "info"
+                         }));
+                         return;
+                     }
+                     let _ = handle.emit("tray-toast", serde_json::json!({
+                         "message": format!("Scanning {} watched folder(s)...", dirs.len()),
+                         "level": "info"
+                     }));
+                     for dir in dirs {
+                         let _ = scanner::scan_directory(&handle, &pool, &dir).await;
+                     }
+                     let _ = handle.emit("library-updated", ());
+                 });
+             } else if id == "offline_mode" {
+                 let handle = app.clone();
+                 tauri::async_runtime::spawn(async move {
+                     let pool = handle.state::<sqlx::SqlitePool>();
+                     let val: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'offline_mode'")
+                         .fetch_optional(&*pool)
+                         .await
+                         .unwrap_or(None);
+                     let new_val = if val.as_deref() == Some("true") { "false" } else { "true" };
+                     let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('offline_mode', $1)")
+                         .bind(new_val)
+                         .execute(&*pool)
+                         .await;
+                     let _ = handle.emit("tray-toast", serde_json::json!({
+                         "message": if new_val == "true" { "Offline Mode enabled (no external requests)" } else { "Offline Mode disabled (online metadata active)" },
+                         "level": "info"
+                     }));
+                 });
+             } else if id == "pause_scans" {
                  let handle = app.clone();
                  tauri::async_runtime::spawn(async move {
                      let pool = handle.state::<sqlx::SqlitePool>();
@@ -1411,18 +1721,24 @@ pub fn run() {
                          .execute(&*pool)
                          .await;
                  });
-             } else if event.id() == "recent_1" || event.id() == "recent_2" || event.id() == "recent_3" {
-                 let id_str = event.id().0.as_str();
+             } else if let Some(tab) = id.strip_prefix("nav_") {
+                 if let Some(window) = app.get_webview_window("main") {
+                     let _ = window.show();
+                     let _ = window.set_focus();
+                 }
+                 let _ = app.emit("tray-navigate", tab);
+             } else if id == "recent_1" || id == "recent_2" || id == "recent_3" {
                  let history = app.state::<RecentHistory>();
-                  let item_id = {
-                      let items = history.items.lock().unwrap_or_else(|e| e.into_inner());
-                      items.iter().find(|(menu_id, _)| menu_id == id_str).map(|(_, item_id)| item_id.clone())
-                  };
+                 let item_id = {
+                     let items = history.items.lock().unwrap_or_else(|e| e.into_inner());
+                     items.iter().find(|(menu_id, _)| menu_id == id).map(|(_, item_id)| item_id.clone())
+                 };
 
                  if let Some(item_id) = item_id {
                      if let Some(window) = app.get_webview_window("main") {
                          let _ = window.show();
                          let _ = window.set_focus();
+                         let _ = app.emit("tray-navigate", "library");
                          let _ = app.emit("select-media-item", item_id);
                      }
                  }
@@ -1550,7 +1866,7 @@ async fn evaluate_visual_quality<R: tauri::Runtime>(
     file_path: &str,
     duration: i32,
     filename: &str,
-    status_item: &MenuItem<R>,
+    status_item: &IconMenuItem<R>,
     progress_item: &MenuItem<R>,
     app_handle: &tauri::AppHandle<R>,
     pool: &sqlx::SqlitePool,

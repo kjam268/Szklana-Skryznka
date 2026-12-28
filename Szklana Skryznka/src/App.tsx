@@ -1,5 +1,6 @@
 import { useEffect, useState, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Sidebar } from "./components/Sidebar";
 import { SplashScreen } from "./pages/SplashScreen";
 import { OnAir } from "./pages/OnAir";
@@ -72,14 +73,41 @@ function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // Listen for switch-tab events from subcomponents
+  // Listen for switch-tab events from subcomponents and tray-navigate events from the OS tray menu
   useEffect(() => {
     const handleSwitchTab = (e: Event) => {
       const customEvent = e as CustomEvent;
       if (customEvent.detail) setActiveTab(customEvent.detail);
     };
     window.addEventListener("switch-tab", handleSwitchTab);
-    return () => window.removeEventListener("switch-tab", handleSwitchTab);
+
+    let unlistenNav: (() => void) | null = null;
+    let unlistenToast: (() => void) | null = null;
+    let cancelled = false;
+    (async () => {
+      const u1 = await listen<string>("tray-navigate", (event) => {
+        if (event.payload) setActiveTab(event.payload);
+      });
+      const u2 = await listen<{ message: string; level?: "info" | "success" | "error" }>("tray-toast", (event) => {
+        if (event.payload?.message) {
+          useNotificationStore.getState().showToast(event.payload.message, event.payload.level || "info");
+        }
+      });
+      if (cancelled) {
+        u1();
+        u2();
+      } else {
+        unlistenNav = u1;
+        unlistenToast = u2;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("switch-tab", handleSwitchTab);
+      if (unlistenNav) unlistenNav();
+      if (unlistenToast) unlistenToast();
+    };
   }, []);
 
   // Bare TV client view

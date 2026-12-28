@@ -243,6 +243,14 @@ export const Grid: React.FC = () => {
     });
   }, [weekDays, scheduleEntries]);
 
+  const getShowName = (title: string) => {
+    const match = title.match(/^(.*?) - S\d{2}E\d{2}/i);
+    if (match) {
+      return match[1].trim();
+    }
+    return title;
+  };
+
   const deferredSearchQuery = useDeferredValue(searchQuery);
 
   // Memoize Library drawer render list so drag-over never re-filters 15k+ items
@@ -351,14 +359,6 @@ export const Grid: React.FC = () => {
 
   const getFallbackPosterUrl = (_itemId: string) => {
     return "/no_poster_black.svg";
-  };
-
-  const getShowName = (title: string) => {
-    const match = title.match(/^(.*?) - S\d{2}E\d{2}/i);
-    if (match) {
-      return match[1].trim();
-    }
-    return title;
   };
 
   const parseEpisodeTitle = (title: string) => {
