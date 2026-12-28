@@ -349,7 +349,18 @@ pub async fn fetch_omdb_ratings_with_id(
 
 /// Multi-signal TMDb candidate scorer: ranks candidates by normalized title/original_title overlap,
 /// release year proximity, poster presence, and vote count instead of blindly picking `results[0]`.
+#[cfg(test)]
 pub(crate) fn score_tmdb_candidate(candidate: &Value, query: &str, target_year: Option<i32>) -> f64 {
+    score_tmdb_candidate_ex(candidate, query, target_year, false, &[])
+}
+
+pub(crate) fn score_tmdb_candidate_ex(
+    candidate: &Value,
+    query: &str,
+    target_year: Option<i32>,
+    prefer_documentary: bool,
+    context_keywords: &[String],
+) -> f64 {
     let norm = |s: &str| -> String {
         s.to_lowercase()
             .chars()
@@ -403,7 +414,32 @@ pub(crate) fn score_tmdb_candidate(candidate: &Value, query: &str, target_year: 
     let votes = candidate["vote_count"].as_f64().unwrap_or(0.0);
     let pop_bonus = (votes + 1.0).ln().min(8.0);
 
-    best_title_score + year_score + poster_bonus + pop_bonus
+    // Boost TMDb Documentary genre (ID 99) when filename/folder indicates a documentary
+    let doc_bonus = if prefer_documentary {
+        let is_doc = candidate["genre_ids"]
+            .as_array()
+            .map(|arr| arr.iter().any(|v| v.as_i64() == Some(99)))
+            .unwrap_or(false);
+        if is_doc { 25.0 } else { 0.0 }
+    } else {
+        0.0
+    };
+
+    // Context/presenter keyword bonus (e.g. "attenborough" in path matching TMDb overview/title)
+    let mut ctx_bonus = 0.0_f64;
+    if !context_keywords.is_empty() {
+        let overview_l = candidate["overview"].as_str().unwrap_or("").to_lowercase();
+        let title_l = candidate["title"]
+            .as_str()
+            .or_else(|| candidate["name"].as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if context_keywords.iter().any(|kw| overview_l.contains(kw) || title_l.contains(kw)) {
+            ctx_bonus = 15.0;
+        }
+    }
+
+    best_title_score + year_score + poster_bonus + pop_bonus + doc_bonus + ctx_bonus
 }
 
 /// Native AniList GraphQL lookup for Anime & Animation (works without an API key; optional Bearer token).
@@ -744,7 +780,7 @@ pub async fn fetch_thetvdb_metadata(
     })
 }
 
-/// Fetch metadata from TMDB if API key is present, otherwise fallback to TVmaze, Jikan, or high quality mock data
+/// Fetch metadata from TMDB if API key is present, otherwise fallback to TVmaze, Jikan, or high quality mock data.
 pub async fn fetch_online_metadata(
     title: &str,
     year: Option<i32>,
@@ -752,7 +788,20 @@ pub async fn fetch_online_metadata(
     api_key: Option<String>,
     omdb_key: Option<String>,
 ) -> OnlineMetadata {
-    let mut metadata = fetch_raw_online_metadata(title, year, media_type, api_key).await;
+    fetch_online_metadata_with_path(title, year, media_type, api_key, omdb_key, None).await
+}
+
+/// Context-aware metadata lookup that compiles the best query order from BOTH the media title
+/// and its parent/grandparent folder path (inheriting folder years, boxset series names, and documentary signals).
+pub async fn fetch_online_metadata_with_path(
+    title: &str,
+    year: Option<i32>,
+    media_type: &str,
+    api_key: Option<String>,
+    omdb_key: Option<String>,
+    file_path: Option<&str>,
+) -> OnlineMetadata {
+    let mut metadata = fetch_raw_online_metadata(title, year, media_type, api_key, file_path).await;
 
     // Get ratings from OMDB if key is configured (prefer exact imdb_id cross-link from TMDb to avoid wrong-remake matches)
     if let Some(ref o_key) = omdb_key {
@@ -776,11 +825,402 @@ pub async fn fetch_online_metadata(
     metadata
 }
 
+/// Compiled search profile weighing both the media filename/title and parent/grandparent folder context.
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledSearchHint {
+    pub queries: Vec<(String, Option<i32>)>,
+    pub effective_year: Option<i32>,
+    pub prefer_documentary: bool,
+    pub context_keywords: Vec<String>,
+}
+
+/// Checks sidecar `.nfo` files (`<video>.nfo` or `<stem>.nfo`) for an exact TMDb URL or IMDb `tt...` ID.
+fn extract_id_from_sidecar_nfo(file_path: &str) -> Option<String> {
+    let p = Path::new(file_path);
+    let mut candidates = vec![PathBuf::from(format!("{}.nfo", file_path))];
+    let stem_nfo = p.with_extension("nfo");
+    if stem_nfo != candidates[0] {
+        candidates.push(stem_nfo);
+    }
+
+    static RE_NFO_TMDB: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_NFO_IMDB: OnceLock<regex::Regex> = OnceLock::new();
+    let re_tmdb = RE_NFO_TMDB.get_or_init(|| {
+        regex::Regex::new(r"(?i)themoviedb\.org/(movie|tv)/(\d+)").unwrap()
+    });
+    let re_imdb = RE_NFO_IMDB.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(tt\d{7,9})\b").unwrap()
+    });
+
+    for cand in candidates {
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.len() > 64 * 1024 {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&cand) {
+                if let Some(c) = re_tmdb.captures(&text) {
+                    return Some(format!("tmdb:{}:{}", c[1].to_lowercase(), &c[2]));
+                }
+                if let Some(c) = re_imdb.captures(&text) {
+                    return Some(c[1].to_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Compiles the smartest ordered TMDb search queries by weighing both the media title and its
+/// parent/grandparent folder (e.g. preferring `The Trials of Life (1990)` over cryptic `01 Arriving`
+/// or `gm_dvdrip`, while keeping specific filenames first inside anthology/generic folders).
+pub(crate) fn compile_search_hint(
+    search_title: &str,
+    year: Option<i32>,
+    media_type: &str,
+    file_path: Option<&str>,
+) -> CompiledSearchHint {
+    // Extract series prefix if title still carries `X of Y` / `S01E01`
+    let base_query = if let Some((show_part, _, _)) = clean_tv_filename(search_title, false) {
+        if !show_part.is_empty() { show_part } else { search_title.to_string() }
+    } else {
+        search_title.to_string()
+    };
+
+    let (cleaned_query, extracted_year) = clean_filename(&base_query);
+    let primary_file_q = if cleaned_query.trim().is_empty() {
+        base_query.trim().to_string()
+    } else {
+        cleaned_query
+    };
+    let stripped_file_q = strip_network_and_presenter_prefix(&primary_file_q);
+
+    // Inspect parent & grandparent folders when a real file_path is available
+    let mut folder_title_opt: Option<String> = None;
+    let mut folder_year_opt: Option<i32> = None;
+    let mut folder_chain_lower = String::new();
+    let mut folder_is_multi_video_series = false;
+
+    if let Some(fp) = file_path {
+        let p = Path::new(fp);
+        let parent_name = p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
+        let grandparent_name = p
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        folder_chain_lower = format!("{} {}", parent_name.to_lowercase(), grandparent_name.to_lowercase());
+
+        let show_dir = if (is_season_folder_name(parent_name)
+            || (is_same_normalized_name(parent_name, p.file_stem().and_then(|s| s.to_str()).unwrap_or(""))
+                && is_explicit_tv_series_folder(grandparent_name)))
+            && !grandparent_name.is_empty()
+        {
+            grandparent_name
+        } else {
+            parent_name
+        };
+
+        if !is_generic_or_collection_folder(show_dir) {
+            let (ft, fy) = clean_folder_title(show_dir);
+            if !ft.is_empty() {
+                folder_title_opt = Some(ft);
+                folder_year_opt = fy;
+            }
+            if let Some(parent_dir) = p.parent() {
+                folder_is_multi_video_series = count_video_files_in_dir(parent_dir) >= 2;
+            }
+        }
+    }
+
+    let effective_year = year.or(extracted_year).or(folder_year_opt);
+
+    // Detect documentary intent from media_type, title, or folder chain
+    let combined_lower = format!("{} {}", search_title.to_lowercase(), folder_chain_lower);
+    let prefer_documentary = media_type == "Documentary"
+        || combined_lower.contains("documentar")
+        || combined_lower.contains("attenborough")
+        || combined_lower.contains("bbc")
+        || combined_lower.contains("natgeo")
+        || combined_lower.contains("national geographic")
+        || combined_lower.contains("imax")
+        || combined_lower.contains("pbs")
+        || combined_lower.contains("arte")
+        || combined_lower.contains("planet earth")
+        || combined_lower.contains("living planet")
+        || combined_lower.contains("life on earth")
+        || combined_lower.contains("trials of life");
+
+    // Decide whether the parent folder title makes MORE sense as the primary TMDb query
+    let filename_is_cryptic = stripped_file_q.len() <= 4
+        || is_generic_filename(&stripped_file_q)
+        || (stripped_file_q.split_whitespace().count() == 1 && folder_year_opt.is_some());
+
+    let folder_preferred_first = match &folder_title_opt {
+        Some(ft) => {
+            let ft_lower = ft.to_lowercase();
+            let file_lower = stripped_file_q.to_lowercase();
+            let file_already_has_folder = file_lower.contains(&ft_lower);
+            filename_is_cryptic
+                || (folder_is_multi_video_series && !file_already_has_folder)
+        }
+        None => false,
+    };
+
+    let mut seen_q = std::collections::HashSet::<(String, Option<i32>)>::new();
+    let mut queries: Vec<(String, Option<i32>)> = Vec::new();
+    let mut push_q = |q: String, y: Option<i32>| {
+        let trimmed = q.trim().to_string();
+        if trimmed.len() >= 2 && seen_q.insert((trimmed.to_lowercase(), y)) {
+            queries.push((trimmed, y));
+        }
+    };
+
+    let push_title_variants = |title_str: &str, push_fn: &mut dyn FnMut(String, Option<i32>)| {
+        let stripped = strip_network_and_presenter_prefix(title_str);
+        if let Some(y) = effective_year {
+            push_fn(title_str.to_string(), Some(y));
+        }
+        push_fn(title_str.to_string(), None);
+
+        if stripped.to_lowercase() != title_str.to_lowercase() {
+            if let Some(y) = effective_year {
+                push_fn(stripped.clone(), Some(y));
+            }
+            push_fn(stripped.clone(), None);
+        }
+
+        // Strip leading track number ("01 Are We Changing Planet Earth" -> "Are We Changing Planet Earth")
+        static RE_LEAD_TRACK: OnceLock<regex::Regex> = OnceLock::new();
+        let re_lead = RE_LEAD_TRACK.get_or_init(|| regex::Regex::new(r"^0*\d{1,2}\s+(.+)$").unwrap());
+        if let Some(caps) = re_lead.captures(&stripped) {
+            let no_num = caps[1].trim().to_string();
+            if no_num.len() >= 3 {
+                if let Some(y) = effective_year {
+                    push_fn(no_num.clone(), Some(y));
+                }
+                push_fn(no_num, None);
+            }
+        }
+
+        let words: Vec<&str> = stripped.split_whitespace().collect();
+        if words.len() >= 3 {
+            for skip in 1..=2.min(words.len() - 1) {
+                let sub = words[skip..].join(" ");
+                if sub.len() >= 3 {
+                    if let Some(y) = effective_year {
+                        push_fn(sub.clone(), Some(y));
+                    }
+                    push_fn(sub, None);
+                }
+            }
+        }
+        if words.len() >= 5 {
+            for take_n in [4usize, 3, 2] {
+                if take_n < words.len() {
+                    let head = words[..take_n].join(" ");
+                    if head.len() >= 4 {
+                        push_fn(head, None);
+                    }
+                }
+            }
+        }
+    };
+
+    if folder_preferred_first {
+        if let Some(ref ft) = folder_title_opt {
+            push_title_variants(ft, &mut push_q);
+        }
+        push_title_variants(&primary_file_q, &mut push_q);
+    } else {
+        push_title_variants(&primary_file_q, &mut push_q);
+        if let Some(ref ft) = folder_title_opt {
+            push_title_variants(ft, &mut push_q);
+        }
+    }
+
+    let mut context_keywords = Vec::new();
+    if combined_lower.contains("attenborough") || combined_lower.contains("attenbrough") {
+        context_keywords.push("attenborough".to_string());
+    }
+    if combined_lower.contains("bbc") {
+        context_keywords.push("bbc".to_string());
+    }
+    if combined_lower.contains("darwin") {
+        context_keywords.push("darwin".to_string());
+    }
+
+    CompiledSearchHint {
+        queries,
+        effective_year,
+        prefer_documentary,
+        context_keywords,
+    }
+}
+
+/// Scores a Wikipedia search result page (title + short description) for media relevance.
+fn score_wikipedia_page(
+    page_title: &str,
+    description: &str,
+    query: &str,
+    target_year: Option<i32>,
+    prefer_doc: bool,
+) -> f64 {
+    let norm = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let q_norm = norm(query);
+    let t_norm = norm(page_title);
+    let d_lower = description.to_lowercase();
+
+    let q_tokens: std::collections::HashSet<&str> = q_norm.split_whitespace().collect();
+    let t_tokens: std::collections::HashSet<&str> = t_norm.split_whitespace().collect();
+    let inter = q_tokens.intersection(&t_tokens).count() as f64;
+    let union = q_tokens.union(&t_tokens).count().max(1) as f64;
+    let title_score = if t_norm == q_norm { 60.0 } else { (inter / union) * 55.0 };
+
+    let is_media_desc = d_lower.contains("film")
+        || d_lower.contains("documentary")
+        || d_lower.contains("television")
+        || d_lower.contains("tv series")
+        || d_lower.contains("miniseries")
+        || d_lower.contains("mini-series")
+        || d_lower.contains("programme")
+        || d_lower.contains("special")
+        || d_lower.contains("attenborough")
+        || d_lower.contains("bbc");
+    let media_bonus = if is_media_desc {
+        if prefer_doc && d_lower.contains("documentary") { 30.0 } else { 20.0 }
+    } else {
+        -15.0
+    };
+
+    let year_bonus = target_year
+        .map(|y| {
+            let ys = y.to_string();
+            if page_title.contains(&ys) || description.contains(&ys) { 25.0 } else { 0.0 }
+        })
+        .unwrap_or(0.0);
+
+    title_score + media_bonus + year_bonus
+}
+
+/// Extracts `(tmdb_tv_id, tmdb_movie_id, imdb_id)` from a Wikidata entity's `claims` object.
+/// - `P4983`: TMDb TV series ID
+/// - `P4947`: TMDb Movie ID
+/// - `P345`: IMDb ID (`tt...`)
+fn extract_wikidata_media_ids(claims: &Value) -> (Option<i64>, Option<i64>, Option<String>) {
+    let first_str = |prop: &str| -> Option<String> {
+        claims[prop]
+            .as_array()?
+            .first()?
+            .get("mainsnak")?
+            .get("datavalue")?
+            .get("value")?
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let tmdb_tv = first_str("P4983").and_then(|s| s.parse::<i64>().ok());
+    let tmdb_movie = first_str("P4947").and_then(|s| s.parse::<i64>().ok());
+    let imdb = first_str("P345").filter(|s| s.starts_with("tt"));
+    (tmdb_tv, tmdb_movie, imdb)
+}
+
+/// Google-like fuzzy fallback using Wikipedia full-text search + Wikidata external ID claims (free, no key).
+/// Returns either `Some(("tv"|"movie", tmdb_id))` or `None` (with optional IMDb ID via second return element).
+async fn resolve_via_wikipedia_wikidata(
+    client: &reqwest::Client,
+    query: &str,
+    target_year: Option<i32>,
+    prefer_tv: bool,
+    prefer_doc: bool,
+) -> (Option<(String, i64)>, Option<String>) {
+    const WIKI_UA: &str = "SzklanaSkryznka/1.0 (https://github.com/kjam268/Szklana-Skryznka)";
+
+    let search_q = match (target_year, prefer_doc) {
+        (Some(y), true) => format!("{} {} documentary", query, y),
+        (Some(y), false) => format!("{} {}", query, y),
+        (None, true) => format!("{} documentary", query),
+        (None, false) => query.to_string(),
+    };
+
+    let wiki_url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={}&gsrlimit=5&prop=pageprops|description&ppprop=wikibase_item&format=json",
+        urlencode(&search_q)
+    );
+
+    let Ok(res) = client.get(&wiki_url).header("User-Agent", WIKI_UA).send().await else {
+        return (None, None);
+    };
+    if !res.status().is_success() {
+        return (None, None);
+    }
+    let Ok(parsed) = res.json::<Value>().await else {
+        return (None, None);
+    };
+    let Some(pages) = parsed["query"]["pages"].as_object() else {
+        return (None, None);
+    };
+
+    let mut best_qid: Option<(f64, String)> = None;
+    for page in pages.values() {
+        let title = page["title"].as_str().unwrap_or("");
+        let desc = page["description"].as_str().unwrap_or("");
+        let Some(qid) = page["pageprops"]["wikibase_item"].as_str() else {
+            continue;
+        };
+        let sc = score_wikipedia_page(title, desc, query, target_year, prefer_doc);
+        if sc >= 35.0 && best_qid.as_ref().map(|(b, _)| sc > *b).unwrap_or(true) {
+            best_qid = Some((sc, qid.to_string()));
+        }
+    }
+
+    let Some((_, qid)) = best_qid else {
+        return (None, None);
+    };
+
+    let wd_url = format!(
+        "https://www.wikidata.org/w/api.php?action=wbgetentities&ids={}&props=claims&format=json",
+        urlencode(&qid)
+    );
+    let Ok(wd_res) = client.get(&wd_url).header("User-Agent", WIKI_UA).send().await else {
+        return (None, None);
+    };
+    if !wd_res.status().is_success() {
+        return (None, None);
+    }
+    let Ok(wd_json) = wd_res.json::<Value>().await else {
+        return (None, None);
+    };
+    let claims = &wd_json["entities"][&qid]["claims"];
+    let (tv_id, movie_id, imdb_id) = extract_wikidata_media_ids(claims);
+
+    let tmdb_match = if prefer_tv {
+        tv_id
+            .map(|id| ("tv".to_string(), id))
+            .or_else(|| movie_id.map(|id| ("movie".to_string(), id)))
+    } else {
+        movie_id
+            .map(|id| ("movie".to_string(), id))
+            .or_else(|| tv_id.map(|id| ("tv".to_string(), id)))
+    };
+
+    (tmdb_match, imdb_id)
+}
+
 async fn fetch_raw_online_metadata(
     title: &str,
     year: Option<i32>,
     media_type: &str,
     api_key: Option<String>,
+    file_path: Option<&str>,
 ) -> OnlineMetadata {
     // If it is a TV show, episode, or anime, clean the query title to extract series name
     let mut search_title = title.to_string();
@@ -824,93 +1264,170 @@ async fn fetch_raw_online_metadata(
                 }
             }
 
-            // 1b. Smart multi-stage search:
-            //     (1) cleaned title + year, (2) cleaned title without year, (3) drop 1..=2 leading words (e.g. "Charlie Chaplin City Lights" -> "City Lights")
+            // 1a-2. Check sidecar `.nfo` file for exact TMDb URL or IMDb ID (`tt...`)
             if resolved_id.is_none() {
-                let (cleaned_query, extracted_year) = clean_filename(&search_title);
-                let effective_year = year.or(extracted_year);
-                let primary_query = if cleaned_query.trim().is_empty() {
-                    search_title.trim().to_string()
-                } else {
-                    cleaned_query
-                };
-
-                let mut candidate_queries: Vec<(String, Option<i32>)> = Vec::new();
-                if let Some(y) = effective_year {
-                    candidate_queries.push((primary_query.clone(), Some(y)));
-                }
-                candidate_queries.push((primary_query.clone(), None));
-
-                let words: Vec<&str> = primary_query.split_whitespace().collect();
-                if words.len() >= 3 {
-                    for skip in 1..=2.min(words.len() - 1) {
-                        let sub = words[skip..].join(" ");
-                        if sub.len() >= 3 {
-                            if let Some(y) = effective_year {
-                                candidate_queries.push((sub.clone(), Some(y)));
-                            }
-                            candidate_queries.push((sub, None));
+                if let Some(nfo_id) = file_path.and_then(extract_id_from_sidecar_nfo) {
+                    if let Some(caps) = re_tmdb_url.captures(&nfo_id) {
+                        let kind = caps.get(1)
+                            .or_else(|| caps.get(3))
+                            .map(|m| m.as_str().to_lowercase())
+                            .unwrap_or_else(|| query_type.to_string());
+                        if let Some(id_val) = caps.get(2).or_else(|| caps.get(4)).and_then(|m| m.as_str().parse::<i64>().ok()) {
+                            resolved_id = Some((kind, id_val, None));
                         }
-                    }
-                }
-
-                for (q_text, q_year) in candidate_queries {
-                    let year_param = if let Some(y) = q_year {
-                        if query_type == "tv" {
-                            format!("&first_air_date_year={}", y)
+                    } else if nfo_id.starts_with("tt") {
+                        let find_url = if is_v4 {
+                            format!("https://api.themoviedb.org/3/find/{}?external_source=imdb_id", nfo_id)
                         } else {
-                            format!("&year={}", y)
+                            format!("https://api.themoviedb.org/3/find/{}?api_key={}&external_source=imdb_id", nfo_id, key_trimmed)
+                        };
+                        let mut req = client.get(&find_url);
+                        if is_v4 {
+                            req = req.header("Authorization", format!("Bearer {}", key_trimmed));
                         }
-                    } else {
-                        String::new()
-                    };
-
-                    let search_url = if is_v4 {
-                        format!(
-                            "https://api.themoviedb.org/3/search/{}?query={}{}",
-                            query_type, urlencode(&q_text), year_param
-                        )
-                    } else {
-                        format!(
-                            "https://api.themoviedb.org/3/search/{}?api_key={}&query={}{}",
-                            query_type, key_trimmed, urlencode(&q_text), year_param
-                        )
-                    };
-
-                    let mut req = client.get(&search_url);
-                    if is_v4 {
-                        req = req.header("Authorization", format!("Bearer {}", key_trimmed));
-                    }
-
-                    match req.send().await {
-                        Ok(res) => {
-                            if !res.status().is_success() {
-                                eprintln!("TMDb search API error status: {}", res.status());
-                                continue;
-                            }
+                        if let Ok(res) = req.send().await {
                             if let Ok(parsed) = res.json::<Value>().await {
-                                if let Some(results) = parsed["results"].as_array() {
-                                    if !results.is_empty() {
-                                        // Multi-signal candidate scoring over top 5 results (title similarity + year + poster + votes)
-                                        let chosen = results
-                                            .iter()
-                                            .take(5)
-                                            .max_by(|a, b| {
-                                                let sa = score_tmdb_candidate(a, &q_text, effective_year);
-                                                let sb = score_tmdb_candidate(b, &q_text, effective_year);
-                                                sa.total_cmp(&sb)
-                                            })
-                                            .unwrap_or(&results[0]);
-                                        let id = chosen["id"].as_i64().unwrap_or(0);
-                                        if id > 0 {
-                                            resolved_id = Some((query_type.to_string(), id, Some(chosen.clone())));
-                                            break;
+                                if let Some(m) = parsed["movie_results"].as_array().and_then(|a| a.first()) {
+                                    if let Some(id) = m["id"].as_i64() {
+                                        resolved_id = Some(("movie".to_string(), id, Some(m.clone())));
+                                    }
+                                } else if let Some(t) = parsed["tv_results"].as_array().and_then(|a| a.first()) {
+                                    if let Some(id) = t["id"].as_i64() {
+                                        resolved_id = Some(("tv".to_string(), id, Some(t.clone())));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1b. Cross-Query Scored Competition across filename + parent/grandparent folder AND tv <-> movie:
+            //     Never greedily break on a weak match; pick the globally highest-scoring candidate (min floor 40 pts,
+            //     early-exit only on high-confidence >= 95 pts).
+            if resolved_id.is_none() {
+                let hint = compile_search_hint(&search_title, year, media_type, file_path);
+
+                let alt_type = if query_type == "tv" { "movie" } else { "tv" };
+                let search_types = [query_type, alt_type];
+
+                let mut best_match: Option<(f64, String, i64, Value)> = None;
+                const HIGH_CONFIDENCE: f64 = 95.0;
+                const MIN_CONFIDENCE: f64 = 40.0;
+
+                'outer_search: for active_type in search_types {
+                    for (q_text, q_year) in hint.queries.iter().take(6) {
+                        let year_param = if let Some(y) = q_year {
+                            if active_type == "tv" {
+                                format!("&first_air_date_year={}", y)
+                            } else {
+                                format!("&year={}", y)
+                            }
+                        } else {
+                            String::new()
+                        };
+
+                        let search_url = if is_v4 {
+                            format!(
+                                "https://api.themoviedb.org/3/search/{}?query={}{}",
+                                active_type, urlencode(q_text), year_param
+                            )
+                        } else {
+                            format!(
+                                "https://api.themoviedb.org/3/search/{}?api_key={}&query={}{}",
+                                active_type, key_trimmed, urlencode(q_text), year_param
+                            )
+                        };
+
+                        let mut req = client.get(&search_url);
+                        if is_v4 {
+                            req = req.header("Authorization", format!("Bearer {}", key_trimmed));
+                        }
+
+                        match req.send().await {
+                            Ok(res) => {
+                                if !res.status().is_success() {
+                                    eprintln!("TMDb search API error status: {}", res.status());
+                                    continue;
+                                }
+                                if let Ok(parsed) = res.json::<Value>().await {
+                                    if let Some(results) = parsed["results"].as_array() {
+                                        for cand in results.iter().take(5) {
+                                            let id = cand["id"].as_i64().unwrap_or(0);
+                                            if id <= 0 {
+                                                continue;
+                                            }
+                                            let sc = score_tmdb_candidate_ex(
+                                                cand,
+                                                q_text,
+                                                hint.effective_year,
+                                                hint.prefer_documentary,
+                                                &hint.context_keywords,
+                                            );
+                                            let is_better = best_match.as_ref().map(|(b, _, _, _)| sc > *b).unwrap_or(true);
+                                            if is_better {
+                                                best_match = Some((sc, active_type.to_string(), id, cand.clone()));
+                                            }
+                                            if sc >= HIGH_CONFIDENCE {
+                                                break 'outer_search;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => eprintln!("TMDb search request failed: {}", e),
+                        }
+                    }
+                }
+
+                if let Some((best_score, best_type, best_id, best_val)) = best_match {
+                    if best_score >= MIN_CONFIDENCE {
+                        resolved_id = Some((best_type, best_id, Some(best_val)));
+                    }
+                }
+
+                // 1c. Wikipedia + Wikidata fuzzy bridge fallback (Google-like full-text search -> exact TMDb/IMDb ID)
+                if resolved_id.is_none() {
+                    if let Some((wiki_q, _)) = hint.queries.first() {
+                        let prefer_tv = query_type == "tv";
+                        let (wd_tmdb, wd_imdb) = resolve_via_wikipedia_wikidata(
+                            client,
+                            wiki_q,
+                            hint.effective_year,
+                            prefer_tv,
+                            hint.prefer_documentary,
+                        )
+                        .await;
+
+                        if let Some((kind, id)) = wd_tmdb {
+                            resolved_id = Some((kind, id, None));
+                        } else if let Some(imdb_id) = wd_imdb {
+                            let find_url = if is_v4 {
+                                format!("https://api.themoviedb.org/3/find/{}?external_source=imdb_id", imdb_id)
+                            } else {
+                                format!("https://api.themoviedb.org/3/find/{}?api_key={}&external_source=imdb_id", imdb_id, key_trimmed)
+                            };
+                            let mut req = client.get(&find_url);
+                            if is_v4 {
+                                req = req.header("Authorization", format!("Bearer {}", key_trimmed));
+                            }
+                            if let Ok(res) = req.send().await {
+                                if let Ok(parsed) = res.json::<Value>().await {
+                                    let tv_first = parsed["tv_results"].as_array().and_then(|a| a.first());
+                                    let movie_first = parsed["movie_results"].as_array().and_then(|a| a.first());
+                                    let chosen = if prefer_tv {
+                                        tv_first.map(|v| ("tv", v)).or_else(|| movie_first.map(|v| ("movie", v)))
+                                    } else {
+                                        movie_first.map(|v| ("movie", v)).or_else(|| tv_first.map(|v| ("tv", v)))
+                                    };
+                                    if let Some((kind, v)) = chosen {
+                                        if let Some(id) = v["id"].as_i64() {
+                                            resolved_id = Some((kind.to_string(), id, Some(v.clone())));
                                         }
                                     }
                                 }
                             }
                         }
-                        Err(e) => eprintln!("TMDb search request failed: {}", e),
                     }
                 }
             }
@@ -1500,9 +2017,39 @@ fn re_tech_cut() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)\b(2160p|1080p|720p|576p|480p|4k|uhd|brrip|bdrip|bluray|blu-ray|webrip|web-dl|webdl|dvdrip|hdtv|hdcam|remux|x264|x265|h\.?264|h\.?265|hevc|avc|av1|vp9|xvid|divx|10bit|8bit|hdr10\+?|hdr|dovi|dv|yify|yts|rarbg|aac|dts(?:-hd)?|truehd|atmos|ac3|eac3|ddp?5\.?1|flac|opus|multi|truefrench|french|vostfr|subfrench|vff|vfq|vf|dubbed|dual\.?audio|nf|amzn|dsnp|atvp|hmax|hulu|extended|unrated|remastered|directors?\.?cut|criterion|proper|repack|internal|cd[1-4]|disc\.?[1-4])\b"
+            r"(?i)\b(2160p|1080p|720p|576p|480p|4k|uhd|brrip|bdrip|bluray|blu-ray|webrip|web-dl|webdl|dvdrip|dvdscr|hdrip|hdtv|pdtv|ws|dsr|dvb|dtv|satrip|tvrip|hdcam|remux|x264|x265|h\.?264|h\.?265|hevc|avc|av1|vp9|xvid|divx|10bit|8bit|hdr10\+?|hdr|dovi|dv|yify|yts|rarbg|aac|dts(?:-hd)?|truehd|atmos|ac3|eac3|ddp?5\.?1|flac|opus|multi|truefrench|french|vostfr|subfrench|vff|vfq|vf|dubbed|dual\.?audio|nf|amzn|dsnp|atvp|hmax|hulu|extended|unrated|remastered|directors?\.?cut|criterion|proper|repack|internal|cd[1-4]|disc\.?[1-4])\b"
         ).unwrap()
     })
+}
+
+/// Strips leading broadcast network watermarks (`BBC`, `IMAX`, `PBS`, `NHK`, `NatGeo`, etc.)
+/// and presenter possessives (`David Attenborough's`) when followed by the real show/film title.
+/// Preserves standalone titles like `Attenborough's Journey` where removing the prefix would leave a single generic word.
+pub fn strip_network_and_presenter_prefix(title: &str) -> String {
+    static RE_NET_PREFIX: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_PRESENTER_PREFIX: OnceLock<regex::Regex> = OnceLock::new();
+
+    let re_net = RE_NET_PREFIX.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^(?:bbc(?:\s*[1-4]|earth|hd)?|imax|pbs|nhk|itv|arte|natgeo|national\s+geographic|discovery(?:\s+channel)?|channel\s*4|ch4)\s*[-:]?\s+"
+        ).unwrap()
+    });
+    let re_presenter = RE_PRESENTER_PREFIX.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^(?:sir\s+)?david\s+attenborough(?:'|\u{2019})?s\s+"
+        ).unwrap()
+    });
+
+    let mut s = title.trim().to_string();
+    let after_net = re_net.replace(&s, "").trim().to_string();
+    if after_net.split_whitespace().count() >= 2 || after_net.len() >= 6 {
+        s = after_net;
+    }
+    let after_pres = re_presenter.replace(&s, "").trim().to_string();
+    if after_pres.split_whitespace().count() >= 2 || after_pres.len() >= 5 {
+        s = after_pres;
+    }
+    s
 }
 
 /// Extracts an embedded Plex/Jellyfin/Radarr database ID from a filename
@@ -1683,7 +2230,9 @@ fn clean_tv_filename(filename: &str, anime_context: bool) -> Option<(String, Str
     static RE_SEASON_EP: OnceLock<regex::Regex> = OnceLock::new();
     // 4. Miniseries / Doc parts: Part 01, Episode 04, Ep03
     static RE_PART_EP: OnceLock<regex::Regex> = OnceLock::new();
-    // 5. Anime fansub absolute numbering: `Cowboy Bebop - 01`
+    // 5. Documentary / Miniseries `X of Y` or `XofY` (e.g. "06 Of 12", "2of5", "1 Of 2", "13 Of 12")
+    static RE_X_OF_Y: OnceLock<regex::Regex> = OnceLock::new();
+    // 6. Anime fansub absolute numbering: `Cowboy Bebop - 01`
     static RE_ANIME_ABS: OnceLock<regex::Regex> = OnceLock::new();
 
     let re_sxxexx = RE_SXXEXX.get_or_init(|| {
@@ -1697,6 +2246,9 @@ fn clean_tv_filename(filename: &str, anime_context: bool) -> Option<(String, Str
     });
     let re_part_ep = RE_PART_EP.get_or_init(|| {
         regex::Regex::new(r"(?i)\b(?:episode|ep\.?|part)[\s._-]*0*(\d{1,3})\b").unwrap()
+    });
+    let re_x_of_y = RE_X_OF_Y.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9])0*(\d{1,3})\s*of\s*0*(\d{1,3})(?:[^a-z0-9]|$)").unwrap()
     });
     let re_anime_abs = RE_ANIME_ABS.get_or_init(|| {
         regex::Regex::new(r"\s+-\s+0*(\d{1,3})(?:\s|$|\()").unwrap()
@@ -1727,6 +2279,15 @@ fn clean_tv_filename(filename: &str, anime_context: bool) -> Option<(String, Str
         let full = c.get(0).unwrap();
         let e: u32 = c[1].parse().ok()?;
         Some((full.start(), full.end(), format!("S01E{:02}", e)))
+    } else if let Some(c) = re_x_of_y.captures(&sanitized) {
+        let full = c.get(0).unwrap();
+        let e: u32 = c[1].parse().ok()?;
+        let total: u32 = c[2].parse().ok()?;
+        if total >= 2 && e >= 1 && e <= total + 2 {
+            Some((full.start(), full.end(), format!("S01E{:02}", e)))
+        } else {
+            None
+        }
     } else if (anime_context || had_fansub_bracket) && re_anime_abs.is_match(&sanitized) {
         let c = re_anime_abs.captures(&sanitized)?;
         let full = c.get(0).unwrap();
@@ -1738,12 +2299,13 @@ fn clean_tv_filename(filename: &str, anime_context: bool) -> Option<(String, Str
 
     let (idx_start, idx_end, se_str) = matched?;
 
-    // Clean show name: strip trailing `(1990)` / year / dashes so all episodes group into one Show folder
+    // Clean show name: strip trailing `(1990)` / year / dashes AND network/presenter prefixes so all episodes group into one Show folder
     let raw_show = sanitized[..idx_start].trim();
     let (show_name, _) = if raw_show.is_empty() {
         (String::new(), None)
     } else {
-        clean_filename(raw_show)
+        let (cleaned_show, y) = clean_filename(raw_show);
+        (strip_network_and_presenter_prefix(&cleaned_show), y)
     };
 
     // Clean episode title after SxxExx marker: strip parens, cut at first technical tag (case-insensitive)
@@ -1787,6 +2349,187 @@ fn is_season_folder_name(name: &str) -> bool {
     re.is_match(name.trim())
 }
 
+fn extract_season_folder_number(name: &str) -> Option<u32> {
+    static RE_SEASON_NUM: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE_SEASON_NUM.get_or_init(|| regex::Regex::new(r"(?i)^(?:season\s*|s)0*(\d{1,2})$").unwrap());
+    re.captures(name.trim()).and_then(|c| c[1].parse::<u32>().ok())
+}
+
+fn is_generic_container_folder(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "tv" | "tv shows" | "shows" | "series" | "movies" | "films" | "media" | "videos"
+                | "video" | "downloads" | "desktop" | "documents" | "documentaries" | "documentary"
+                | "docs" | "anime" | "shorts" | "kids" | "library"
+        )
+}
+
+/// True for generic root folders AND anthology/boxset parent folders (e.g. `David Attenborough Collection`)
+/// that should never be sent to TMDb as an individual film/series title.
+fn is_generic_or_collection_folder(name: &str) -> bool {
+    if is_generic_container_folder(name) {
+        return true;
+    }
+    let lower = name.trim().to_lowercase();
+    lower.contains("collection") || lower.contains("boxset") || lower.contains("box set") || lower.contains("anthology")
+}
+
+/// True if a folder name explicitly marks a TV series or miniseries (e.g. `(TV Series 2009)`, `(TV mini-series 2001)`, `S01`).
+fn is_explicit_tv_series_folder(name: &str) -> bool {
+    static RE_TV_SERIES_DIR: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE_TV_SERIES_DIR.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:\(\s*tv\s+(?:mini[-\s]?series|series)\b|\bs0?\d{1,2}\b)").unwrap()
+    });
+    re.is_match(name)
+}
+
+/// True when two strings normalize to the same alphanumeric words (e.g. `01_-_The_Bountiful_Sea` == `01 - The Bountiful Sea`).
+fn is_same_normalized_name(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && (na == nb || na.starts_with(&nb) || nb.starts_with(&na))
+}
+
+/// Cleans a boxset/series/movie folder name by stripping leading index numbers (`04 - `, `01. `),
+/// leading years (`1984 - `), `(TV Series 2009)` / `(TV mini-series 2001)` / `(TV 1971)` tags,
+/// and broadcast/presenter prefixes (`BBC`, `David Attenborough's`).
+pub fn clean_folder_title(folder_name: &str) -> (String, Option<i32>) {
+    static RE_LEAD_YEAR: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_LEAD_BOX_NUM: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_TV_PAREN: OnceLock<regex::Regex> = OnceLock::new();
+
+    let mut raw = folder_name.trim().to_string();
+    let mut extracted_year: Option<i32> = None;
+
+    // 0. Strip `(TV Series 2009)`, `(TV mini-series 2001)`, `(TV Series 2002–2003)`, `(TV 1971)`
+    let re_tv_paren = RE_TV_PAREN.get_or_init(|| {
+        regex::Regex::new(r"(?i)\(\s*tv(?:\s+(?:mini[-\s]?series|series|movie|special))?\s*(19\d{2}|20\d{2})(?:\s*[-–—]\s*(?:19\d{2}|20\d{2}))?\s*\)").unwrap()
+    });
+    if let Some(c) = re_tv_paren.captures(&raw) {
+        extracted_year = c[1].parse::<i32>().ok();
+        raw = re_tv_paren.replace(&raw, " ").trim().to_string();
+    }
+
+    // 1. Leading year like `1984 - The Living Planet` or `[1984] The Living Planet`
+    let re_ly = RE_LEAD_YEAR.get_or_init(|| {
+        regex::Regex::new(r"^\s*[\[\(]?(19\d{2}|20\d{2})[\]\)]?\s*[-._:]\s*(.+)$").unwrap()
+    });
+    if let Some(c) = re_ly.captures(&raw) {
+        if extracted_year.is_none() {
+            extracted_year = c[1].parse::<i32>().ok();
+        }
+        raw = c[2].trim().to_string();
+    }
+
+    // 2. Leading boxset number like `04 - The Trials of Life (1990)` or `02. Life on Earth` or `04_-_Bowerbirds`
+    let re_bn = RE_LEAD_BOX_NUM.get_or_init(|| {
+        regex::Regex::new(r"^\s*0*\d{1,2}\s*[-._)]+\s*(.+)$").unwrap()
+    });
+    if let Some(c) = re_bn.captures(&raw) {
+        raw = c[1].trim().to_string();
+    }
+
+    let (cleaned, inner_year) = clean_filename(&raw);
+    let stripped = strip_network_and_presenter_prefix(&cleaned);
+    (stripped, inner_year.or(extracted_year))
+}
+
+fn count_video_files_in_dir(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| {
+                        matches!(
+                            ext.to_lowercase().as_str(),
+                            "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "ts" | "wmv" | "flv"
+                        )
+                    })
+                    .unwrap_or(false)
+        })
+        .count()
+}
+
+/// Returns `(1-based_index, total_videos)` for `path` among sorted sibling video files in its directory.
+fn sibling_video_index(path: &Path) -> Option<(usize, usize)> {
+    let dir = path.parent()?;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut vids: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| {
+                        matches!(
+                            ext.to_lowercase().as_str(),
+                            "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "ts" | "wmv" | "flv"
+                        )
+                    })
+                    .unwrap_or(false)
+        })
+        .collect();
+    if vids.len() < 2 {
+        return None;
+    }
+    vids.sort();
+    let idx = vids.iter().position(|p| p == path)?;
+    Some((idx + 1, vids.len()))
+}
+
+/// Checks whether a directory contains 2+ video files starting with leading track numbers (`01 ...`, `02 ...`).
+fn has_numbered_episode_siblings(dir: &Path) -> bool {
+    static RE_LEAD_NUM: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE_LEAD_NUM.get_or_init(|| regex::Regex::new(r"^0*\d{1,2}(?:\s*[-._)]\s*|\s+)\p{L}").unwrap());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_vid = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_lowercase().as_str(), "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "ts" | "wmv" | "flv"))
+            .unwrap_or(false);
+        if !is_vid {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if re.is_match(stem.trim()) {
+                count += 1;
+                if count >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_generic_filename(cleaned_title: &str) -> bool {
     let lower = cleaned_title.trim().to_lowercase();
     lower.is_empty()
@@ -1823,8 +2566,8 @@ pub fn parse_filename(path: &Path) -> (String, Option<i32>, String) {
             } else {
                 parent_name
             };
-            if !show_dir.is_empty() && !matches!(show_dir.to_lowercase().as_str(), "tv" | "shows" | "series" | "movies" | "media") {
-                let (dir_title, _) = clean_filename(show_dir);
+            if !is_generic_or_collection_folder(show_dir) {
+                let (dir_title, _) = clean_folder_title(show_dir);
                 show_name = dir_title;
             }
         }
@@ -1838,6 +2581,85 @@ pub fn parse_filename(path: &Path) -> (String, Option<i32>, String) {
             format!("{} - {} - {}", show_name, se_str, ep_name)
         };
         return (title, None, "Episode".to_string());
+    }
+
+    // 1b. Leading-number episode inside a named show/miniseries folder
+    //     Handles BOTH flat (`The Trials of Life/01 Arriving.avi`) AND per-episode subfolder trees
+    //     (`Life in the Freezer (TV Series 1993)/01_-_The_Bountiful_Sea/01 - The Bountiful Sea.avi`)!
+    static RE_LEADING_EP: OnceLock<regex::Regex> = OnceLock::new();
+    let re_leading_ep = RE_LEADING_EP.get_or_init(|| {
+        regex::Regex::new(r"^\s*(0?\d{1,2})(?:\s*[-._)]+\s*|\s+)(.+)$").unwrap()
+    });
+    if let Some(caps) = re_leading_ep.captures(filename) {
+        let raw_num = &caps[1];
+        let ep_num_opt = raw_num.parse::<u32>().ok();
+        let is_zero_padded = raw_num.starts_with('0') && raw_num.len() == 2;
+        if let Some(ep_num) = ep_num_opt.filter(|&n| (1..=99).contains(&n)) {
+            let in_season_dir = is_season_folder_name(parent_name);
+            let parent_matches_file = is_same_normalized_name(parent_name, filename);
+            let gp_is_tv_series = is_explicit_tv_series_folder(grandparent_name);
+
+            // Per-episode subfolder inside a `(TV Series YYYY)` grandparent -> grandparent IS the Show!
+            if parent_matches_file && gp_is_tv_series {
+                let (show_name, dir_year) = clean_folder_title(grandparent_name);
+                let (ep_clean, _) = clean_filename(&caps[2]);
+                let se_str = format!("S01E{:02}", ep_num);
+                if !show_name.is_empty() {
+                    let title = if ep_clean.is_empty() || ep_clean.eq_ignore_ascii_case(&show_name) {
+                        format!("{} - {}", show_name, se_str)
+                    } else {
+                        format!("{} - {} - {}", show_name, se_str, ep_clean)
+                    };
+                    return (title, dir_year, "Episode".to_string());
+                }
+            }
+
+            // Per-episode subfolder for a standalone documentary/TV special (e.g. `04_-_Bowerbirds.../04 - Bowerbirds (2000).avi`
+            // or `A Blank on the Map (TV 1971)/02 - A Blank on the Map (1971).avi`) -> strip leading track number, keep as Documentary!
+            if parent_matches_file && !gp_is_tv_series {
+                let (clean_doc_title, file_year) = clean_filename(&caps[2]);
+                let (_, dir_year) = clean_folder_title(parent_name);
+                if !clean_doc_title.is_empty() {
+                    return (
+                        strip_network_and_presenter_prefix(&clean_doc_title),
+                        file_year.or(dir_year),
+                        "Documentary".to_string(),
+                    );
+                }
+            }
+
+            let show_dir = if in_season_dir && !grandparent_name.is_empty() {
+                grandparent_name
+            } else {
+                parent_name
+            };
+            if !is_generic_or_collection_folder(show_dir) {
+                let sibling_series = path.parent().map(has_numbered_episode_siblings).unwrap_or(false);
+                if in_season_dir || is_zero_padded || sibling_series || is_explicit_tv_series_folder(show_dir) {
+                    let season_num = if in_season_dir {
+                        extract_season_folder_number(parent_name).unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    let (show_name, dir_year) = clean_folder_title(show_dir);
+                    let (ep_clean, file_year) = clean_filename(&caps[2]);
+                    let se_str = format!("S{:02}E{:02}", season_num, ep_num);
+                    if !show_name.is_empty() {
+                        // If show_name == ep_clean and NOT a TV series folder (e.g. `A Blank on the Map (TV 1971)/02 - A Blank on the Map (1971).avi`),
+                        // treat as standalone Documentary instead of 1-episode series
+                        if ep_clean.eq_ignore_ascii_case(&show_name) && !is_explicit_tv_series_folder(show_dir) {
+                            return (show_name, file_year.or(dir_year), "Documentary".to_string());
+                        }
+                        let title = if ep_clean.is_empty() || ep_clean.eq_ignore_ascii_case(&show_name) {
+                            format!("{} - {}", show_name, se_str)
+                        } else {
+                            format!("{} - {} - {}", show_name, se_str, ep_clean)
+                        };
+                        return (title, dir_year.or(file_year), "Episode".to_string());
+                    }
+                }
+            }
+        }
     }
 
     // 2. Word-boundary & folder-aware station identity / genre markers
@@ -1887,14 +2709,43 @@ pub fn parse_filename(path: &Path) -> (String, Option<i32>, String) {
 
     let (mut title, mut year) = clean_filename(filename);
 
-    // 3. Parent-folder fallback when filename is generic (e.g. `/Movies/City Lights (1931)/movie.mkv`)
-    if is_generic_filename(&title) && !parent_name.is_empty()
-        && !matches!(parent_lower.as_str(), "movies" | "films" | "media" | "videos" | "downloads" | "documentaries")
-    {
-        let (dir_title, dir_year) = clean_filename(parent_name);
+    // 3. Parent-folder intelligence for documentaries & single/multi-file folders:
+    //    - Unnumbered multi-file documentary series folder (e.g. `/Documentaries/The Trials of Life (1990)/Arriving.avi`)
+    //      groups all videos inside into `Episode` under the cleaned parent folder name.
+    //    - Single-file folders inherit parent-folder year (`Grizzly Man (2005)/gm_dvdrip.avi`) and
+    //      fall back to parent-folder title when the filename is generic or cryptic (<= 4 chars).
+    let in_season_dir = is_season_folder_name(parent_name);
+    let effective_dir = if in_season_dir && !grandparent_name.is_empty() {
+        grandparent_name
+    } else {
+        parent_name
+    };
+    if !is_generic_or_collection_folder(effective_dir) {
+        let (dir_title, dir_year) = clean_folder_title(effective_dir);
+        if year.is_none() {
+            year = dir_year;
+        }
         if !dir_title.is_empty() {
-            title = dir_title;
-            year = year.or(dir_year);
+            if is_generic_filename(&title) || title.len() <= 4 {
+                title = dir_title.clone();
+            } else if media_type == "Documentary" || in_season_dir {
+                if let Some((ep_idx, _total)) = sibling_video_index(path) {
+                    let dir_lower = dir_title.to_lowercase();
+                    let title_lower = title.to_lowercase();
+                    if !title_lower.contains(&dir_lower) {
+                        let season_num = if in_season_dir {
+                            extract_season_folder_number(parent_name).unwrap_or(1)
+                        } else {
+                            1
+                        };
+                        return (
+                            format!("{} - S{:02}E{:02} - {}", dir_title, season_num, ep_idx, title),
+                            year,
+                            "Episode".to_string(),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2583,7 +3434,7 @@ pub async fn scan_directory(
                     .as_deref()
                     .filter(|id| id.starts_with("tmdb:"))
                     .unwrap_or(&title);
-                fetch_online_metadata(lookup_query, year, &media_type, api_key.clone(), omdb_key.clone()).await
+                fetch_online_metadata_with_path(lookup_query, year, &media_type, api_key.clone(), omdb_key.clone(), path.to_str()).await
             };
 
             // Local reference database fallback if TMDb did not return a poster
@@ -2919,6 +3770,82 @@ pub async fn check_and_clean_tags(pool: &sqlx::SqlitePool, media_item_id: &str) 
     Ok(())
 }
 
+/// One-time/startup non-destructive repair pass that re-parses existing non-Episode items
+/// whose on-disk path now resolves to a miniseries/TV episode (e.g. `06 Of 12`, `2of5`,
+/// or `01 Arriving` inside a named show folder), re-grouping them into TV Shows automatically
+/// so the background metadata worker immediately fetches their TMDb series posters & synopses.
+pub async fn repair_miniseries_and_numbered_episodes(pool: &SqlitePool) -> Result<usize, sqlx::Error> {
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT mi.id, mi.title, mf.file_path, mi.poster_path \
+         FROM media_items mi \
+         JOIN media_files mf ON mf.media_item_id = mi.id \
+         WHERE mi.media_type != 'Episode'"
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut repaired: Vec<(String, String, Option<i32>, bool)> = Vec::new();
+    for (item_id, _old_title, file_path, poster_path) in rows {
+        let p = Path::new(&file_path);
+        let (new_title, new_year, new_type) = parse_filename(p);
+        if new_type == "Episode" {
+            let needs_poster_reset = poster_path
+                .as_deref()
+                .map(|s| s.trim().is_empty() || s.contains("no_poster"))
+                .unwrap_or(true);
+            repaired.push((item_id, new_title, new_year, needs_poster_reset));
+        }
+    }
+
+    if repaired.is_empty() {
+        return Ok(0);
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT OR IGNORE INTO tags (id, name) VALUES ('tag_tv_show', 'TV show')")
+        .execute(&mut *tx)
+        .await?;
+    let tv_tag_id: String = sqlx::query_scalar("SELECT id FROM tags WHERE name = 'TV show' LIMIT 1")
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let count = repaired.len();
+    for (item_id, new_title, new_year, reset_poster) in repaired {
+        if reset_poster {
+            sqlx::query(
+                "UPDATE media_items SET title = $1, media_type = 'Episode', year = COALESCE(year, $2), poster_path = NULL WHERE id = $3"
+            )
+            .bind(&new_title)
+            .bind(new_year)
+            .bind(&item_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE media_items SET title = $1, media_type = 'Episode', year = COALESCE(year, $2) WHERE id = $3"
+            )
+            .bind(&new_title)
+            .bind(new_year)
+            .bind(&item_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("INSERT OR IGNORE INTO media_tags (media_item_id, tag_id) VALUES ($1, $2)")
+            .bind(&item_id)
+            .bind(&tv_tag_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM media_tags WHERE media_item_id = $1 AND tag_id IN (SELECT id FROM tags WHERE name = 'Movie')"
+        )
+        .bind(&item_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(count)
+}
+
 #[cfg(test)]
 mod scanner_tests {
     use super::*;
@@ -3069,6 +3996,173 @@ mod scanner_tests {
         assert_eq!(
             parse_filename(Path::new("/Documentaries/Grizzly Man (2005).mkv")),
             ("Grizzly Man".to_string(), Some(2005), "Documentary".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_filename_handles_bbc_miniseries_and_numbered_show_folders() {
+        // X of Y & XofY miniseries formats (with BBC / David Attenborough's prefixes stripped)
+        assert_eq!(
+            parse_filename(Path::new("/Docs/David Attenborough's The Living Planet 06 Of 12 The Baking Deserts.avi")),
+            ("The Living Planet - S01E06 - The Baking Deserts".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Docs/David Attenborough's The Living Planet 13 Of 12 The Making Of.avi")),
+            ("The Living Planet - S01E13 - The Making Of".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Docs/Bbc David Attenborough's First Life 1 Of 2 Arrival.avi")),
+            ("First Life - S01E01 - Arrival".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Docs/Planet Earth The Future 2 Of 3 Into The Wilderness.avi")),
+            ("Planet Earth The Future - S01E02 - Into The Wilderness".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Docs/Bbc Life In Cold Blood 2of5 Land Invaders.avi")),
+            ("Life In Cold Blood - S01E02 - Land Invaders".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Docs/Life On Earth 08 Of 13 Lords Of The Air.avi")),
+            ("Life On Earth - S01E08 - Lords Of The Air".to_string(), None, "Episode".to_string())
+        );
+
+        // Zero-padded leading episode number inside named show folders
+        assert_eq!(
+            parse_filename(Path::new("/Docs/The Trials of Life/01 Arriving.avi")),
+            ("The Trials Of Life - S01E01 - Arriving".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Docs/Planet Earth/08 Jungles.mkv")),
+            ("Planet Earth - S01E08 - Jungles".to_string(), None, "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Docs/Are We Changing Planet Earth/01 Are We Changing Planet Earth.avi")),
+            ("Are We Changing Planet Earth".to_string(), None, "Documentary".to_string())
+        );
+
+        // Release tags Ws / Pdtv stripped
+        assert_eq!(
+            clean_filename("Attenboroughs Journey Ws Pdtv"),
+            ("Attenboroughs Journey".to_string(), None)
+        );
+
+        // Numbered movies in a generic Movies folder must NOT be misclassified as episodes
+        assert_eq!(
+            parse_filename(Path::new("/Movies/12 Angry Men (1957).mkv")),
+            ("12 Angry Men".to_string(), Some(1957), "Movie".to_string())
+        );
+
+        // Boxset numbered/dated folder names strip leading `04 - ` / `1984 - ` cleanly
+        assert_eq!(
+            clean_folder_title("04 - The Trials of Life (1990)"),
+            ("The Trials Of Life".to_string(), Some(1990))
+        );
+        assert_eq!(
+            clean_folder_title("1984 - BBC David Attenborough's The Living Planet"),
+            ("The Living Planet".to_string(), Some(1984))
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Documentaries/04 - The Trials of Life (1990)/01 Arriving.avi")),
+            ("The Trials Of Life - S01E01 - Arriving".to_string(), Some(1990), "Episode".to_string())
+        );
+
+        // Single-file documentary inherits year & clean title from parent folder when filename is cryptic
+        assert_eq!(
+            parse_filename(Path::new("/Documentaries/Grizzly Man (2005)/gm_dvdrip.avi")),
+            ("Grizzly Man".to_string(), Some(2005), "Documentary".to_string())
+        );
+
+        // Compiled search hint weighs filename + parent folder and sets documentary boost
+        let hint = compile_search_hint(
+            "gm",
+            None,
+            "Documentary",
+            Some("/Documentaries/Grizzly Man (2005)/gm_dvdrip.avi"),
+        );
+        assert!(hint.prefer_documentary);
+        assert_eq!(hint.effective_year, Some(2005));
+        assert_eq!(hint.queries[0].0, "Grizzly Man");
+
+        // Documentary genre (99) boost picks documentary over higher-vote fiction movie
+        let doc_cand = serde_json::json!({
+            "name": "First Life",
+            "first_air_date": "2010-11-05",
+            "genre_ids": [99],
+            "poster_path": "/doc.jpg",
+            "vote_count": 40
+        });
+        let fiction_cand = serde_json::json!({
+            "title": "First Life",
+            "release_date": "2010-01-01",
+            "genre_ids": [18],
+            "poster_path": "/fic.jpg",
+            "vote_count": 5000
+        });
+        assert!(
+            score_tmdb_candidate_ex(&doc_cand, "First Life", Some(2010), true, &[])
+                > score_tmdb_candidate_ex(&fiction_cand, "First Life", Some(2010), true, &[])
+        );
+
+        // Real-world nested per-episode subfolder under `(TV Series YYYY)` grandparent
+        assert_eq!(
+            parse_filename(Path::new("/Users/george/Movies/Documentaries/david attenbrough/Life (TV Series 2009)/03_-_Mammals/03 - Mammals.avi")),
+            ("Life - S01E03 - Mammals".to_string(), Some(2009), "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Users/george/Movies/Documentaries/david attenbrough/Life in the Freezer (TV Series 1993)/01_-_The_Bountiful_Sea/01 - The Bountiful Sea.avi")),
+            ("Life In The Freezer - S01E01 - The Bountiful Sea".to_string(), Some(1993), "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Users/george/Movies/Documentaries/david attenbrough/The Trials of Life (TV Series 1990)/01_-_Arriving/01 - Arriving.avi")),
+            ("The Trials Of Life - S01E01 - Arriving".to_string(), Some(1990), "Episode".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Users/george/Movies/Documentaries/david attenbrough/The Life of Mammals (TV Series 2002–2003)/04_-_Chisellers/04 - Chisellers.avi")),
+            ("The Life Of Mammals - S01E04 - Chisellers".to_string(), Some(2002), "Episode".to_string())
+        );
+        // Standalone numbered documentary inside its own folder
+        assert_eq!(
+            parse_filename(Path::new("/Users/george/Movies/Documentaries/david attenbrough/01_-_Are_We_Changing_Planet_Earth/01 - Are We Changing Planet Earth.avi")),
+            ("Are We Changing Planet Earth".to_string(), None, "Documentary".to_string())
+        );
+        assert_eq!(
+            parse_filename(Path::new("/Users/george/Movies/Documentaries/david attenbrough/A Blank on the Map (TV 1971)/02 - A Blank on the Map (1971).avi")),
+            ("A Blank On The Map".to_string(), Some(1971), "Documentary".to_string())
+        );
+        // `Are We Changing Planet Earth` inside explicit folder strips `(TV Series ...)` cleanly
+        assert_eq!(
+            clean_folder_title("The Blue Planet (TV mini-series 2001)"),
+            ("The Blue Planet".to_string(), Some(2001))
+        );
+    }
+
+    #[test]
+    fn wikipedia_wikidata_scoring_and_claim_extraction_work() {
+        let doc_score = score_wikipedia_page(
+            "The Living Planet",
+            "1984 British television documentary series presented by David Attenborough",
+            "The Living Planet",
+            Some(1984),
+            true,
+        );
+        let non_media_score = score_wikipedia_page(
+            "Living Planet Index",
+            "indicator of the state of global biological diversity",
+            "The Living Planet",
+            Some(1984),
+            true,
+        );
+        assert!(doc_score > 100.0);
+        assert!(doc_score > non_media_score + 40.0);
+
+        let claims = serde_json::json!({
+            "P4983": [{ "mainsnak": { "datavalue": { "value": "9551" } } }],
+            "P345": [{ "mainsnak": { "datavalue": { "value": "tt0086752" } } }]
+        });
+        assert_eq!(
+            extract_wikidata_media_ids(&claims),
+            (Some(9551), None, Some("tt0086752".to_string()))
         );
     }
 

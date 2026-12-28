@@ -358,6 +358,14 @@ pub fn run() {
                     )
                     .execute(&maintenance_pool)
                     .await;
+
+                    // Auto-repair existing miniseries (`X of Y`, `XofY`) and numbered-episode-in-show-folder items
+                    // so they immediately group under TV Shows and match TMDb series metadata
+                    if let Ok(repaired_count) = scanner::repair_miniseries_and_numbered_episodes(&maintenance_pool).await {
+                        if repaired_count > 0 {
+                            tracing::info!("Re-parsed and grouped {} miniseries/episode item(s) into TV Shows", repaired_count);
+                        }
+                    }
                 });
 
                 // Startup auto-scan is handled cleanly once by the FS watcher loop below
@@ -843,12 +851,21 @@ pub fn run() {
 
                                         join_set.spawn(async move {
                                             let _permit = sem_clone.acquire_owned().await;
-                                            let mut online = scanner::fetch_online_metadata(
+                                            let item_file_path: Option<String> = sqlx::query_scalar(
+                                                "SELECT file_path FROM media_files WHERE media_item_id = $1 LIMIT 1"
+                                            )
+                                            .bind(&item_id)
+                                            .fetch_optional(&pool_clone)
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                            let mut online = scanner::fetch_online_metadata_with_path(
                                                 &title,
                                                 year,
                                                 &media_type,
                                                 tmdb_clone,
                                                 omdb_clone,
+                                                item_file_path.as_deref(),
                                             )
                                             .await;
 

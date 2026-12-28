@@ -1843,20 +1843,32 @@ pub async fn refresh_item_metadata(app: tauri::AppHandle, pool: DbState<'_>, ite
     };
     let query_year = if search_override.is_some() { None } else { item.year };
 
+    // Fetch primary file_path so TMDb lookup can compile filename + parent-folder hints (unless user provided a manual override)
+    let item_file_path: Option<String> = if search_override.is_some() {
+        None
+    } else {
+        sqlx::query_scalar("SELECT file_path FROM media_files WHERE media_item_id = $1 LIMIT 1")
+            .bind(&item_id)
+            .fetch_optional(&*pool)
+            .await
+            .ok()
+            .flatten()
+    };
+
     // 3a. For Anime, try native AniList GraphQL first (richest anime metadata & artwork)
     let mut online = if item.media_type == "Anime" {
         if let Some(ani) = crate::scanner::fetch_anilist_metadata(&query_title, anilist_key.as_deref()).await {
             ani
         } else {
-            crate::scanner::fetch_online_metadata(&query_title, query_year, &item.media_type, api_key.clone(), omdb_key.clone()).await
+            crate::scanner::fetch_online_metadata_with_path(&query_title, query_year, &item.media_type, api_key.clone(), omdb_key.clone(), item_file_path.as_deref()).await
         }
     } else {
-        crate::scanner::fetch_online_metadata(&query_title, query_year, &item.media_type, api_key.clone(), omdb_key.clone()).await
+        crate::scanner::fetch_online_metadata_with_path(&query_title, query_year, &item.media_type, api_key.clone(), omdb_key.clone(), item_file_path.as_deref()).await
     };
 
     // 3b. For Documentaries missed by TMDb movie search, also check TMDb TV (BBC/Arte/PBS specials & docuseries)
     if online.poster_path.is_none() && item.media_type == "Documentary" {
-        let tv_doc = crate::scanner::fetch_online_metadata(&query_title, query_year, "TVShow", api_key.clone(), omdb_key.clone()).await;
+        let tv_doc = crate::scanner::fetch_online_metadata_with_path(&query_title, query_year, "TVShow", api_key.clone(), omdb_key.clone(), item_file_path.as_deref()).await;
         if tv_doc.poster_path.is_some() {
             online = tv_doc;
         }
