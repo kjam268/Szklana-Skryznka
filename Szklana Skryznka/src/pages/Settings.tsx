@@ -59,6 +59,8 @@ interface AppSettings {
   sub_bg_enabled: string;
   app_language: AppLanguage;
   offline_mode: string;
+  auto_av1_legacy_convert: string;
+  av1_keep_original: string;
 }
 const QUALITY_PRESETS = [
   { id: "low",          label: "Low",         desc: "720p · 1.5 Mbps — best for weak hardware" },
@@ -81,6 +83,8 @@ export const Settings: React.FC = () => {
     sub_bg_enabled: "true",
     app_language: "en",
     offline_mode: "false",
+    auto_av1_legacy_convert: "false",
+    av1_keep_original: "true",
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState<Record<string, boolean>>({});
@@ -231,6 +235,8 @@ export const Settings: React.FC = () => {
         sub_bg_enabled: parsedSub.bgEnabled ? "true" : "false",
         app_language: normalizeAppLanguage(all["app_language"]),
         offline_mode: all["offline_mode"] === "true" ? "true" : "false",
+        auto_av1_legacy_convert: all["auto_av1_legacy_convert"] === "true" ? "true" : "false",
+        av1_keep_original: all["av1_keep_original"] === "false" ? "false" : "true",
       });
       setWatchedPaths(paths);
     } catch (e) { console.error("Settings load failed:", e); }
@@ -281,6 +287,28 @@ export const Settings: React.FC = () => {
     const next = settings.offline_mode === "true" ? "false" : "true";
     await saveSetting("offline_mode", next);
     window.dispatchEvent(new CustomEvent("offline-mode-changed", { detail: next === "true" }));
+  };
+
+  const handleToggleAutoAv1 = async () => {
+    const next = settings.auto_av1_legacy_convert === "true" ? "false" : "true";
+    await saveSetting("auto_av1_legacy_convert", next);
+    showToast(
+      next === "true"
+        ? "Idle 10-bit AV1 conversion enabled — runs automatically when not broadcasting"
+        : "Idle 10-bit AV1 conversion paused",
+      "info"
+    );
+  };
+
+  const handleToggleAv1KeepOriginal = async () => {
+    const next = settings.av1_keep_original === "true" ? "false" : "true";
+    await saveSetting("av1_keep_original", next);
+    showToast(
+      next === "true"
+        ? "Keep Original File enabled — source files will be preserved alongside AV1 outputs"
+        : "Replace Original mode enabled — source files will be removed after verified AV1 conversion",
+      "info"
+    );
   };
 
   const handleCacheAllArtwork = async () => {
@@ -879,6 +907,54 @@ export const Settings: React.FC = () => {
                     >
                       <HardDriveDownload size={12} className={isCachingArtwork ? "animate-bounce" : ""} />
                       <span>{isCachingArtwork ? "CACHING ARTWORK…" : "CACHE ALL ARTWORK LOCALLY"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Idle 10-bit AV1 Legacy Codec Converter */}
+                <div className={`rounded-lg border p-4 space-y-2 transition-colors ${
+                  settings.auto_av1_legacy_convert === "true"
+                    ? "bg-amber-950/20 border-amber-600/50"
+                    : "bg-gray-900/60 border-gray-800"
+                }`}>
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-start space-x-2.5">
+                      <Film size={15} className={settings.auto_av1_legacy_convert === "true" ? "text-amber-400 shrink-0 mt-0.5" : "text-gray-400 shrink-0 mt-0.5"} />
+                      <div>
+                        <div className="text-[10px] font-bold tracking-wider uppercase text-gray-200">
+                          IDLE 10-BIT AV1 LEGACY CONVERTER
+                        </div>
+                        <p className="text-[10px] text-gray-400 mt-0.5 leading-relaxed">
+                          Automatically converts legacy codecs (AVI, XviD, DivX, MPEG-2, WMV, MPEG-4) to 10-bit SVT-AV1 MKV when the app is idle (never touches H.264, H.265/HEVC, VP9, or AV1). Yields immediately during live broadcast; progress is shown in the system tray.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleToggleAutoAv1}
+                      className={`shrink-0 px-3 py-1.5 rounded border text-[10px] font-bold transition-all ${
+                        settings.auto_av1_legacy_convert === "true"
+                          ? "bg-amber-500/20 border-amber-500/60 text-amber-300"
+                          : "bg-gray-950 border-gray-700 text-gray-400 hover:text-gray-200"
+                      }`}
+                    >
+                      {settings.auto_av1_legacy_convert === "true" ? "● AV1 IDLE ACTIVE" : "DISABLED"}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between pt-2 border-t border-gray-800/80 gap-3">
+                    <span className="text-[9.5px] text-gray-400">
+                      <strong className="text-gray-200">Keep Original File:</strong> Preserve the original file on disk alongside the new AV1 <code className="text-gray-300">.mkv</code> (saves as <code className="text-gray-300">.av1.mkv</code> if source is already <code className="text-gray-300">.mkv</code>).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleToggleAv1KeepOriginal}
+                      className={`shrink-0 px-3 py-1 rounded border text-[9.5px] font-bold transition-all ${
+                        settings.av1_keep_original === "true"
+                          ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
+                          : "bg-rose-950/30 border-rose-700/50 text-rose-300 hover:bg-rose-950/50"
+                      }`}
+                    >
+                      {settings.av1_keep_original === "true" ? "✓ KEEP ORIGINAL" : "DELETE ORIGINAL"}
                     </button>
                   </div>
                 </div>

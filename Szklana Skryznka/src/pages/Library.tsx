@@ -9,6 +9,7 @@ import {
   useLibraryFilters,
   matchesLibraryFilter,
   isTroubledItem,
+  getTroubledReasons,
   TROUBLED_TAB_ID,
 } from "../utils/libraryFilters";
 
@@ -1378,11 +1379,13 @@ export const Library: React.FC = () => {
                       {seasonEpisodes.map((details) => {
                         const isSelected = selectedItem?.item.id === details.item.id;
                         const isZeroDuration = details.item.runtime === 0;
+                        const troubledReasons = selectedTab === TROUBLED_TAB_ID ? getTroubledReasons(details) : [];
                         return (
                           <div
                               key={details.item.id}
+                              title={troubledReasons.length > 0 ? `Troubled: ${troubledReasons.join(" · ")}` : undefined}
                               onClick={() => isSelecting ? toggleSelect(details.item.id, {} as any) : handleSelectCard(details)}
-                              className={`bg-panel border rounded-lg overflow-hidden cursor-pointer hover:scale-[1.02] transition-all duration-200 shadow-lg ${
+                              className={`group/card bg-panel border rounded-lg overflow-hidden cursor-pointer hover:scale-[1.02] transition-all duration-200 shadow-lg ${
                                 isSelecting && selectedIds.has(details.item.id)
                                   ? "border-accent shadow-[0_0_12px_rgba(6,182,212,0.3)] scale-[1.01]"
                                   : isSelected 
@@ -1532,7 +1535,21 @@ export const Library: React.FC = () => {
                                 })()}
                               </div>
 
-                              {/* Live Background Analysis Progress Bar Overlay */}
+                              {/* Troubled Reason Hover Overlay (visible when browsing the Troubled filter) */}
+                          {troubledReasons.length > 0 && (
+                            <div className="absolute inset-x-0 bottom-0 bg-red-950/95 border-t border-red-500/60 p-2 z-30 opacity-0 group-hover/card:opacity-100 transition-opacity duration-200 pointer-events-none">
+                              <div className="text-[8px] font-extrabold uppercase tracking-wider text-red-300 mb-0.5">
+                                WHY IT'S TROUBLED
+                              </div>
+                              <ul className="space-y-0.5 text-[9px] text-red-100 font-sans leading-tight">
+                                {troubledReasons.map((reason, idx) => (
+                                  <li key={idx}>• {reason}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {/* Live Background Analysis Progress Bar Overlay */}
                               {details.files && details.files[0] && activeProgress[details.files[0].id] && activeProgress[details.files[0].id].progress < 100 && (
                                 <div className="absolute bottom-0 inset-x-0 bg-black/90 p-1.5 z-20 border-t border-amber-500/40 font-mono text-[8px] flex flex-col space-y-1">
                                   <div className="flex justify-between items-center text-amber-300 font-extrabold">
@@ -2006,11 +2023,13 @@ export const Library: React.FC = () => {
                     const details = entry;
                     const isSelected = selectedItem?.item.id === details.item.id;
                     const isZeroDuration = details.item.runtime === 0;
+                    const troubledReasons = selectedTab === TROUBLED_TAB_ID ? getTroubledReasons(details) : [];
                     return (
                       <div
                         key={details.item.id}
+                        title={troubledReasons.length > 0 ? `Troubled: ${troubledReasons.join(" · ")}` : undefined}
                         onClick={() => isSelecting ? toggleSelect(details.item.id, {} as any) : handleSelectCard(details)}
-                        className={`media-card-opt bg-panel border rounded-lg overflow-hidden cursor-pointer hover:scale-[1.02] transition-all duration-200 shadow-lg ${
+                        className={`group/card media-card-opt bg-panel border rounded-lg overflow-hidden cursor-pointer hover:scale-[1.02] transition-all duration-200 shadow-lg ${
                           isSelecting && selectedIds.has(details.item.id)
                             ? "border-accent shadow-[0_0_12px_rgba(6,182,212,0.3)] scale-[1.01]"
                             : isSelected 
@@ -2168,6 +2187,20 @@ export const Library: React.FC = () => {
                               );
                             })()}
                           </div>
+
+                          {/* Troubled Reason Hover Overlay (visible when browsing the Troubled filter) */}
+                          {troubledReasons.length > 0 && (
+                            <div className="absolute inset-x-0 bottom-0 bg-red-950/95 border-t border-red-500/60 p-2 z-30 opacity-0 group-hover/card:opacity-100 transition-opacity duration-200 pointer-events-none">
+                              <div className="text-[8px] font-extrabold uppercase tracking-wider text-red-300 mb-0.5">
+                                WHY IT'S TROUBLED
+                              </div>
+                              <ul className="space-y-0.5 text-[9px] text-red-100 font-sans leading-tight">
+                                {troubledReasons.map((reason, idx) => (
+                                  <li key={idx}>• {reason}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
 
                           {/* Live Background Analysis Progress Bar Overlay */}
                           {details.files && details.files[0] && activeProgress[details.files[0].id] && activeProgress[details.files[0].id].progress < 100 && (
@@ -2522,10 +2555,13 @@ export const Library: React.FC = () => {
                   <div className="border-t border-gray-800 pt-4 space-y-2">
                     <div className="text-[10px] text-gray-500 tracking-wider">MEDIA FILE TELEMETRY</div>
                     <div className="bg-gray-950 p-2.5 rounded border border-gray-800 space-y-2 text-[10px] font-mono text-gray-400">
-                      <div className="flex justify-between border-b border-gray-900 pb-1.5">
+                      <div className="flex flex-col space-y-1 border-b border-gray-900 pb-2">
                         <span className="text-gray-500">FILEPATH:</span>
-                        <span className="text-gray-300 truncate max-w-[200px]" title={selectedItem.files[0].file_path}>
-                          {selectedItem.files[0].file_path.split("/").pop()}
+                        <span
+                          className="text-gray-300 break-all select-all text-[9.5px] leading-snug bg-black/40 border border-gray-900 rounded px-2 py-1"
+                          title={selectedItem.files[0].file_path}
+                        >
+                          {selectedItem.files[0].file_path}
                         </span>
                       </div>
                       <div className="flex justify-between items-center border-b border-gray-900 pb-1.5">

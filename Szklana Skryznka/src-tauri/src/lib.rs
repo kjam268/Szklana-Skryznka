@@ -2016,6 +2016,17 @@ async fn convert_legacy_file_to_av1(
         .and_then(|s| s.to_str())
         .ok_or_else(|| "Invalid source filename".to_string())?;
 
+    // Read user preference: keep original file on disk instead of deleting it after AV1 conversion
+    let keep_original = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM settings WHERE key = 'av1_keep_original'"
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|v| v != "false")
+    .unwrap_or(true);
+
     // Write temp output outside watched library directories so the OS watcher never triggers a scan/kill loop
     let tmp_dir = app
         .path()
@@ -2025,8 +2036,8 @@ async fn convert_legacy_file_to_av1(
     let _ = tokio::fs::create_dir_all(&tmp_dir).await;
     let tmp_path = tmp_dir.join(format!("{}.av1.tmp.mkv", file_id));
     let mut final_path = parent.join(format!("{}.mkv", stem));
-    // If another distinct file already exists at `<stem>.mkv` (not the source itself), avoid clobbering it
-    if final_path != src_path && final_path.exists() {
+    // Avoid overwriting the original when keep_original is enabled or when another file exists at `<stem>.mkv`
+    if (keep_original && final_path == src_path) || (final_path != src_path && final_path.exists()) {
         final_path = parent.join(format!("{}.av1.mkv", stem));
     }
 
@@ -2286,11 +2297,13 @@ async fn convert_legacy_file_to_av1(
         return Err(format!("DB update failed after AV1 conversion: {}", e));
     }
 
-    // DB updated cleanly — now safe to remove backup/original
-    if final_path == src_path {
-        let _ = tokio::fs::remove_file(&backup_path).await;
-    } else {
-        let _ = tokio::fs::remove_file(src_path).await;
+    // DB updated cleanly — remove backup/original only when Keep Original File mode is disabled
+    if !keep_original {
+        if final_path == src_path {
+            let _ = tokio::fs::remove_file(&backup_path).await;
+        } else {
+            let _ = tokio::fs::remove_file(src_path).await;
+        }
     }
 
     // Clear old analysis job so Pass 2 re-verifies the new AV1 file

@@ -35,20 +35,40 @@ const STORAGE_KEY = "szklana_library_filters_v1";
 const EVENT_NAME = "szklana-library-filters-changed";
 
 /**
+ * Returns human-readable reasons why a media item is flagged as Troubled.
+ * Empty array means the item is healthy.
+ */
+export function getTroubledReasons(details: MediaItemDetails): string[] {
+  const reasons: string[] = [];
+  if ((details.item.runtime ?? 0) <= 0) {
+    reasons.push("0s duration (unreadable or missing container duration)");
+  }
+  if (!details.files || details.files.length === 0) {
+    reasons.push("No media file linked on disk");
+    return reasons;
+  }
+  const f = details.files[0];
+  if (!f.file_path || f.file_path.trim().length === 0) {
+    reasons.push("Missing file path");
+  }
+  if ((f.file_size ?? 0) <= 0) {
+    reasons.push("0-byte file (empty or corrupt)");
+  }
+  if ((f.duration ?? 0) <= 0 && (details.item.runtime ?? 0) > 0) {
+    reasons.push("Media file track duration is 0s");
+  }
+  if (f.quality_score_done === 1 && (f.quality_score ?? 0) <= 0) {
+    reasons.push("Quality analysis failed (0% VQS)");
+  }
+  return reasons;
+}
+
+/**
  * Returns true if a media item has broken/missing media, 0 duration, empty file size,
  * or failed quality analysis (0% after Pass 2).
  */
 export function isTroubledItem(details: MediaItemDetails): boolean {
-  if ((details.item.runtime ?? 0) <= 0) return true;
-  if (!details.files || details.files.length === 0) return true;
-  return details.files.some(
-    (f) =>
-      (f.file_size ?? 0) <= 0 ||
-      (f.duration ?? 0) <= 0 ||
-      !f.file_path ||
-      f.file_path.trim().length === 0 ||
-      (f.quality_score_done === 1 && (f.quality_score ?? 0) <= 0)
-  );
+  return getTroubledReasons(details).length > 0;
 }
 
 export function matchesLibraryFilter(
