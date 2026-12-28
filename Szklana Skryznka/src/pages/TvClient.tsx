@@ -249,23 +249,32 @@ export const TvClient: React.FC = () => {
     return `${lang} — ${layout} (${codec}${title})${defTag}`;
   };
 
+  const [subOffsetMs, setSubOffsetMs] = useState<number>(0);
+
   // Fetch subtitles (universal: external + embedded) and audio tracks
+  // Immediately clears previous channel/entry cues & guards async replies with `cancelled` so subtitles never mix across channels
   useEffect(() => {
+    setSubtitles([]);
+    setSelectedSubtitleId("off");
+    setCurrentCues([]);
+    setActiveCueText("");
+    setVttTrackUrl("");
+    setSubOffsetMs(0);
+    setAvailableAudioTracks([]);
+    setSelectedAudioTrackIdx(0);
+
     if (!activeEntry?.media_item_id) {
-      setSubtitles([]);
-      setSelectedSubtitleId("off");
-      setCurrentCues([]);
-      setActiveCueText("");
-      setVttTrackUrl("");
-      setAvailableAudioTracks([]);
       return;
     }
+
+    let cancelled = false;
 
     invoke<SubtitleRecordInfo[]>("get_media_subtitles", {
       mediaItemId: activeEntry.media_item_id,
       filePath: activeEntry.file_path || null,
     })
       .then((res) => {
+        if (cancelled) return;
         setSubtitles(res || []);
         const prefSub = res?.find(s => s.language?.toLowerCase().startsWith(defaultSubLang));
         const defaultSub = prefSub || res?.find(s => s.is_default === 1) || res?.[0];
@@ -276,6 +285,7 @@ export const TvClient: React.FC = () => {
         }
       })
       .catch((err) => {
+        if (cancelled) return;
         console.error("Failed to fetch subtitles in TV client:", err);
         setSubtitles([]);
       });
@@ -284,6 +294,7 @@ export const TvClient: React.FC = () => {
     if (activeEntry.file_path) {
       invoke<{ audio: AudioStreamInfo[] }>("list_media_streams", { path: activeEntry.file_path })
         .then((streams) => {
+          if (cancelled) return;
           const audioTracks = streams.audio || [];
           setAvailableAudioTracks(audioTracks);
           const prefIdx = audioTracks.findIndex(t => t.language?.toLowerCase().startsWith(defaultAudioLang));
@@ -291,6 +302,7 @@ export const TvClient: React.FC = () => {
           setSelectedAudioTrackIdx(defaultIdx >= 0 ? defaultIdx : 0);
         })
         .catch(() => {
+          if (cancelled) return;
           const fallback: AudioStreamInfo[] = [{
             index: 0, codec_name: "aac", codec_long_name: "AAC",
             sample_rate: 48000, channels: 2, channel_layout: "Stereo",
@@ -300,13 +312,12 @@ export const TvClient: React.FC = () => {
           setAvailableAudioTracks(fallback);
           setSelectedAudioTrackIdx(0);
         });
-    } else {
-      setAvailableAudioTracks([]);
-      setSelectedAudioTrackIdx(0);
     }
-  }, [activeEntry?.media_item_id]);
 
-  const [subOffsetMs, setSubOffsetMs] = useState<number>(0);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChannelId, activeEntry?.id, activeEntry?.media_item_id, activeEntry?.file_path]);
 
   // Load and parse selected subtitle track via Tauri IPC
   useEffect(() => {
@@ -637,17 +648,17 @@ export const TvClient: React.FC = () => {
             </div>
           )}
 
-          {/* FIRST 2 MINUTES MOVIE INTRO CARD (Title + Description) */}
+          {/* FIRST 2 MINUTES MOVIE INTRO CARD — Top-left broadcast strip (clear of subtitles & controls) */}
           {activeEntry && showIntroCard && !showControls && (
-            <div className="absolute bottom-10 left-8 z-20 max-w-lg bg-black/80 backdrop-blur-md border border-white/15 rounded-xl px-5 py-4 shadow-2xl pointer-events-none">
-              <div className="text-[10px] font-mono font-bold uppercase tracking-widest text-cyan-400 mb-1">
+            <div className="absolute top-7 left-8 z-20 max-w-md bg-gradient-to-r from-black/80 via-black/65 to-black/35 backdrop-blur-md border border-white/10 border-l-[3px] border-l-cyan-400 rounded-r-xl px-4 py-3 shadow-2xl pointer-events-none transition-all duration-500">
+              <div className="text-[9.5px] font-mono font-bold uppercase tracking-[0.16em] text-cyan-400/95 mb-0.5 truncate">
                 {t("now_playing", uiLang)}{activeEntry.year ? ` · ${activeEntry.year}` : ""}{activeEntry.director ? ` · ${uiLang === "fr" ? "Réal." : "Dir."} ${activeEntry.director}` : ""}
               </div>
-              <div className="text-white font-extrabold text-xl leading-tight mb-1.5 drop-shadow">
+              <div className="text-white font-bold text-lg leading-snug tracking-tight drop-shadow">
                 {activeEntry.item_title}
               </div>
               {activeEntry.synopsis && activeEntry.synopsis !== "Scanned local content" && (
-                <p className="text-gray-300 text-xs leading-relaxed line-clamp-3 font-sans">
+                <p className="text-gray-200/85 text-xs leading-relaxed line-clamp-2 font-sans mt-1">
                   {activeEntry.synopsis}
                 </p>
               )}

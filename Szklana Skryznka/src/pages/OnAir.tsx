@@ -309,17 +309,22 @@ export const OnAir: React.FC = () => {
   };
 
   // Fetch universal subtitles (external + embedded) and probe real audio tracks
+  // Immediately clears previous channel/entry cues & guards async replies with `cancelled` so subtitles never mix across channels
   useEffect(() => {
+    setSubtitles([]);
+    setSelectedSubtitleId("off");
+    setCurrentCues([]);
+    setActiveCueText("");
+    setVttTrackUrl("");
+    setSubOffsetMs(0);
+    setAvailableAudioTracks([]);
+    setSelectedAudioTrackIdx(0);
+
     if (!activeEntry?.media_item_id) {
-      setSubtitles([]);
-      setSelectedSubtitleId("off");
-      setCurrentCues([]);
-      setActiveCueText("");
-      setVttTrackUrl("");
-      setAvailableAudioTracks([]);
-      setSelectedAudioTrackIdx(0);
       return;
     }
+
+    let cancelled = false;
 
     // Fetch subtitles
     invoke<SubtitleRecordInfo[]>("get_media_subtitles", {
@@ -327,12 +332,14 @@ export const OnAir: React.FC = () => {
       filePath: activeEntry.file_path || null,
     })
       .then((res) => {
+        if (cancelled) return;
         setSubtitles(res || []);
         const prefSub = res?.find(s => s.language?.toLowerCase().startsWith(defaultSubLang));
         const defaultSub = prefSub || res?.find(s => s.is_default === 1) || res?.[0];
         setSelectedSubtitleId(defaultSub ? defaultSub.id : "off");
       })
       .catch((err) => {
+        if (cancelled) return;
         console.error("Failed to fetch subtitles:", err);
         setSubtitles([]);
       });
@@ -341,6 +348,7 @@ export const OnAir: React.FC = () => {
     if (activeEntry.file_path) {
       invoke<{ audio: AudioStreamInfo[] }>("list_media_streams", { path: activeEntry.file_path })
         .then((streams) => {
+          if (cancelled) return;
           const audioTracks = streams.audio || [];
           setAvailableAudioTracks(audioTracks);
           // Pre-select preferred language track, or default track, or first track
@@ -349,6 +357,7 @@ export const OnAir: React.FC = () => {
           setSelectedAudioTrackIdx(defaultIdx >= 0 ? defaultIdx : 0);
         })
         .catch(() => {
+          if (cancelled) return;
           // Fallback to CSV metadata if probing fails
           const fallback: AudioStreamInfo[] = [{
             index: 0, codec_name: "aac", codec_long_name: "AAC",
@@ -359,11 +368,12 @@ export const OnAir: React.FC = () => {
           setAvailableAudioTracks(fallback);
           setSelectedAudioTrackIdx(0);
         });
-    } else {
-      setAvailableAudioTracks([]);
-      setSelectedAudioTrackIdx(0);
     }
-  }, [activeEntry?.media_item_id, activeEntry?.file_path]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChannelId, activeEntry?.id, activeEntry?.media_item_id, activeEntry?.file_path]);
 
   // Load and parse selected subtitle content via Tauri command
   useEffect(() => {
@@ -620,12 +630,16 @@ export const OnAir: React.FC = () => {
     const streamKey = activeFilePath ? `${currentChId}|${activeEntryId || ""}|${activeFilePath}` : null;
     const shouldUseHls = (!isWebCompatible || directVideoFailed) && !isAudioOnly;
 
+    let cancelled = false;
+
     if (activeFilePath && shouldUseHls) {
       // Same channel + schedule entry + file still running — don't restart
       if (currentPlayingFileRef.current === streamKey && hlsSrc) {
         return;
       }
       currentPlayingFileRef.current = streamKey;
+      // Clear stale HLS URL immediately so previous channel's segments never play while new transcode starts
+      setHlsSrc("");
       const targetSec = playoutState?.playout_position_ms ? playoutState.playout_position_ms / 1000 : 0;
       hlsPlayoutStartRef.current = targetSec;
       invoke<string>("start_transcode", {
@@ -636,9 +650,11 @@ export const OnAir: React.FC = () => {
         forceRestart: true,
       })
       .then(() => {
-        setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}`);
+        if (cancelled) return;
+        setHlsSrc(`http://127.0.0.1:8098/hls/stream.m3u8?t=${Date.now()}&ch=${encodeURIComponent(currentChId)}`);
       })
       .catch((err) => {
+        if (cancelled) return;
         console.warn("Transcoder launch failed:", err);
         currentPlayingFileRef.current = null;
         setHlsSrc("");
@@ -649,11 +665,15 @@ export const OnAir: React.FC = () => {
       invoke("stop_transcode").catch(() => {});
       setHlsSrc("");
     } else if (!activeFilePath) {
-      // Nothing scheduled — stop transcode
+      // Nothing scheduled (or channel switching/deleted) — stop transcode & clear URL
       currentPlayingFileRef.current = null;
       invoke("stop_transcode").catch(() => {});
       setHlsSrc("");
     }
+
+    return () => {
+      cancelled = true;
+    };
     // NOTE: monitorActive is intentionally NOT in the dep array here.
     // Pausing the monitor does not affect the shared transcode.
   }, [playoutState?.active_entry?.id, playoutState?.active_entry?.file_path, activeChannelId, isWebCompatible, directVideoFailed, isAudioOnly]);
@@ -1026,17 +1046,17 @@ export const OnAir: React.FC = () => {
               </div>
             )}
 
-            {/* FIRST 2 MINUTES MOVIE INTRO CARD (Title + Description) */}
+            {/* FIRST 2 MINUTES MOVIE INTRO CARD — Top-left broadcast strip (never collides with subtitles) */}
             {activeEntry && monitorActive && showIntroCard && !showPlayerOverlay && (
-              <div className="absolute bottom-4 left-4 z-20 max-w-md bg-black/80 backdrop-blur-md border border-white/15 rounded-lg px-4 py-3 shadow-2xl pointer-events-none">
-                <div className="text-[9px] font-mono font-bold uppercase tracking-widest text-accent mb-0.5">
-                  NOW PLAYING{activeEntry.year ? ` · ${activeEntry.year}` : ""}{activeEntry.director ? ` · Dir. ${activeEntry.director}` : ""}
+              <div className="absolute top-12 left-3 z-20 max-w-sm bg-gradient-to-r from-black/80 via-black/65 to-black/35 backdrop-blur-md border border-white/10 border-l-2 border-l-accent rounded-r-lg px-3.5 py-2.5 shadow-2xl pointer-events-none transition-all duration-500">
+                <div className="text-[8.5px] font-mono font-bold uppercase tracking-[0.14em] text-accent/95 mb-0.5 truncate">
+                  NOW PLAYING{activeEntry.year ? ` · ${activeEntry.year}` : ""}{activeEntry.director ? ` · ${activeEntry.director}` : ""}
                 </div>
-                <div className="text-white font-extrabold text-sm leading-tight mb-1">
+                <div className="text-white font-bold text-xs leading-snug tracking-tight">
                   {activeEntry.item_title}
                 </div>
                 {activeEntry.synopsis && activeEntry.synopsis !== "Scanned local content" && (
-                  <p className="text-gray-300 text-[10px] leading-relaxed line-clamp-2 font-sans">
+                  <p className="text-gray-300/90 text-[10px] leading-snug line-clamp-2 font-sans mt-1">
                     {activeEntry.synopsis}
                   </p>
                 )}

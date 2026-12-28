@@ -408,10 +408,10 @@ export const useChannelStore = create<ChannelStore>((set, get) => ({
     try {
       const channels = await invoke<Channel[]>("get_channel_status");
       set({ channels });
-      // Keep activeChannelId valid
+      // Keep activeChannelId valid (and clear stale playoutState if active channel disappeared)
       const { activeChannelId } = get();
       if (channels.length > 0 && !channels.find(c => c.id === activeChannelId)) {
-        set({ activeChannelId: channels[0].id });
+        set({ activeChannelId: channels[0].id, playoutState: null });
       }
     } catch (e) {
       console.error(e);
@@ -448,10 +448,16 @@ export const useChannelStore = create<ChannelStore>((set, get) => ({
     return channel;
   },
   deleteChannel: async (channelId) => {
+    const wasActive = get().activeChannelId === channelId;
+    if (wasActive) {
+      // Immediately clear playoutState & stop running transcode so deleted channel's movie never bleeds into the fallback channel
+      set({ playoutState: null });
+      await invoke("stop_transcode").catch(() => {});
+    }
     await invoke("delete_channel", { channelId });
     await get().fetchChannels();
-    const { channels, activeChannelId } = get();
-    if (activeChannelId === channelId && channels.length > 0) {
+    const { channels } = get();
+    if (wasActive && channels.length > 0) {
       set({ activeChannelId: channels[0].id, playoutState: null });
     }
   },

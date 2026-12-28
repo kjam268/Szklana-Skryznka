@@ -177,6 +177,26 @@ export const Library: React.FC = () => {
     return `Video Score: ${video}% | Audio Score: ${audio}%`;
   };
 
+  const computeGroupAvgVqs = (group: MediaItemDetails[]) => {
+    let sum = 0;
+    let scoredCount = 0;
+    let allDone = true;
+    for (let i = 0; i < group.length; i++) {
+      const f = group[i].files?.[0];
+      if (!f) continue;
+      const hasCodec = Boolean(f.video_codec && f.video_codec !== "Unknown");
+      if (hasCodec && f.quality_score !== undefined && f.quality_score !== null) {
+        sum += f.quality_score;
+        scoredCount++;
+        if (f.quality_score_done !== 1) allDone = false;
+      }
+    }
+    if (scoredCount === 0) return null;
+    const pct = Math.round(sum / scoredCount);
+    const isDone = allDone && scoredCount === group.length;
+    return { pct, isDone, scoredCount, total: group.length };
+  };
+
   const capitalizeTitle = (title: string): string => {
     if (!title) return "";
     return title
@@ -1757,8 +1777,23 @@ export const Library: React.FC = () => {
                             className="w-full h-full object-cover"
                             loading="lazy" decoding="async"
                           />
-                          <div className="absolute top-2 left-2 text-[9px] bg-accent/80 px-1.5 py-0.5 rounded text-background tracking-wider font-extrabold shadow border border-accent/20">
-                            TV SHOW
+                          <div className="absolute top-2 left-2 flex flex-col space-y-1 items-start z-20">
+                            <div className="text-[9px] bg-accent/80 px-1.5 py-0.5 rounded text-background tracking-wider font-extrabold shadow border border-accent/20">
+                              TV SHOW
+                            </div>
+                            {(() => {
+                              const avg = computeGroupAvgVqs(group);
+                              if (!avg) return null;
+                              return (
+                                <div
+                                  title={`Average VQS: ${avg.pct}% (${getQualityTierLabel(avg.pct)}) across ${avg.scoredCount}/${avg.total} episodes`}
+                                  className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 border ${avg.isDone ? "shadow" : ""} ${getQualityBadgeClass(avg.pct, avg.isDone, true)}`}
+                                >
+                                  <Crown size={8} className="fill-current" />
+                                  <span>{avg.isDone ? "" : "~"}{avg.pct}%</span>
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           {/* Classic Film Toggle Overlay (Top Right) */}
@@ -1868,8 +1903,23 @@ export const Library: React.FC = () => {
                               className="w-full h-full object-cover"
                               loading="lazy" decoding="async"
                             />
-                            <div className="absolute top-2 left-2 text-[9px] bg-accent/80 px-1.5 py-0.5 rounded text-background tracking-wider font-extrabold shadow border border-accent/20">
-                              TV SHOW
+                            <div className="absolute top-2 left-2 flex flex-col space-y-1 items-start z-20">
+                              <div className="text-[9px] bg-accent/80 px-1.5 py-0.5 rounded text-background tracking-wider font-extrabold shadow border border-accent/20">
+                                TV SHOW
+                              </div>
+                              {(() => {
+                                const avg = computeGroupAvgVqs(group);
+                                if (!avg) return null;
+                                return (
+                                  <div
+                                    title={`Average VQS: ${avg.pct}% (${getQualityTierLabel(avg.pct)}) across ${avg.scoredCount}/${avg.total} episodes`}
+                                    className={`text-[8.5px] px-1.5 py-0.5 rounded tracking-wider font-extrabold flex items-center space-x-1 border ${avg.isDone ? "shadow" : ""} ${getQualityBadgeClass(avg.pct, avg.isDone, true)}`}
+                                  >
+                                    <Crown size={8} className="fill-current" />
+                                    <span>{avg.isDone ? "" : "~"}{avg.pct}%</span>
+                                  </div>
+                                );
+                              })()}
                             </div>
 
                             {/* Classic Film Toggle Overlay (Top Right) */}

@@ -1004,6 +1004,19 @@ pub(crate) fn compile_search_hint(
         }
 
         let words: Vec<&str> = stripped.split_whitespace().collect();
+        // Prioritize leading 2..=3 word documentary main titles BEFORE long subtitle tails
+        // (e.g. "Attenborough's Journey Intro To The First Life Series" -> "Attenborough's Journey",
+        //       "Survival Island The Animal Cities Of South Georgia" -> "Survival Island")
+        if words.len() >= 5 {
+            for take_n in [2usize, 3, 4] {
+                if take_n < words.len() {
+                    let head = words[..take_n].join(" ");
+                    if head.len() >= 4 {
+                        push_fn(head, None);
+                    }
+                }
+            }
+        }
         if words.len() >= 3 {
             for skip in 1..=2.min(words.len() - 1) {
                 let sub = words[skip..].join(" ");
@@ -1012,16 +1025,6 @@ pub(crate) fn compile_search_hint(
                         push_fn(sub.clone(), Some(y));
                     }
                     push_fn(sub, None);
-                }
-            }
-        }
-        if words.len() >= 5 {
-            for take_n in [4usize, 3, 2] {
-                if take_n < words.len() {
-                    let head = words[..take_n].join(" ");
-                    if head.len() >= 4 {
-                        push_fn(head, None);
-                    }
                 }
             }
         }
@@ -1316,7 +1319,7 @@ async fn fetch_raw_online_metadata(
                 const MIN_CONFIDENCE: f64 = 40.0;
 
                 'outer_search: for active_type in search_types {
-                    for (q_text, q_year) in hint.queries.iter().take(6) {
+                    for (q_text, q_year) in hint.queries.iter().take(8) {
                         let year_param = if let Some(y) = q_year {
                             if active_type == "tv" {
                                 format!("&first_air_date_year={}", y)
@@ -1386,10 +1389,17 @@ async fn fetch_raw_online_metadata(
                     }
                 }
 
-                // 1c. Wikipedia + Wikidata fuzzy bridge fallback (Google-like full-text search -> exact TMDb/IMDb ID)
+                // 1c. Wikipedia + Wikidata fuzzy bridge fallback (try stripped title & short head if needed)
                 if resolved_id.is_none() {
-                    if let Some((wiki_q, _)) = hint.queries.first() {
-                        let prefer_tv = query_type == "tv";
+                    let prefer_tv = query_type == "tv";
+                    let mut wiki_candidates: Vec<String> = Vec::new();
+                    for (q, _) in hint.queries.iter().take(4) {
+                        let cleaned = strip_network_and_presenter_prefix(q);
+                        if !cleaned.is_empty() && !wiki_candidates.iter().any(|c| c.eq_ignore_ascii_case(&cleaned)) {
+                            wiki_candidates.push(cleaned);
+                        }
+                    }
+                    for wiki_q in wiki_candidates.iter().take(2) {
                         let (wd_tmdb, wd_imdb) = resolve_via_wikipedia_wikidata(
                             client,
                             wiki_q,
@@ -1401,6 +1411,7 @@ async fn fetch_raw_online_metadata(
 
                         if let Some((kind, id)) = wd_tmdb {
                             resolved_id = Some((kind, id, None));
+                            break;
                         } else if let Some(imdb_id) = wd_imdb {
                             let find_url = if is_v4 {
                                 format!("https://api.themoviedb.org/3/find/{}?external_source=imdb_id", imdb_id)
@@ -1423,6 +1434,7 @@ async fn fetch_raw_online_metadata(
                                     if let Some((kind, v)) = chosen {
                                         if let Some(id) = v["id"].as_i64() {
                                             resolved_id = Some((kind.to_string(), id, Some(v.clone())));
+                                            break;
                                         }
                                     }
                                 }
