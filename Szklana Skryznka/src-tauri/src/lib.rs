@@ -10,12 +10,11 @@ pub mod os_icons;
 pub mod subtitles;
 pub mod transcoder;
 pub mod hls_server;
-pub mod tray_icons;
 
 use tauri::Manager;
 use tauri::Emitter;
 use tauri::Listener;
-use tauri::menu::{Menu, MenuItem, IconMenuItem, Submenu, CheckMenuItem};
+use tauri::menu::{Menu, MenuItem, Submenu, CheckMenuItem};
 
 pub struct RecentHistory {
     pub items: std::sync::Mutex<Vec<(String, String)>>,
@@ -116,93 +115,28 @@ pub fn run() {
                 });
             }
 
-            // --- Broadcast Header (Live On Air & Up Next) ---
-            let on_air_item = IconMenuItem::with_id(
-                &handle,
-                "on_air_status",
-                "Standby — No Program On Air",
-                false,
-                Some(tray_icons::orb_slate()),
-                None::<&str>,
-            ).unwrap();
-            let up_next_item = IconMenuItem::with_id(
-                &handle,
-                "up_next_status",
-                "Up Next: None Scheduled",
-                false,
-                Some(tray_icons::orb_cyan()),
-                None::<&str>,
-            ).unwrap();
+            // --- Compact Broadcast Header ---
+            let on_air_item = MenuItem::with_id(&handle, "on_air_status", "Standby", false, None::<&str>).unwrap();
+            let up_next_item = MenuItem::with_id(&handle, "up_next_status", "Next: None", false, None::<&str>).unwrap();
 
-            // --- One-Click Broadcast Actions ---
-            let open_web_player_item = IconMenuItem::with_id(
-                &handle,
-                "open_web_player",
-                "Open Web Player (Browser)",
-                true,
-                Some(tray_icons::web_player_icon()),
-                None::<&str>,
-            ).unwrap();
-            let copy_lan_url_item = IconMenuItem::with_id(
-                &handle,
-                "copy_lan_url",
-                "Copy LAN Stream URL",
-                true,
-                Some(tray_icons::copy_link_icon()),
-                None::<&str>,
-            ).unwrap();
-            let open_tv_window_item = IconMenuItem::with_id(
-                &handle,
-                "open_tv_window",
-                "Open TV Window",
-                true,
-                Some(tray_icons::tv_window_icon()),
-                None::<&str>,
-            ).unwrap();
-            let stop_transcode_item = IconMenuItem::with_id(
-                &handle,
-                "stop_transcode",
-                "Stop Live Transcode",
-                true,
-                Some(tray_icons::stop_badge_icon()),
-                None::<&str>,
-            ).unwrap();
+            // --- Broadcast Submenu ---
+            let broadcast_submenu = Submenu::with_id(&handle, "broadcast_menu", "Broadcast", true).unwrap();
+            let _ = broadcast_submenu.append(&MenuItem::with_id(&handle, "open_web_player", "Open Web Player", true, None::<&str>).unwrap());
+            let _ = broadcast_submenu.append(&MenuItem::with_id(&handle, "copy_lan_url", "Copy LAN Stream URL", true, None::<&str>).unwrap());
+            let _ = broadcast_submenu.append(&MenuItem::with_id(&handle, "open_tv_window", "Open TV Window", true, None::<&str>).unwrap());
+            let _ = broadcast_submenu.append(&MenuItem::with_id(&handle, "stop_transcode", "Stop Live Transcode", true, None::<&str>).unwrap());
 
-            // --- Library & Background Worker Status ---
-            let status_item = IconMenuItem::with_id(
-                &handle,
-                "status",
-                "Szklana Skryznka: Idle",
-                false,
-                Some(tray_icons::orb_emerald()),
-                None::<&str>,
-            ).unwrap();
-            let progress_item = MenuItem::with_id(&handle, "progress", "Ready", false, None::<&str>).unwrap();
-            let watched_path_item = IconMenuItem::with_id(
-                &handle,
-                "watched_path",
-                "Watched: None",
-                false,
-                Some(tray_icons::folder_badge_icon()),
-                None::<&str>,
-            ).unwrap();
-            let scan_now_item = IconMenuItem::with_id(
-                &handle,
-                "scan_now",
-                "Scan Watched Folders Now",
-                true,
-                Some(tray_icons::orb_cyan()),
-                None::<&str>,
-            ).unwrap();
-            let pause_scans_item = CheckMenuItem::with_id(&handle, "pause_scans", "Pause Background Scans", true, false, None::<&str>).unwrap();
-            let offline_mode_item = CheckMenuItem::with_id(&handle, "offline_mode", "Offline Mode (No Internet Calls)", true, false, None::<&str>).unwrap();
+            // --- Compact Worker Status ---
+            let status_item = MenuItem::with_id(&handle, "status", "Idle", false, None::<&str>).unwrap();
+            let progress_item = MenuItem::with_id(&handle, "progress", "", false, None::<&str>).unwrap();
+            let watched_path_item = MenuItem::with_id(&handle, "watched_path", "Watched: None", false, None::<&str>).unwrap();
 
-            // --- Metadata Providers Submenu (declutters top level) ---
-            let providers_submenu = Submenu::with_id(&handle, "providers_menu", "Metadata Providers", true).unwrap();
-            let tmdb_status_item = IconMenuItem::with_id(&handle, "tmdb_status", "TMDb: Checking...", false, Some(tray_icons::orb_slate()), None::<&str>).unwrap();
-            let tvdb_status_item = IconMenuItem::with_id(&handle, "tvdb_status", "TheTVDB: Checking...", false, Some(tray_icons::orb_slate()), None::<&str>).unwrap();
-            let anilist_status_item = IconMenuItem::with_id(&handle, "anilist_status", "AniList: Checking...", false, Some(tray_icons::orb_slate()), None::<&str>).unwrap();
-            let omdb_status_item = IconMenuItem::with_id(&handle, "omdb_status", "OMDb: Checking...", false, Some(tray_icons::orb_slate()), None::<&str>).unwrap();
+            // --- Metadata Providers Submenu ---
+            let providers_submenu = Submenu::with_id(&handle, "providers_menu", "Providers", true).unwrap();
+            let tmdb_status_item = MenuItem::with_id(&handle, "tmdb_status", "TMDb: Checking...", false, None::<&str>).unwrap();
+            let tvdb_status_item = MenuItem::with_id(&handle, "tvdb_status", "TheTVDB: Checking...", false, None::<&str>).unwrap();
+            let anilist_status_item = MenuItem::with_id(&handle, "anilist_status", "AniList: Checking...", false, None::<&str>).unwrap();
+            let omdb_status_item = MenuItem::with_id(&handle, "omdb_status", "OMDb: Checking...", false, None::<&str>).unwrap();
             let _ = providers_submenu.append(&tmdb_status_item);
             let _ = providers_submenu.append(&tvdb_status_item);
             let _ = providers_submenu.append(&anilist_status_item);
@@ -217,35 +151,38 @@ pub fn run() {
             let _ = history_submenu.append(&recent_2);
             let _ = history_submenu.append(&recent_3);
 
+            // --- Library & Tools Submenu (keeps top-level tray compact) ---
+            let pause_scans_item = CheckMenuItem::with_id(&handle, "pause_scans", "Pause Background Scans", true, false, None::<&str>).unwrap();
+            let offline_mode_item = CheckMenuItem::with_id(&handle, "offline_mode", "Offline Mode", true, false, None::<&str>).unwrap();
+            let library_submenu = Submenu::with_id(&handle, "library_tools_menu", "Library", true).unwrap();
+            let _ = library_submenu.append(&watched_path_item);
+            let _ = library_submenu.append(&MenuItem::with_id(&handle, "scan_now", "Scan Now", true, None::<&str>).unwrap());
+            let _ = library_submenu.append(&pause_scans_item);
+            let _ = library_submenu.append(&offline_mode_item);
+            let _ = library_submenu.append(&providers_submenu);
+            let _ = library_submenu.append(&history_submenu);
+
             // --- Quick Navigation Submenu ---
             let nav_submenu = Submenu::with_id(&handle, "go_to_menu", "Go To", true).unwrap();
-            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_onair", "On Air", true, Some(tray_icons::orb_onair()), None::<&str>).unwrap());
-            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_grid", "The Grid", true, Some(tray_icons::orb_emerald()), None::<&str>).unwrap());
-            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_library", "Library", true, Some(tray_icons::orb_cyan()), None::<&str>).unwrap());
-            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_health", "Health & Stats", true, Some(tray_icons::orb_amber()), None::<&str>).unwrap());
-            let _ = nav_submenu.append(&IconMenuItem::with_id(&handle, "nav_settings", "Settings", true, Some(tray_icons::orb_indigo()), None::<&str>).unwrap());
+            let _ = nav_submenu.append(&MenuItem::with_id(&handle, "nav_onair", "On Air", true, None::<&str>).unwrap());
+            let _ = nav_submenu.append(&MenuItem::with_id(&handle, "nav_grid", "The Grid", true, None::<&str>).unwrap());
+            let _ = nav_submenu.append(&MenuItem::with_id(&handle, "nav_library", "Library", true, None::<&str>).unwrap());
+            let _ = nav_submenu.append(&MenuItem::with_id(&handle, "nav_health", "Health", true, None::<&str>).unwrap());
+            let _ = nav_submenu.append(&MenuItem::with_id(&handle, "nav_settings", "Settings", true, None::<&str>).unwrap());
 
             let tray_menu = Menu::with_items(&handle, &[
                 &on_air_item,
                 &up_next_item,
                 &tauri::menu::PredefinedMenuItem::separator(&handle).unwrap(),
-                &open_web_player_item,
-                &copy_lan_url_item,
-                &open_tv_window_item,
-                &stop_transcode_item,
+                &broadcast_submenu,
+                &library_submenu,
+                &nav_submenu,
                 &tauri::menu::PredefinedMenuItem::separator(&handle).unwrap(),
                 &status_item,
                 &progress_item,
-                &watched_path_item,
-                &scan_now_item,
-                &pause_scans_item,
-                &offline_mode_item,
-                &providers_submenu,
-                &history_submenu,
                 &tauri::menu::PredefinedMenuItem::separator(&handle).unwrap(),
-                &nav_submenu,
-                &IconMenuItem::with_id(&handle, "open", "Open Szklana Skryznka", true, Some(tray_icons::open_app_icon()), None::<&str>).unwrap(),
-                &IconMenuItem::with_id(&handle, "quit", "Quit", true, Some(tray_icons::stop_badge_icon()), None::<&str>).unwrap(),
+                &MenuItem::with_id(&handle, "open", "Open", true, None::<&str>).unwrap(),
+                &MenuItem::with_id(&handle, "quit", "Quit", true, None::<&str>).unwrap(),
             ]).unwrap();
 
             let _tray = tauri::tray::TrayIconBuilder::with_id("main-tray")
@@ -456,11 +393,31 @@ pub fn run() {
                             .unwrap_or(None);
 
                         if let Some(ref paths_str) = scanned_paths_str {
-                            // Update watched path item text in tray dynamically
-                            let cleaned_paths = if paths_str.trim().is_empty() {
-                                "Watched: None".to_string()
-                            } else {
-                                format!("Watched: {}", paths_str)
+                            // Show short folder name / count only (never full paths that bloat tray width)
+                            let short_paths: Vec<String> = paths_str
+                                .split(',')
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|p| {
+                                    std::path::Path::new(p)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(p)
+                                        .to_string()
+                                })
+                                .collect();
+                            let cleaned_paths = match short_paths.len() {
+                                0 => "Watched: None".to_string(),
+                                1 => {
+                                    let name = &short_paths[0];
+                                    let short = if name.chars().count() > 20 {
+                                        format!("{}…", name.chars().take(19).collect::<String>())
+                                    } else {
+                                        name.clone()
+                                    };
+                                    format!("Watched: {}", short)
+                                }
+                                n => format!("Watched: {} folders", n),
                             };
                             let _ = watched_path_item_watcher.set_text(cleaned_paths);
 
@@ -658,16 +615,13 @@ pub fn run() {
                             last_poster_sweep = None;
                         }
 
-                        let update_provider = |item: &IconMenuItem<tauri::Wry>, name: &str, configured: bool| {
+                        let update_provider = |item: &MenuItem<tauri::Wry>, name: &str, configured: bool| {
                             if is_offline {
-                                let _ = item.set_text(format!("{}: Offline Mode", name));
-                                let _ = item.set_icon(Some(tray_icons::orb_amber()));
+                                let _ = item.set_text(format!("{}: Offline", name));
                             } else if configured {
                                 let _ = item.set_text(format!("{}: Connected", name));
-                                let _ = item.set_icon(Some(tray_icons::orb_emerald()));
                             } else {
                                 let _ = item.set_text(format!("{}: Not Configured", name));
-                                let _ = item.set_icon(Some(tray_icons::orb_rose()));
                             }
                         };
                         update_provider(&tmdb_status_item_clone, "TMDb", tmdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false));
@@ -675,7 +629,7 @@ pub fn run() {
                         update_provider(&anilist_status_item_clone, "AniList", anilist_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false));
                         update_provider(&omdb_status_item_clone, "OMDb", omdb_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false));
 
-                        // Update Live Broadcast ("On Air" & "Up Next") tray header every ~10 seconds
+                        // Update Live Broadcast ("On Air" & "Next") compact tray header every ~10 seconds
                         if last_broadcast_tray_tick.map(|t| t.elapsed() >= std::time::Duration::from_secs(10)).unwrap_or(true) {
                             last_broadcast_tray_tick = Some(std::time::Instant::now());
                             let now_utc = chrono::Utc::now();
@@ -688,20 +642,18 @@ pub fn run() {
                             if let Ok(state) = playout::get_playout_state(&worker_pool, &active_ch_id, now_utc).await {
                                 if let Some(ref active) = state.active_entry {
                                     let rem_min = (active.entry.end_time - now_utc).num_minutes().max(0);
-                                    let short_title: String = if active.item_title.chars().count() > 28 {
-                                        format!("{}…", active.item_title.chars().take(27).collect::<String>())
+                                    let short_title: String = if active.item_title.chars().count() > 22 {
+                                        format!("{}…", active.item_title.chars().take(21).collect::<String>())
                                     } else {
                                         active.item_title.clone()
                                     };
-                                    let label = format!("ON AIR: {} ({}m left)", short_title, rem_min);
+                                    let label = format!("On Air: {} ({}m)", short_title, rem_min);
                                     let _ = on_air_item_clone.set_text(&label);
-                                    let _ = on_air_item_clone.set_icon(Some(tray_icons::orb_onair()));
                                     if let Some(tray) = worker_handle.tray_by_id("main-tray") {
                                         let _ = tray.set_tooltip(Some(format!("Szklana Skryznka — {}", label)));
                                     }
                                 } else {
-                                    let _ = on_air_item_clone.set_text("Standby — No Program On Air");
-                                    let _ = on_air_item_clone.set_icon(Some(tray_icons::orb_slate()));
+                                    let _ = on_air_item_clone.set_text("Standby");
                                     if let Some(tray) = worker_handle.tray_by_id("main-tray") {
                                         let _ = tray.set_tooltip(Some("Szklana Skryznka — Standby"));
                                     }
@@ -709,14 +661,14 @@ pub fn run() {
 
                                 if let Some(ref next) = state.next_entry {
                                     let start_hhmm = next.entry.start_time.with_timezone(&chrono::Local).format("%H:%M").to_string();
-                                    let short_next: String = if next.item_title.chars().count() > 24 {
-                                        format!("{}…", next.item_title.chars().take(23).collect::<String>())
+                                    let short_next: String = if next.item_title.chars().count() > 18 {
+                                        format!("{}…", next.item_title.chars().take(17).collect::<String>())
                                     } else {
                                         next.item_title.clone()
                                     };
-                                    let _ = up_next_item_clone.set_text(format!("Up Next: {} ({})", short_next, start_hhmm));
+                                    let _ = up_next_item_clone.set_text(format!("Next: {} ({})", short_next, start_hhmm));
                                 } else {
-                                    let _ = up_next_item_clone.set_text("Up Next: None Scheduled");
+                                    let _ = up_next_item_clone.set_text("Next: None");
                                 }
                             }
                         }
@@ -1866,7 +1818,7 @@ async fn evaluate_visual_quality<R: tauri::Runtime>(
     file_path: &str,
     duration: i32,
     filename: &str,
-    status_item: &IconMenuItem<R>,
+    status_item: &MenuItem<R>,
     progress_item: &MenuItem<R>,
     app_handle: &tauri::AppHandle<R>,
     pool: &sqlx::SqlitePool,
