@@ -1428,6 +1428,43 @@ export const Settings: React.FC = () => {
                       </div>
                     )}
                   </div>
+
+                  {/* Diagnostic Logs (Open folder or Copy last 150 lines) */}
+                  <div className="pt-3 border-t border-gray-800 space-y-2">
+                    <div className="text-[9px] font-bold uppercase tracking-widest text-gray-500">
+                      DIAGNOSTIC LOGS
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await invoke("open_logs_folder");
+                          } catch (e) {
+                            showToast(`Failed to open logs folder: ${e}`, "error");
+                          }
+                        }}
+                        className="flex-1 px-2.5 py-1.5 rounded border border-gray-700 bg-gray-900 hover:border-accent/50 hover:text-accent text-gray-300 text-[10px] font-bold transition-colors"
+                      >
+                        OPEN LOGS FOLDER
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const text = await invoke<string>("get_recent_logs", { lines: 150 });
+                            await navigator.clipboard.writeText(text);
+                            showToast("Copied last 150 log lines to clipboard", "success");
+                          } catch (e) {
+                            showToast(`Failed to copy logs: ${e}`, "error");
+                          }
+                        }}
+                        className="flex-1 px-2.5 py-1.5 rounded border border-accent/40 bg-accent/10 hover:bg-accent hover:text-background text-accent text-[10px] font-bold transition-colors"
+                      >
+                        COPY RECENT LOGS
+                      </button>
+                    </div>
+                  </div>
                   <p className="text-[9px] text-gray-600 text-center">Personal broadcast station — local-first, self-hosted, always-on.</p>
                 </div>
 

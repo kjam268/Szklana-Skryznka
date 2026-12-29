@@ -1,4 +1,5 @@
 import React from "react";
+import { invoke } from "@tauri-apps/api/core";
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -23,6 +24,12 @@ export class ErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     console.error("UI ErrorBoundary caught:", error, info);
+    invoke("log_frontend_error", {
+      level: "error",
+      source: "ErrorBoundary",
+      message: error?.message || String(error),
+      stack: info?.componentStack || error?.stack || null,
+    }).catch(() => {});
   }
 
   render() {

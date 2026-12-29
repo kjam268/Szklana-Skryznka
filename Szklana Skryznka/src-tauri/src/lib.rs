@@ -10,6 +10,7 @@ pub mod os_icons;
 pub mod subtitles;
 pub mod transcoder;
 pub mod hls_server;
+pub mod logging;
 
 use tauri::Manager;
 use tauri::Emitter;
@@ -59,14 +60,6 @@ fn copy_text_to_os_clipboard(text: &str) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Initialize structured tracing logs (honors RUST_LOG env var, defaults to info)
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
-        )
-        .try_init();
-
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -74,8 +67,15 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
 
-            // Terminate any orphaned ffmpeg processes left from previous runs/crashes
+            // Initialize rotating file + stderr logging + panic hook (<AppData>/logs/szklana.log)
             let app_data_opt = handle.path().app_data_dir().ok();
+            let log_dir = app_data_opt
+                .as_ref()
+                .map(|d| d.join("logs"))
+                .unwrap_or_else(|| std::env::temp_dir().join("szklana_logs"));
+            logging::init_logging(log_dir);
+
+            // Terminate any orphaned ffmpeg processes left from previous runs/crashes
             commands::cleanup_orphaned_ffmpeg(app_data_opt.as_deref());
             
             // Build native macOS menus and append Settings submenu
@@ -1751,6 +1751,9 @@ pub fn run() {
             commands::run_diagnostics,
             commands::resolve_duplicate_title,
             commands::resolve_all_duplicate_titles,
+            logging::log_frontend_error,
+            logging::get_recent_logs,
+            logging::open_logs_folder,
             commands::select_directory,
             commands::get_schedule_entries,
             commands::get_setting,
