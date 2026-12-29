@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { useDiagnosticsStore, useLibraryStore } from "../store";
+import { useDiagnosticsStore, useLibraryStore, useNotificationStore } from "../store";
 import { BarChart3, RefreshCw, FileWarning, Copy, Play, Film, Clock, Award, ShieldCheck, Flame, Tv, History } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 
@@ -11,7 +11,10 @@ export const Health: React.FC = () => {
   const fetchReport = useDiagnosticsStore((s) => s.fetchReport);
   const items = useLibraryStore((s) => s.items);
   const fetchItems = useLibraryStore((s) => s.fetchItems);
+  const showToast = useNotificationStore((s) => s.showToast);
   const [activeTab, setActiveTab] = useState<"plays" | "telemetry" | "integrity" | "history" | "heatmap">("plays");
+  const [resolvingTitle, setResolvingTitle] = useState<string | null>(null);
+  const [resolvingAll, setResolvingAll] = useState(false);
   const [historyEntries, setHistoryEntries] = useState<any[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [heatmapData, setHeatmapData] = useState<any[]>([]);
@@ -411,9 +414,32 @@ export const Health: React.FC = () => {
 
             {/* Duplicate Metadata list */}
             <div className="bg-panel border border-gray-800 rounded-lg p-4 flex flex-col overflow-hidden">
-              <div className="text-xs text-gray-400 font-bold mb-2.5 flex items-center space-x-1.5 pb-2 border-b border-gray-800 shrink-0">
-                <Copy size={14} className="text-amber-500" />
-                <span>DUPLICATE TITLE CARDS</span>
+              <div className="text-xs text-gray-400 font-bold mb-2.5 flex items-center justify-between pb-2 border-b border-gray-800 shrink-0">
+                <div className="flex items-center space-x-1.5">
+                  <Copy size={14} className="text-amber-500" />
+                  <span>DUPLICATE TITLE CARDS</span>
+                </div>
+                {report?.duplicate_metadata && report.duplicate_metadata.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={resolvingAll || resolvingTitle !== null}
+                    onClick={async () => {
+                      setResolvingAll(true);
+                      try {
+                        const removed = await invoke<number>("resolve_all_duplicate_titles");
+                        showToast(`Merged ${removed} duplicate title card(s) (kept highest VQS)`, "success");
+                        await Promise.all([fetchReport(), fetchItems(true)]);
+                      } catch (e) {
+                        showToast(`Merge failed: ${e}`, "error");
+                      } finally {
+                        setResolvingAll(false);
+                      }
+                    }}
+                    className="text-[9px] bg-amber-500/15 hover:bg-amber-500 hover:text-background text-amber-400 border border-amber-500/40 px-2 py-0.5 rounded font-mono uppercase transition-colors disabled:opacity-40"
+                  >
+                    {resolvingAll ? "MERGING…" : `MERGE ALL (${report.duplicate_metadata.length})`}
+                  </button>
+                )}
               </div>
 
               <div className="flex-1 overflow-y-auto space-y-2 pr-1 text-xs">
@@ -421,12 +447,29 @@ export const Health: React.FC = () => {
                   report.duplicate_metadata.map((title, idx) => (
                     <div 
                       key={idx} 
-                      className="p-2.5 bg-gray-950 border border-gray-800 rounded text-[11px] text-gray-300 font-bold hover:border-amber-500/40 flex justify-between items-center"
+                      className="p-2.5 bg-gray-950 border border-gray-800 rounded text-[11px] text-gray-300 font-bold hover:border-amber-500/40 flex justify-between items-center gap-2"
                     >
-                      <span>{title}</span>
-                      <span className="text-[9px] bg-amber-500/10 text-amber-500 border border-amber-500/20 px-1.5 py-0.5 rounded font-mono uppercase">
-                        RESOLVE REQD
-                      </span>
+                      <span className="truncate">{title}</span>
+                      <button
+                        type="button"
+                        disabled={resolvingAll || resolvingTitle !== null}
+                        onClick={async () => {
+                          setResolvingTitle(title);
+                          try {
+                            const removed = await invoke<number>("resolve_duplicate_title", { title });
+                            showToast(`Merged "${title}" (${removed} duplicate removed, kept best VQS)`, "success");
+                            await Promise.all([fetchReport(), fetchItems(true)]);
+                          } catch (e) {
+                            showToast(`Merge failed: ${e}`, "error");
+                          } finally {
+                            setResolvingTitle(null);
+                          }
+                        }}
+                        className="shrink-0 text-[9px] bg-amber-500/10 hover:bg-amber-500 hover:text-background text-amber-400 border border-amber-500/30 px-2 py-0.5 rounded font-mono uppercase transition-colors disabled:opacity-40 cursor-pointer"
+                        title="Merge duplicate cards for this title, keeping the highest VQS file"
+                      >
+                        {resolvingTitle === title ? "MERGING…" : "MERGE"}
+                      </button>
                     </div>
                   ))
                 ) : (

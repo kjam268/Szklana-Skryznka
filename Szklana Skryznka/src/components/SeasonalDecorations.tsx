@@ -1,21 +1,25 @@
 import React, { useEffect, useState } from "react";
-import { SEASONAL_THEMES, type SeasonalTheme } from "../themes/seasonalThemes";
+import { SEASONAL_THEMES, PSYCHEDELIC_60S_THEME, type SeasonalTheme } from "../themes/seasonalThemes";
 import { SeasonalAmbientObjects } from "./SeasonalAmbientObjects";
 
 /**
  * Full-bleed themed background image + atmospheric vignette + animated themed
- * particles for all 20 global celebrations — strictly behind all UI buttons,
- * panels, and controls (z-0, pointer-events-none).
+ * particles for all 20 global celebrations + random 60s psychedelic surprise mode —
+ * strictly behind all UI buttons, panels, and controls (z-0, pointer-events-none).
  */
 export const SeasonalDecorations: React.FC = () => {
   const [activeTheme, setActiveTheme] = useState<SeasonalTheme | null>(() => {
     const id = document.documentElement.dataset.seasonalTheme;
-    return id ? SEASONAL_THEMES.find((t) => t.id === id) || null : null;
+    if (!id) return null;
+    if (id === PSYCHEDELIC_60S_THEME.id) return PSYCHEDELIC_60S_THEME;
+    return SEASONAL_THEMES.find((t) => t.id === id) || null;
   });
+  const [imgHidden, setImgHidden] = useState(false);
 
   useEffect(() => {
     const onChange = (e: Event) => {
       const custom = e as CustomEvent<SeasonalTheme | null>;
+      setImgHidden(false);
       setActiveTheme(custom.detail ?? null);
     };
     window.addEventListener("seasonal-theme-changed", onChange);
@@ -30,19 +34,27 @@ export const SeasonalDecorations: React.FC = () => {
       className="pointer-events-none select-none absolute inset-0 overflow-hidden z-0"
     >
       {/* Layer 1: Full-Bleed Background Image (static composited layer — avoids continuous GPU rescale) */}
-      <img
-        key={activeTheme.id}
-        src={`/themes/${activeTheme.id}.webp`}
-        alt=""
-        decoding="async"
-        className="absolute inset-0 w-full h-full object-cover opacity-55 transition-opacity duration-700"
-      />
+      {!imgHidden && (
+        <img
+          key={activeTheme.id}
+          src={`/themes/${activeTheme.id}.webp`}
+          alt=""
+          decoding="async"
+          onError={() => setImgHidden(true)}
+          className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-700 ${
+            activeTheme.id === "psychedelic_60s" ? "opacity-90 saturate-125" : "opacity-55"
+          }`}
+        />
+      )}
 
       {/* Layer 2: Soft Atmospheric Color Wash & Legibility Vignette */}
       <div
         className="absolute inset-0 transition-opacity duration-700"
         style={{
-          background: `${getAtmosphericWash(activeTheme.id)}, radial-gradient(ellipse at center, rgb(var(--color-background) / 0.12) 0%, rgb(var(--color-background) / 0.72) 100%)`,
+          background:
+            activeTheme.id === "psychedelic_60s"
+              ? `${getAtmosphericWash(activeTheme.id)}, radial-gradient(ellipse at center, rgba(22, 8, 36, 0.14) 0%, rgba(16, 6, 28, 0.44) 100%)`
+              : `${getAtmosphericWash(activeTheme.id)}, radial-gradient(ellipse at center, rgb(var(--color-background) / 0.12) 0%, rgb(var(--color-background) / 0.72) 100%)`,
         }}
       />
 
@@ -94,6 +106,8 @@ function getAtmosphericWash(id: string): string {
       return "radial-gradient(ellipse at 82% 82%, rgba(251,146,60,0.22), transparent 50%), radial-gradient(ellipse at 18% 14%, rgba(244,63,94,0.16), transparent 50%)";
     case "thanksgiving":
       return "radial-gradient(ellipse at 82% 84%, rgba(217,119,6,0.20), transparent 50%), radial-gradient(ellipse at 18% 16%, rgba(234,88,12,0.16), transparent 50%)";
+    case "psychedelic_60s":
+      return "radial-gradient(ellipse at 18% 20%, rgba(236,72,153,0.26), transparent 52%), radial-gradient(ellipse at 84% 78%, rgba(34,211,238,0.24), transparent 54%), radial-gradient(ellipse at 78% 18%, rgba(250,204,21,0.18), transparent 46%)";
     default:
       return "none";
   }

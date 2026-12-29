@@ -248,6 +248,39 @@ export const SeasonalAmbientObjects: React.FC<SeasonalAmbientObjectsProps> = ({ 
       );
     }
 
+    case "psychedelic_60s": {
+      const palette = ["#ec4899", "#22d3ee", "#facc15", "#f97316", "#a855f7"];
+      return (
+        <>
+          {FIREFLY_SPOTS.map((f, i) => {
+            const stroke = palette[i % palette.length];
+            const accent = palette[(i + 2) % palette.length];
+            return (
+              <svg
+                key={i}
+                className="anim-twinkle absolute"
+                style={{ left: f.left, top: f.top, width: 28, height: 28, animationDelay: f.delay, animationDuration: f.dur }}
+                viewBox="0 0 32 32"
+              >
+                {i % 2 === 0 ? (
+                  <g fill="none" stroke={stroke} strokeWidth="1.6" strokeLinecap="round" opacity="0.82">
+                    <path d="M16,16 C16,13 19,12 20,15 C22,19 17,23 13,21 C8,18 9,10 15,8 C22,6 27,13 24,20" />
+                    <circle cx="16" cy="16" r="2" fill={accent} stroke="none" />
+                  </g>
+                ) : (
+                  <g opacity="0.84">
+                    <circle cx="16" cy="16" r="10" fill="none" stroke={stroke} strokeWidth="1.4" strokeDasharray="3 3" />
+                    <circle cx="16" cy="16" r="5" fill="none" stroke={accent} strokeWidth="1.5" />
+                    <circle cx="16" cy="16" r="2" fill={stroke} />
+                  </g>
+                )}
+              </svg>
+            );
+          })}
+        </>
+      );
+    }
+
     default:
       // Holi, Nowruz, Enkutatash, Kukur Tihar — drifting colorful blossom petals
       return (

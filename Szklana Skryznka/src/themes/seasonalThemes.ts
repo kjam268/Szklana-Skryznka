@@ -538,6 +538,37 @@ export const SEASONAL_THEMES: SeasonalTheme[] = [
   },
 ];
 
+export const PSYCHEDELIC_60S_THEME: SeasonalTheme = {
+  id: "psychedelic_60s",
+  name: "1960s Psychedelic Abstract",
+  region: "Surprise Broadcast Theme",
+  emoji: "🌀",
+  dateLabel: "Random Non-Seasonal Day",
+  shortBlurb: "Hand-drawn late-1960s psychedelic ink & gouache swirls, op-art ribbons, and cosmic colour bursts.",
+  details: "An occasional surprise visual mode that appears at random on non-seasonal days, celebrating late-1960s hand-drawn psychedelic poster art, liquid light shows, and avant-garde television graphic design.",
+  artwork: { artist: "Szklana Skryznka Studio", title: "1960s Hand-Drawn Psychedelic Abstract", date: "2026", museum: "Original Surprise Theme" },
+  palette: {
+    background: "16 10 28",    // deep midnight indigo-violet
+    panel: "28 18 46",
+    accent: "236 72 153",      // electric 60s magenta
+    onair: "250 204 21",       // marigold gold
+    border: "76 42 110",
+    swatches: ["#100A1C", "#EC4899", "#22D3EE"],
+  },
+  matchesDate: () => false,
+};
+
+// Rolled once per app launch so a lucky 1-in-500 launch stays active for the whole session without flickering
+let sessionPsychedelicRoll: boolean | null = null;
+
+/** True random 1-in-500 per-launch Easter-egg roll (only evaluated on non-seasonal days). */
+function shouldTriggerRandomPsychedelicLaunch(): boolean {
+  if (sessionPsychedelicRoll === null) {
+    sessionPsychedelicRoll = Math.random() < 1 / 500;
+  }
+  return sessionPsychedelicRoll;
+}
+
 // Session cache for random tie-breaking so overlapping days don't flicker on re-render
 let cachedRandomKey: string | null = null;
 let cachedRandomThemeId: string | null = null;
@@ -545,8 +576,9 @@ let cachedRandomThemeId: string | null = null;
 /**
  * Resolves the active seasonal theme for the given mode:
  * - "off": returns null (hides all seasonal themes, uses default Studio theme)
- * - "auto": checks today's date; if multiple celebrations overlap, picks one randomly
- * - "<theme.id>": forces that specific celebration theme (preview/pin)
+ * - "auto": checks today's date; if multiple celebrations overlap, picks one randomly;
+ *           on ~10% of non-seasonal days, pops up the 1960s Psychedelic Abstract surprise theme
+ * - "<theme.id>": forces that specific theme (preview/pin, including "psychedelic_60s")
  */
 export function resolveActiveSeasonalTheme(
   mode: string | null | undefined,
@@ -560,11 +592,17 @@ export function resolveActiveSeasonalTheme(
   }
 
   if (normalized !== "auto") {
+    if (normalized === PSYCHEDELIC_60S_THEME.id) {
+      return { theme: PSYCHEDELIC_60S_THEME, matchingToday };
+    }
     const pinned = SEASONAL_THEMES.find((t) => t.id === normalized) || null;
     return { theme: pinned, matchingToday };
   }
 
   if (matchingToday.length === 0) {
+    if (shouldTriggerRandomPsychedelicLaunch()) {
+      return { theme: PSYCHEDELIC_60S_THEME, matchingToday };
+    }
     return { theme: null, matchingToday };
   }
   if (matchingToday.length === 1) {
@@ -583,11 +621,12 @@ export function resolveActiveSeasonalTheme(
 }
 
 /**
- * Returns the celebration's half-logo / half-celebration PNG icon path when a
- * celebration theme is active, or the original `/app-icon.png` otherwise.
+ * Returns the celebration's themed PNG icon path when a seasonal celebration
+ * theme is active, or the original `/app-icon.png` otherwise.
  */
 export function getSeasonalIconUrl(themeId: string | null | undefined): string {
-  return themeId ? `/icons/themes/${themeId}.png` : "/app-icon.png";
+  if (!themeId || themeId === PSYCHEDELIC_60S_THEME.id) return "/app-icon.png";
+  return `/icons/themes/${themeId}.png`;
 }
 
 let lastSyncedNativeIconId: string | null | undefined = undefined;
@@ -597,7 +636,7 @@ async function syncNativeAppThemeIcon(themeId: string | null): Promise<void> {
   lastSyncedNativeIconId = themeId;
 
   try {
-    if (!themeId) {
+    if (!themeId || themeId === PSYCHEDELIC_60S_THEME.id) {
       await invoke("set_app_theme_icon", { pngBytes: null });
       return;
     }

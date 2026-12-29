@@ -74,6 +74,72 @@
   background-color: rgb(var(--color-panel) / 0.90);
 }
 
+/* ── 1960s Psychedelic Abstract: Full-Interface Color Takeover (ONLY for psychedelic_60s) ── */
+:root[data-seasonal-theme="psychedelic_60s"] {
+  --color-background: 28 10 42;
+  --color-panel: 42 14 58;
+  --color-accent: 244 114 182;   /* psychedelic hot pink */
+  --color-onair: 251 191 36;     /* acid marigold gold */
+  --color-border: 236 72 153;
+}
+
+:root[data-seasonal-theme="psychedelic_60s"] aside {
+  background: linear-gradient(180deg, rgba(46, 12, 62, 0.72) 0%, rgba(24, 14, 52, 0.76) 50%, rgba(56, 18, 38, 0.74) 100%) !important;
+  border-color: rgba(244, 114, 182, 0.45) !important;
+  backdrop-filter: blur(8px) saturate(1.4);
+}
+
+:root[data-seasonal-theme="psychedelic_60s"] main>.seasonal-content-layer>.bg-background {
+  background-color: rgba(24, 8, 36, 0.18) !important;
+}
+
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-panel,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-panel\/80,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-panel\/95 {
+  background: linear-gradient(135deg, rgba(44, 14, 58, 0.62) 0%, rgba(22, 24, 54, 0.58) 55%, rgba(62, 22, 34, 0.58) 100%) !important;
+  border-color: rgba(244, 114, 182, 0.42) !important;
+  box-shadow: 0 4px 24px rgba(236, 72, 153, 0.16), inset 0 1px 0 rgba(251, 191, 36, 0.18);
+  backdrop-filter: blur(6px) saturate(1.35);
+}
+
+:root[data-seasonal-theme="psychedelic_60s"] main header,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-gray-950,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-gray-950\/90,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-gray-950\/80,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-gray-950\/60,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-gray-950\/40 {
+  background-color: rgba(28, 10, 44, 0.54) !important;
+  border-color: rgba(34, 211, 238, 0.32) !important;
+}
+
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-gray-900,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-gray-900\/90,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-gray-900\/60,
+:root[data-seasonal-theme="psychedelic_60s"] main .bg-gray-800 {
+  background-color: rgba(54, 18, 72, 0.62) !important;
+  border-color: rgba(251, 191, 36, 0.35) !important;
+}
+
+:root[data-seasonal-theme="psychedelic_60s"] main .border-gray-800,
+:root[data-seasonal-theme="psychedelic_60s"] main .border-gray-800\/80,
+:root[data-seasonal-theme="psychedelic_60s"] main .border-gray-800\/90,
+:root[data-seasonal-theme="psychedelic_60s"] main .border-gray-900,
+:root[data-seasonal-theme="psychedelic_60s"] main .border-gray-700 {
+  border-color: rgba(244, 114, 182, 0.34) !important;
+}
+
+:root[data-seasonal-theme="psychedelic_60s"] main .text-gray-400,
+:root[data-seasonal-theme="psychedelic_60s"] main .text-gray-500 {
+  color: rgba(253, 230, 200, 0.85) !important;
+}
+
+:root[data-seasonal-theme="psychedelic_60s"] main h1,
+:root[data-seasonal-theme="psychedelic_60s"] main h2,
+:root[data-seasonal-theme="psychedelic_60s"] main button,
+:root[data-seasonal-theme="psychedelic_60s"] main span {
+  text-shadow: 0 1px 4px rgba(10, 4, 20, 0.78);
+}
+
 .media-card-opt {
   content-visibility: auto;
   contain-intrinsic-size: 200px 340px;

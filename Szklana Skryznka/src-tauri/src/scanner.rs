@@ -2985,7 +2985,7 @@ pub async fn run_checksum_deduplication(pool: &SqlitePool) -> Result<(), Box<dyn
     Ok(())
 }
 
-async fn merge_duplicate_item_ids(pool: &SqlitePool, item_ids: Vec<String>) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) async fn merge_duplicate_item_ids(pool: &SqlitePool, item_ids: Vec<String>) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     if item_ids.is_empty() {
         return Ok(String::new());
     }

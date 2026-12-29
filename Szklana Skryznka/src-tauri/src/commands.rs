@@ -1315,10 +1315,10 @@ pub async fn run_diagnostics(pool: DbState<'_>) -> Result<DiagnosticsReport, Str
     .await
     .map_err(|e| e.to_string())?;
 
-    // Duplicate files (by checksum)
+    // Duplicate files (by non-empty checksum)
     let dup_files: Vec<String> = sqlx::query(
-        "SELECT file_path FROM media_files WHERE checksum IN \
-         (SELECT checksum FROM media_files GROUP BY checksum HAVING COUNT(*) > 1)"
+        "SELECT file_path FROM media_files WHERE checksum IS NOT NULL AND checksum != '' AND checksum IN \
+         (SELECT checksum FROM media_files WHERE checksum IS NOT NULL AND checksum != '' GROUP BY checksum HAVING COUNT(*) > 1)"
     )
     .fetch_all(&*pool)
     .await
@@ -1347,6 +1347,64 @@ pub async fn run_diagnostics(pool: DbState<'_>) -> Result<DiagnosticsReport, Str
         duplicate_files: dup_files,
         duplicate_metadata: dup_titles,
     })
+}
+
+/// One-click Integrity Audit resolver: merges all `media_items` sharing the exact `title`,
+/// keeping the highest-VQS file and transferring tags, genres, subtitles, and schedule entries.
+#[tauri::command]
+pub async fn resolve_duplicate_title(
+    window: tauri::WebviewWindow,
+    pool: DbState<'_>,
+    title: String,
+) -> Result<usize, String> {
+    require_main_window(&window)?;
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM media_items WHERE title = $1")
+        .bind(&title)
+        .fetch_all(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    if ids.len() <= 1 {
+        return Ok(0);
+    }
+    let removed = ids.len() - 1;
+    crate::scanner::merge_duplicate_item_ids(&pool, ids)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = crate::scanner::deduplicate_database(&pool).await;
+    Ok(removed)
+}
+
+/// One-click Integrity Audit resolver: merges every duplicate title group across the library.
+#[tauri::command]
+pub async fn resolve_all_duplicate_titles(
+    window: tauri::WebviewWindow,
+    pool: DbState<'_>,
+) -> Result<usize, String> {
+    require_main_window(&window)?;
+    let dup_titles: Vec<String> = sqlx::query_scalar(
+        "SELECT title FROM media_items GROUP BY title HAVING COUNT(*) > 1"
+    )
+    .fetch_all(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut total_removed = 0usize;
+    for title in dup_titles {
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM media_items WHERE title = $1")
+            .bind(&title)
+            .fetch_all(&*pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        if ids.len() > 1 {
+            total_removed += ids.len() - 1;
+            crate::scanner::merge_duplicate_item_ids(&pool, ids)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let _ = crate::scanner::run_second_layer_deduplication(&pool).await;
+    let _ = crate::scanner::deduplicate_database(&pool).await;
+    Ok(total_removed)
 }
 
 #[tauri::command]

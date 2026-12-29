@@ -1749,6 +1749,8 @@ pub fn run() {
             commands::start_channel,
             commands::get_channel_status,
             commands::run_diagnostics,
+            commands::resolve_duplicate_title,
+            commands::resolve_all_duplicate_titles,
             commands::select_directory,
             commands::get_schedule_entries,
             commands::get_setting,
