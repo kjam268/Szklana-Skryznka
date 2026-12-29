@@ -1531,6 +1531,8 @@ pub fn run() {
                                                 }
                                                 Err(e) => {
                                                     tracing::warn!("Idle subtitle search failed for {} ({}): {}", item_title, lang, e);
+                                                    let backoff_secs = if e.contains("403") || e.contains("401") { 3600 } else { 600 };
+                                                    sub_quota_backoff_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(backoff_secs));
                                                 }
                                             }
                                         }
