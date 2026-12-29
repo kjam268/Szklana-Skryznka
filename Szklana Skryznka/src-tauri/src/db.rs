@@ -238,14 +238,14 @@ pub async fn seed_movies_if_empty(pool: &SqlitePool) -> Result<(), sqlx::Error> 
             let rating = 7.5 + ((*i % 25) as f64) * 0.1;
             let poster = posters[*i % 10];
 
-            b.push(id)
-             .push(title)
-             .push(year)
-             .push(director)
-             .push(cast_actors)
-             .push(synopsis)
-             .push(rating)
-             .push(poster);
+            b.push_bind(id)
+             .push_bind(title)
+             .push_bind(year)
+             .push_bind(director)
+             .push_bind(cast_actors)
+             .push_bind(synopsis)
+             .push_bind(rating)
+             .push_bind(poster);
         });
 
         let query = query_builder.build();
@@ -275,6 +275,7 @@ mod db_tests {
             .unwrap();
 
         run_db_migrations(&pool).await.expect("Fresh-install migrations must succeed");
+        seed_movies_if_empty(&pool).await.expect("Fresh-install movie seeding must succeed");
 
         // Verify idx_media_items_imdb_id and media_items.imdb_id both exist
         let idx_count: i64 = sqlx::query_scalar(
@@ -284,6 +285,12 @@ mod db_tests {
         .await
         .unwrap();
         assert_eq!(idx_count, 1);
+
+        let seeded_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM all_movies")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(seeded_count, 2_500);
 
         pool.close().await;
         let _ = std::fs::remove_file(&tmp_db);
