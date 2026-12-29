@@ -6,16 +6,27 @@ use crate::models::{
 };
 
 pub fn find_ffprobe() -> &'static str {
-    static RESOLVED_FFPROBE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    RESOLVED_FFPROBE.get_or_init(|| {
-        let alt_paths = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"];
-        for p in alt_paths {
-            if std::path::Path::new(p).exists() {
-                return p;
+    static RESOLVED_FFPROBE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RESOLVED_FFPROBE
+        .get_or_init(|| {
+            let sidecar_exe = if cfg!(target_os = "windows") { "ffprobe.exe" } else { "ffprobe" };
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(exe_dir) = exe.parent() {
+                    candidates.push(exe_dir.join(sidecar_exe));
+                }
             }
-        }
-        "ffprobe"
-    })
+            for p in ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"] {
+                candidates.push(std::path::PathBuf::from(p));
+            }
+            for c in candidates {
+                if c.exists() {
+                    return c.to_string_lossy().to_string();
+                }
+            }
+            "ffprobe".to_string()
+        })
+        .as_str()
 }
 
 /// Detects whether a hardware H.264 encoder is supported by the bundled/system FFmpeg binary
@@ -63,12 +74,16 @@ pub fn find_ffmpeg() -> &'static str {
                 "binaries/ffmpeg"
             };
 
+            let sidecar_exe = if cfg!(target_os = "windows") { "ffmpeg.exe" } else { "ffmpeg" };
             let mut candidates: Vec<std::path::PathBuf> = Vec::new();
             if let Ok(exe) = std::env::current_exe() {
-                // Production macOS .app: Contents/MacOS/app -> Contents/Resources/binaries/ffmpeg-*
+                // Production Tauri v2 bundle places externalBin sidecars directly beside the app executable:
+                // macOS: Contents/MacOS/ffmpeg | Windows: <install_dir>/ffmpeg.exe
                 if let Some(macos_dir) = exe.parent() {
+                    candidates.push(macos_dir.join(sidecar_exe));
                     candidates.push(macos_dir.join(bundled_name));
                     if let Some(contents_dir) = macos_dir.parent() {
+                        candidates.push(contents_dir.join("Resources").join(sidecar_exe));
                         candidates.push(contents_dir.join("Resources").join(bundled_name));
                     }
                     // Dev build: src-tauri/target/debug/app -> src-tauri/binaries/ffmpeg-*

@@ -1018,9 +1018,21 @@ pub(crate) fn compile_search_hint(
             }
         }
         if words.len() >= 3 {
+            let is_stop = |w: &str| {
+                matches!(
+                    w.to_lowercase().as_str(),
+                    "the" | "a" | "an" | "of" | "in" | "on" | "at" | "to" | "for" | "and" | "or"
+                    | "part" | "movie" | "film" | "beginning" | "returns" | "reloaded" | "origins"
+                    | "chapter" | "episode" | "special" | "extra" | "extras" | "making"
+                )
+            };
             for skip in 1..=2.min(words.len() - 1) {
-                let sub = words[skip..].join(" ");
-                if sub.len() >= 3 {
+                let tail_words = &words[skip..];
+                let substantive = tail_words.iter().filter(|w| !is_stop(w) && w.len() >= 3).count();
+                let sub = tail_words.join(" ");
+                // Require at least 2 substantive (non-stopword) words so generic subtitle tails like
+                // "The Beginning" (from "Baahubali The Beginning") never hijack TMDb matching.
+                if sub.len() >= 4 && substantive >= 2 {
                     if let Some(y) = effective_year {
                         push_fn(sub.clone(), Some(y));
                     }
@@ -1318,8 +1330,16 @@ async fn fetch_raw_online_metadata(
                 const HIGH_CONFIDENCE: f64 = 95.0;
                 const MIN_CONFIDENCE: f64 = 40.0;
 
+                let primary_ref_title = hint
+                    .queries
+                    .first()
+                    .map(|(q, _)| q.as_str())
+                    .unwrap_or(&search_title);
+                let primary_word_count = primary_ref_title.split_whitespace().count();
+
                 'outer_search: for active_type in search_types {
                     for (q_text, q_year) in hint.queries.iter().take(8) {
+                        let is_shortened_fallback = q_text.split_whitespace().count() < primary_word_count;
                         let year_param = if let Some(y) = q_year {
                             if active_type == "tv" {
                                 format!("&first_air_date_year={}", y)
@@ -1360,13 +1380,25 @@ async fn fetch_raw_online_metadata(
                                             if id <= 0 {
                                                 continue;
                                             }
-                                            let sc = score_tmdb_candidate_ex(
+                                            let mut sc = score_tmdb_candidate_ex(
                                                 cand,
                                                 q_text,
                                                 hint.effective_year,
                                                 hint.prefer_documentary,
                                                 &hint.context_keywords,
                                             );
+                                            // Prevent shortened fallback queries from outscoring or falsely hijacking
+                                            // when the candidate barely matches the full title.
+                                            if is_shortened_fallback {
+                                                let full_sc = score_tmdb_candidate_ex(
+                                                    cand,
+                                                    primary_ref_title,
+                                                    hint.effective_year,
+                                                    hint.prefer_documentary,
+                                                    &hint.context_keywords,
+                                                );
+                                                sc = (sc - 12.0).min(full_sc + 18.0);
+                                            }
                                             let is_better = best_match.as_ref().map(|(b, _, _, _)| sc > *b).unwrap_or(true);
                                             if is_better {
                                                 best_match = Some((sc, active_type.to_string(), id, cand.clone()));

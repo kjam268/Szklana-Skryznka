@@ -68,14 +68,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
         setTmdbStatus("none");
         return;
       }
-      const key_trimmed = key.trim();
-      const isV4 = key_trimmed.length > 45;
-      const url = isV4
-        ? "https://api.themoviedb.org/3/configuration"
-        : `https://api.themoviedb.org/3/configuration?api_key=${encodeURIComponent(key_trimmed)}`;
-      const headers: HeadersInit = isV4 ? { Authorization: `Bearer ${key_trimmed}` } : {};
-      const res = await fetch(url, { headers });
-      setTmdbStatus(res.ok ? "connected" : "disconnected");
+      await invoke<string>("test_api_key", { provider: "tmdb", apiKey: key.trim() });
+      setTmdbStatus("connected");
     } catch {
       setTmdbStatus("disconnected");
     }
@@ -89,19 +83,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
         setOmdbStatus("none");
         return;
       }
-      const res = await fetch(`https://www.omdbapi.com/?apikey=${encodeURIComponent(key.trim())}&t=Inception`);
-      if (res.ok) {
-        const data = await res.json();
-        setOmdbStatus(data.Response === "True" ? "connected" : "disconnected");
-      } else {
-        setOmdbStatus("disconnected");
-      }
+      await invoke<string>("test_api_key", { provider: "omdb", apiKey: key.trim() });
+      setOmdbStatus("connected");
     } catch {
       setOmdbStatus("disconnected");
     }
   };
 
-  // Check API connectivity once on mount (skipped completely in Offline / Air-Gapped Mode)
+  // Check API connectivity on mount, offline toggle, and whenever API keys are saved in Settings
   useEffect(() => {
     let cancelled = false;
     const syncConnectivity = async () => {
@@ -116,11 +105,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
       checkOmdbConnection();
     };
     syncConnectivity();
-    const onOfflineChange = () => { syncConnectivity(); };
-    window.addEventListener("offline-mode-changed", onOfflineChange);
+    const onRefresh = () => { syncConnectivity(); };
+    window.addEventListener("offline-mode-changed", onRefresh);
+    window.addEventListener("api-keys-changed", onRefresh);
     return () => {
       cancelled = true;
-      window.removeEventListener("offline-mode-changed", onOfflineChange);
+      window.removeEventListener("offline-mode-changed", onRefresh);
+      window.removeEventListener("api-keys-changed", onRefresh);
     };
   }, []);
 
@@ -135,14 +126,20 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
     { id: "settings", label: t("nav_settings", uiLang), icon: Settings },
   ];
 
-  const isAllConnected = tmdbStatus === "connected" && omdbStatus === "connected";
-  const isAnyConnected = tmdbStatus === "connected" || omdbStatus === "connected";
+  const statuses = [tmdbStatus, omdbStatus];
+  const isAnyChecking = statuses.some((s) => s === "checking");
+  const isAnyConnected = statuses.some((s) => s === "connected");
+  const isAnyDisconnected = statuses.some((s) => s === "disconnected");
 
-  const aggregateColorClass = isAllConnected
+  const aggregateColorClass = isAnyChecking
+    ? "bg-amber-500 animate-pulse"
+    : isAnyConnected && !isAnyDisconnected
     ? "bg-emerald-500 cyan-glow"
-    : isAnyConnected
-    ? "bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.5)] animate-pulse"
-    : "bg-rose-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]";
+    : isAnyConnected && isAnyDisconnected
+    ? "bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.5)]"
+    : isAnyDisconnected
+    ? "bg-rose-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]"
+    : "bg-gray-600";
 
   const aggregateTitle = `Connections: TMDb ${tmdbStatus.toUpperCase()} | OMDb ${omdbStatus.toUpperCase()}`;
 
@@ -266,23 +263,33 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
             />
           ) : (
             <div className="flex items-center space-x-3">
-              <span className="flex items-center space-x-1.5">
+              <button
+                type="button"
+                onClick={checkConnection}
+                className="flex items-center space-x-1.5 hover:opacity-80 transition-opacity cursor-pointer"
+                title={`TMDb API Status: ${tmdbStatus.toUpperCase()} (click to re-check)`}
+              >
                 <span className={`w-2 h-2 rounded-full flex-shrink-0 ${
                   tmdbStatus === "connected" ? "bg-emerald-500 cyan-glow" :
                   tmdbStatus === "disconnected" ? "bg-rose-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]" :
                   tmdbStatus === "checking" ? "bg-amber-500 animate-pulse" : "bg-gray-700"
-                }`} title={`TMDb API Status: ${tmdbStatus.toUpperCase()}`} />
+                }`} />
                 <span className="font-bold whitespace-nowrap">TMDB</span>
-              </span>
+              </button>
 
-              <span className="flex items-center space-x-1.5">
+              <button
+                type="button"
+                onClick={checkOmdbConnection}
+                className="flex items-center space-x-1.5 hover:opacity-80 transition-opacity cursor-pointer"
+                title={`OMDb API Status: ${omdbStatus.toUpperCase()} (click to re-check)`}
+              >
                 <span className={`w-2 h-2 rounded-full flex-shrink-0 ${
                   omdbStatus === "connected" ? "bg-emerald-500 cyan-glow" :
                   omdbStatus === "disconnected" ? "bg-rose-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]" :
                   omdbStatus === "checking" ? "bg-amber-500 animate-pulse" : "bg-gray-700"
-                }`} title={`OMDb API Status: ${omdbStatus.toUpperCase()}`} />
+                }`} />
                 <span className="font-bold whitespace-nowrap">OMDB</span>
-              </span>
+              </button>
             </div>
           )}
 

@@ -599,6 +599,29 @@ pub fn run() {
                     let mut attempted_auto_subs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
                     let mut sub_quota_backoff_until: Option<std::time::Instant> = None;
 
+                    // Startup self-heal: re-queue any files previously probed with missing ffmpeg/ffprobe
+                    // (saved as lowercase 'unknown' with duration = 0) so Phase 1 + Phase 2 restore real duration & VQS.
+                    if let Ok(requeued) = sqlx::query(
+                        "UPDATE media_files SET video_codec = 'Unknown', quality_score_done = 0 \
+                         WHERE LOWER(COALESCE(video_codec, '')) = 'unknown' AND duration = 0"
+                    )
+                    .execute(&worker_pool)
+                    .await
+                    {
+                        if requeued.rows_affected() > 0 {
+                            tracing::info!(
+                                "Self-heal: re-queued {} unprobed media file(s) for ffmpeg metadata & VQS analysis",
+                                requeued.rows_affected()
+                            );
+                            let _ = sqlx::query(
+                                "DELETE FROM analysis_jobs WHERE media_file_id IN \
+                                 (SELECT id FROM media_files WHERE video_codec = 'Unknown' AND duration = 0)"
+                            )
+                            .execute(&worker_pool)
+                            .await;
+                        }
+                    }
+
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 

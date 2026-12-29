@@ -250,6 +250,9 @@ export const Settings: React.FC = () => {
     try {
       await invoke("set_setting", { key, value });
       setSettings(s => ({ ...s, [key]: value }));
+      if (key.endsWith("_api_key")) {
+        window.dispatchEvent(new CustomEvent("api-keys-changed"));
+      }
       showToast("Setting saved", "success");
     } catch (e) { showToast(`Save failed: ${e}`, "error"); }
     finally { setIsSaving(s => ({ ...s, [key]: false })); }
