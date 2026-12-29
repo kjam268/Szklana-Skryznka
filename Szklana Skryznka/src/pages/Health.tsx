@@ -1,8 +1,30 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useDiagnosticsStore, useLibraryStore, useNotificationStore } from "../store";
-import { BarChart3, RefreshCw, FileWarning, Copy, Play, Film, Clock, Award, ShieldCheck, Flame, Tv, History } from "lucide-react";
+import { BarChart3, RefreshCw, FileWarning, Copy, Play, Film, Clock, Award, ShieldCheck, Flame, Tv, History, ChevronDown, ChevronRight } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+
+const formatBytes = (bytes?: number): string => {
+  if (!bytes || bytes <= 0) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes;
+  let u = 0;
+  while (val >= 1024 && u < units.length - 1) {
+    val /= 1024;
+    u++;
+  }
+  return `${val.toFixed(u >= 2 ? 2 : 0)} ${units[u]}`;
+};
+
+const formatDurationShort = (sec?: number): string => {
+  if (!sec || sec <= 0) return "0m";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  if (h > 0) return `${h}h ${m.toString().padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${s.toString().padStart(2, "0")}s`;
+  return `${s}s`;
+};
 
 
 export const Health: React.FC = () => {
@@ -15,6 +37,7 @@ export const Health: React.FC = () => {
   const [activeTab, setActiveTab] = useState<"plays" | "telemetry" | "integrity" | "history" | "heatmap">("plays");
   const [resolvingTitle, setResolvingTitle] = useState<string | null>(null);
   const [resolvingAll, setResolvingAll] = useState(false);
+  const [expandedDupTitle, setExpandedDupTitle] = useState<string | null>(null);
   const [historyEntries, setHistoryEntries] = useState<any[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [heatmapData, setHeatmapData] = useState<any[]>([]);
@@ -56,6 +79,29 @@ export const Health: React.FC = () => {
 
 
   const totalItems = items.length || 1;
+
+  // Map duplicate titles -> sorted media items (highest VQS first = survivor)
+  const duplicatesByTitle = useMemo(() => {
+    const map = new Map<string, typeof items>();
+    const dupTitles = report?.duplicate_metadata;
+    if (!dupTitles || dupTitles.length === 0) return map;
+    const dupSet = new Set(dupTitles);
+    for (let i = 0; i < items.length; i++) {
+      const entry = items[i];
+      if (dupSet.has(entry.item.title)) {
+        let arr = map.get(entry.item.title);
+        if (!arr) {
+          arr = [];
+          map.set(entry.item.title, arr);
+        }
+        arr.push(entry);
+      }
+    }
+    for (const arr of map.values()) {
+      arr.sort((a, b) => (b.files?.[0]?.quality_score ?? -1) - (a.files?.[0]?.quality_score ?? -1));
+    }
+    return map;
+  }, [items, report?.duplicate_metadata]);
 
   // O(N) station play count, total runtime & top-10 leaderboard (avoids O(N log N) full sort of 15k items)
   const { totalPlayCount, totalRuntimeHours, topPlayedItems } = useMemo(() => {
@@ -444,34 +490,140 @@ export const Health: React.FC = () => {
 
               <div className="flex-1 overflow-y-auto space-y-2 pr-1 text-xs">
                 {report?.duplicate_metadata && report.duplicate_metadata.length > 0 ? (
-                  report.duplicate_metadata.map((title, idx) => (
-                    <div 
-                      key={idx} 
-                      className="p-2.5 bg-gray-950 border border-gray-800 rounded text-[11px] text-gray-300 font-bold hover:border-amber-500/40 flex justify-between items-center gap-2"
-                    >
-                      <span className="truncate">{title}</span>
-                      <button
-                        type="button"
-                        disabled={resolvingAll || resolvingTitle !== null}
-                        onClick={async () => {
-                          setResolvingTitle(title);
-                          try {
-                            const removed = await invoke<number>("resolve_duplicate_title", { title });
-                            showToast(`Merged "${title}" (${removed} duplicate removed, kept best VQS)`, "success");
-                            await Promise.all([fetchReport(), fetchItems(true)]);
-                          } catch (e) {
-                            showToast(`Merge failed: ${e}`, "error");
-                          } finally {
-                            setResolvingTitle(null);
-                          }
-                        }}
-                        className="shrink-0 text-[9px] bg-amber-500/10 hover:bg-amber-500 hover:text-background text-amber-400 border border-amber-500/30 px-2 py-0.5 rounded font-mono uppercase transition-colors disabled:opacity-40 cursor-pointer"
-                        title="Merge duplicate cards for this title, keeping the highest VQS file"
+                  report.duplicate_metadata.map((title, idx) => {
+                    const isExpanded = expandedDupTitle === title;
+                    const matches = duplicatesByTitle.get(title) || [];
+                    return (
+                      <div
+                        key={idx}
+                        className={`bg-gray-950 border rounded transition-colors ${
+                          isExpanded ? "border-amber-500/60" : "border-gray-800 hover:border-amber-500/40"
+                        }`}
                       >
-                        {resolvingTitle === title ? "MERGING…" : "MERGE"}
-                      </button>
-                    </div>
-                  ))
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => setExpandedDupTitle((prev) => (prev === title ? null : title))}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setExpandedDupTitle((prev) => (prev === title ? null : title));
+                            }
+                          }}
+                          className="p-2.5 text-[11px] text-gray-300 font-bold flex justify-between items-center gap-2 cursor-pointer select-none"
+                          title="Click to inspect the media cards that will be merged"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {isExpanded ? (
+                              <ChevronDown size={13} className="text-amber-400 shrink-0" />
+                            ) : (
+                              <ChevronRight size={13} className="text-gray-500 shrink-0" />
+                            )}
+                            <span className="truncate">{title}</span>
+                            {matches.length > 0 && (
+                              <span className="shrink-0 text-[9px] font-mono text-gray-400 bg-gray-900 border border-gray-800 px-1.5 py-0.5 rounded">
+                                {matches.length} copies
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={resolvingAll || resolvingTitle !== null}
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              setResolvingTitle(title);
+                              try {
+                                const removed = await invoke<number>("resolve_duplicate_title", { title });
+                                showToast(`Merged "${title}" (${removed} duplicate removed, kept best VQS)`, "success");
+                                if (expandedDupTitle === title) setExpandedDupTitle(null);
+                                await Promise.all([fetchReport(), fetchItems(true)]);
+                              } catch (err) {
+                                showToast(`Merge failed: ${err}`, "error");
+                              } finally {
+                                setResolvingTitle(null);
+                              }
+                            }}
+                            className="shrink-0 text-[9px] bg-amber-500/10 hover:bg-amber-500 hover:text-background text-amber-400 border border-amber-500/30 px-2 py-0.5 rounded font-mono uppercase transition-colors disabled:opacity-40 cursor-pointer"
+                            title="Merge duplicate cards for this title, keeping the highest VQS file"
+                          >
+                            {resolvingTitle === title ? "MERGING…" : "MERGE"}
+                          </button>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="px-2.5 pb-2.5 pt-1 border-t border-gray-800/80 space-y-2">
+                            {matches.length > 0 ? (
+                              matches.map((entry, mIdx) => {
+                                const isKeeper = mIdx === 0;
+                                const f = entry.files?.[0];
+                                const vqs = f?.quality_score != null ? `${Math.round(f.quality_score)}%` : "Unscored";
+                                const dur = formatDurationShort(f?.duration || entry.item.runtime);
+                                const size = formatBytes(f?.file_size);
+                                const subsCount = entry.subtitles?.length ?? 0;
+                                return (
+                                  <div
+                                    key={entry.item.id}
+                                    className={`p-2 rounded border text-[10px] space-y-1 ${
+                                      isKeeper
+                                        ? "bg-emerald-950/20 border-emerald-500/40"
+                                        : "bg-rose-950/15 border-rose-500/30"
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded font-mono text-[9px] font-bold uppercase tracking-wider ${
+                                          isKeeper
+                                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                                            : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                                        }`}
+                                      >
+                                        {isKeeper ? "KEEP (BEST VQS)" : "MERGE / REMOVE"}
+                                      </span>
+                                      <div className="flex items-center gap-2 text-gray-300 font-mono text-[9px] flex-wrap">
+                                        <span className={isKeeper ? "text-emerald-300 font-bold" : "text-gray-400"}>
+                                          VQS: {vqs}
+                                        </span>
+                                        <span className="text-gray-600">·</span>
+                                        <span>{f?.resolution || "—"}</span>
+                                        <span className="text-gray-600">·</span>
+                                        <span className="uppercase">{f?.video_codec || "—"}</span>
+                                        <span className="text-gray-600">·</span>
+                                        <span>{dur}</span>
+                                        <span className="text-gray-600">·</span>
+                                        <span>{size}</span>
+                                      </div>
+                                    </div>
+
+                                    <div className="flex items-center gap-2 text-[9px] text-gray-400 flex-wrap">
+                                      <span className="uppercase">{entry.item.media_type}</span>
+                                      {entry.item.year ? (
+                                        <>
+                                          <span className="text-gray-600">·</span>
+                                          <span>{entry.item.year}</span>
+                                        </>
+                                      ) : null}
+                                      <span className="text-gray-600">·</span>
+                                      <span>{subsCount} sub{subsCount === 1 ? "" : "s"}</span>
+                                      <span className="text-gray-600">·</span>
+                                      <span className="font-mono text-gray-500">ID: {entry.item.id.slice(0, 8)}</span>
+                                    </div>
+
+                                    <div className="text-[10px] font-mono text-gray-300 bg-black/30 px-2 py-1 rounded break-all select-all leading-snug">
+                                      {f?.file_path || "No file path indexed"}
+                                    </div>
+                                  </div>
+                                );
+                              })
+                            ) : (
+                              <div className="text-[10px] text-gray-500 italic py-1">
+                                No matching library items loaded in memory — refresh the audit to reload.
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
                 ) : (
                   <div className="h-full flex items-center justify-center text-gray-600 text-xs">
                     No duplicate title cards detected in SQLite index.
