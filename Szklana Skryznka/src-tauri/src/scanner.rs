@@ -2893,6 +2893,26 @@ pub fn calculate_quality_score_from_meta(
     crate::media_engine::compute_quality_score_unified(&input).overall as f64
 }
 
+/// Detects torrent/scene sample clips (e.g. `foo.sample.avi`, `foo-sample.mkv`, `/Sample/foo.mkv`).
+pub(crate) fn is_sample_media_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    if lower.contains("/sample/") || lower.contains("\\sample\\") {
+        return true;
+    }
+    let stem = std::path::Path::new(&lower)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    stem == "sample"
+        || stem.ends_with(".sample")
+        || stem.ends_with("-sample")
+        || stem.ends_with("_sample")
+        || stem.ends_with(" sample")
+        || stem.contains(".sample.")
+        || stem.contains("-sample-")
+        || stem.contains("_sample_")
+}
+
 pub async fn deduplicate_database(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("Running database de-duplication pass...");
 
@@ -2907,6 +2927,14 @@ pub async fn deduplicate_database(pool: &SqlitePool) -> Result<(), Box<dyn std::
         let files = sqlx::query(
             "SELECT id, quality_score FROM media_files WHERE media_item_id = $1 \
              ORDER BY CASE \
+               WHEN LOWER(file_path) LIKE '%.sample.%' \
+                 OR LOWER(file_path) LIKE '%-sample.%' \
+                 OR LOWER(file_path) LIKE '%_sample.%' \
+                 OR LOWER(file_path) LIKE '% sample.%' \
+                 OR LOWER(file_path) LIKE '%/sample/%' \
+                 OR LOWER(file_path) LIKE '%\\sample\\%' \
+               THEN 0 ELSE 1 END DESC, \
+             CASE \
                WHEN LOWER(COALESCE(video_codec, '')) LIKE '%av1%' \
                  OR LOWER(COALESCE(video_codec, '')) LIKE '%hevc%' \
                  OR LOWER(COALESCE(video_codec, '')) LIKE '%h265%' \
@@ -2916,7 +2944,9 @@ pub async fn deduplicate_database(pool: &SqlitePool) -> Result<(), Box<dyn std::
                  OR LOWER(COALESCE(video_codec, '')) LIKE '%avc%' \
                  OR LOWER(COALESCE(video_codec, '')) LIKE '%vp9%' \
                THEN 1 ELSE 0 END DESC, \
-             COALESCE(quality_score, 0.0) DESC"
+             COALESCE(quality_score, 0.0) DESC, \
+             COALESCE(duration, 0) DESC, \
+             COALESCE(file_size, 0) DESC"
         )
         .bind(&item_id)
         .fetch_all(pool)
@@ -3029,6 +3059,15 @@ pub async fn run_checksum_deduplication(pool: &SqlitePool) -> Result<(), Box<dyn
 }
 
 pub(crate) async fn merge_duplicate_item_ids(pool: &SqlitePool, item_ids: Vec<String>) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    merge_duplicate_item_ids_with_keeper(pool, item_ids, None).await
+}
+
+pub(crate) async fn merge_duplicate_item_ids_with_keeper(
+    pool: &SqlitePool,
+    item_ids: Vec<String>,
+    preferred_keep_id: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    use sqlx::Row;
     if item_ids.is_empty() {
         return Ok(String::new());
     }
@@ -3036,37 +3075,93 @@ pub(crate) async fn merge_duplicate_item_ids(pool: &SqlitePool, item_ids: Vec<St
         return Ok(item_ids[0].clone());
     }
 
-    // Find the best media item from the list (the one whose media file has the highest quality score)
-    let mut best_item_id = item_ids[0].clone();
-    let mut best_score = -1.0;
+    let explicit_keeper = preferred_keep_id
+        .filter(|kid| item_ids.iter().any(|id| id == kid))
+        .map(|s| s.to_string());
 
-    for id in &item_ids {
-        let score: f64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(quality_score), 0.0) FROM media_files WHERE media_item_id = $1"
-        )
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0.0);
+    let best_item_id = if let Some(ref kid) = explicit_keeper {
+        kid.clone()
+    } else {
+        // Rank by full media metadata: non-sample > modern codec > VQS > probed duration > file size
+        let mut best_id = item_ids[0].clone();
+        let mut best_rank: (u8, u8, i64, i64, i64) = (0, 0, -1, -1, -1);
 
-        if score > best_score {
-            best_score = score;
-            best_item_id = id.clone();
+        for id in &item_ids {
+            let row_opt = sqlx::query(
+                "SELECT file_path, COALESCE(video_codec, '') AS video_codec, \
+                 COALESCE(quality_score, 0.0) AS quality_score, \
+                 COALESCE(duration, 0) AS duration, \
+                 COALESCE(file_size, 0) AS file_size \
+                 FROM media_files WHERE media_item_id = $1 \
+                 ORDER BY COALESCE(quality_score, 0.0) DESC, COALESCE(file_size, 0) DESC LIMIT 1"
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+
+            let rank = if let Some(row) = row_opt {
+                let fp: String = row.get("file_path");
+                let vc: String = row.get("video_codec");
+                let vcl = vc.to_lowercase();
+                let q: f64 = row.get("quality_score");
+                let dur: i64 = row.get("duration");
+                let sz: i64 = row.get("file_size");
+                let non_sample: u8 = if is_sample_media_path(&fp) { 0 } else { 1 };
+                let modern: u8 = if vcl.contains("av1")
+                    || vcl.contains("hevc")
+                    || vcl.contains("h265")
+                    || vcl.contains("h.265")
+                    || vcl.contains("h264")
+                    || vcl.contains("h.264")
+                    || vcl.contains("avc")
+                    || vcl.contains("vp9")
+                {
+                    1
+                } else {
+                    0
+                };
+                (non_sample, modern, (q * 10.0).round() as i64, dur, sz)
+            } else {
+                (0, 0, 0, 0, 0)
+            };
+
+            if rank > best_rank {
+                best_rank = rank;
+                best_id = id.clone();
+            }
         }
-    }
+        best_id
+    };
 
-    // Atomically migrate all foreign-key relations to best_item_id and delete duplicate records
+    // Atomically migrate all foreign-key relations to best_item_id and delete duplicate records.
+    // When the user explicitly picked a keeper, discard the loser's media_files so the user's exact
+    // chosen file always survives.
     let mut tx = pool.begin().await?;
     for id in &item_ids {
         if id == &best_item_id {
             continue;
         }
 
-        sqlx::query("UPDATE media_files SET media_item_id = $1 WHERE media_item_id = $2")
-            .bind(&best_item_id)
+        if explicit_keeper.is_some() {
+            sqlx::query(
+                "DELETE FROM analysis_jobs WHERE media_file_id IN (SELECT id FROM media_files WHERE media_item_id = $1)"
+            )
             .bind(id)
             .execute(&mut *tx)
             .await?;
+            sqlx::query("DELETE FROM media_files WHERE media_item_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query("UPDATE media_files SET media_item_id = $1 WHERE media_item_id = $2")
+                .bind(&best_item_id)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
 
         sqlx::query("UPDATE subtitles SET media_item_id = $1 WHERE media_item_id = $2")
             .bind(&best_item_id)

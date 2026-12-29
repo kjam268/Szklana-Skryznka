@@ -16,6 +16,39 @@ const formatBytes = (bytes?: number): string => {
   return `${val.toFixed(u >= 2 ? 2 : 0)} ${units[u]}`;
 };
 
+const isSamplePath = (filePath?: string): boolean => {
+  if (!filePath) return false;
+  const lower = filePath.toLowerCase();
+  if (lower.includes("/sample/") || lower.includes("\\sample\\")) return true;
+  const filename = lower.split(/[/\\]/).pop() || "";
+  const dotIdx = filename.lastIndexOf(".");
+  const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+  return (
+    stem === "sample" ||
+    stem.endsWith(".sample") ||
+    stem.endsWith("-sample") ||
+    stem.endsWith("_sample") ||
+    stem.endsWith(" sample") ||
+    stem.includes(".sample.") ||
+    stem.includes("-sample-") ||
+    stem.includes("_sample_")
+  );
+};
+
+const isModernCodec = (codec?: string): boolean => {
+  const c = (codec || "").toLowerCase();
+  return (
+    c.includes("av1") ||
+    c.includes("hevc") ||
+    c.includes("h265") ||
+    c.includes("h.265") ||
+    c.includes("h264") ||
+    c.includes("h.264") ||
+    c.includes("avc") ||
+    c.includes("vp9")
+  );
+};
+
 const formatDurationShort = (sec?: number): string => {
   if (!sec || sec <= 0) return "0m";
   const h = Math.floor(sec / 3600);
@@ -38,6 +71,7 @@ export const Health: React.FC = () => {
   const [resolvingTitle, setResolvingTitle] = useState<string | null>(null);
   const [resolvingAll, setResolvingAll] = useState(false);
   const [expandedDupTitle, setExpandedDupTitle] = useState<string | null>(null);
+  const [selectedKeepByTitle, setSelectedKeepByTitle] = useState<Record<string, string>>({});
   const [historyEntries, setHistoryEntries] = useState<any[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [heatmapData, setHeatmapData] = useState<any[]>([]);
@@ -98,7 +132,20 @@ export const Health: React.FC = () => {
       }
     }
     for (const arr of map.values()) {
-      arr.sort((a, b) => (b.files?.[0]?.quality_score ?? -1) - (a.files?.[0]?.quality_score ?? -1));
+      // Match backend ranking: non-sample > modern codec > VQS > probed duration > file size
+      arr.sort((a, b) => {
+        const fa = a.files?.[0];
+        const fb = b.files?.[0];
+        const nonSampleDiff = (isSamplePath(fb?.file_path) ? 0 : 1) - (isSamplePath(fa?.file_path) ? 0 : 1);
+        if (nonSampleDiff !== 0) return nonSampleDiff;
+        const modernDiff = (isModernCodec(fb?.video_codec) ? 1 : 0) - (isModernCodec(fa?.video_codec) ? 1 : 0);
+        if (modernDiff !== 0) return modernDiff;
+        const vqsDiff = (fb?.quality_score ?? -1) - (fa?.quality_score ?? -1);
+        if (Math.abs(vqsDiff) > 0.05) return vqsDiff;
+        const durDiff = (fb?.duration ?? 0) - (fa?.duration ?? 0);
+        if (durDiff !== 0) return durDiff;
+        return (fb?.file_size ?? 0) - (fa?.file_size ?? 0);
+      });
     }
     return map;
   }, [items, report?.duplicate_metadata]);
@@ -493,6 +540,11 @@ export const Health: React.FC = () => {
                   report.duplicate_metadata.map((title, idx) => {
                     const isExpanded = expandedDupTitle === title;
                     const matches = duplicatesByTitle.get(title) || [];
+                    const selectedKeepId =
+                      selectedKeepByTitle[title] && matches.some((m) => m.item.id === selectedKeepByTitle[title])
+                        ? selectedKeepByTitle[title]
+                        : matches[0]?.item.id;
+                    const isCustomSelection = Boolean(selectedKeepByTitle[title] && selectedKeepByTitle[title] === selectedKeepId);
                     return (
                       <div
                         key={idx}
@@ -511,7 +563,7 @@ export const Health: React.FC = () => {
                             }
                           }}
                           className="p-2.5 text-[11px] text-gray-300 font-bold flex justify-between items-center gap-2 cursor-pointer select-none"
-                          title="Click to inspect the media cards that will be merged"
+                          title="Click to inspect the media cards and choose which copy to keep"
                         >
                           <div className="flex items-center gap-1.5 min-w-0">
                             {isExpanded ? (
@@ -533,9 +585,17 @@ export const Health: React.FC = () => {
                               e.stopPropagation();
                               setResolvingTitle(title);
                               try {
-                                const removed = await invoke<number>("resolve_duplicate_title", { title });
-                                showToast(`Merged "${title}" (${removed} duplicate removed, kept best VQS)`, "success");
+                                const removed = await invoke<number>("resolve_duplicate_title", {
+                                  title,
+                                  keepItemId: selectedKeepId ?? null,
+                                });
+                                showToast(`Merged "${title}" (${removed} duplicate removed)`, "success");
                                 if (expandedDupTitle === title) setExpandedDupTitle(null);
+                                setSelectedKeepByTitle((prev) => {
+                                  const next = { ...prev };
+                                  delete next[title];
+                                  return next;
+                                });
                                 await Promise.all([fetchReport(), fetchItems(true)]);
                               } catch (err) {
                                 showToast(`Merge failed: ${err}`, "error");
@@ -544,7 +604,7 @@ export const Health: React.FC = () => {
                               }
                             }}
                             className="shrink-0 text-[9px] bg-amber-500/10 hover:bg-amber-500 hover:text-background text-amber-400 border border-amber-500/30 px-2 py-0.5 rounded font-mono uppercase transition-colors disabled:opacity-40 cursor-pointer"
-                            title="Merge duplicate cards for this title, keeping the highest VQS file"
+                            title="Merge duplicate cards for this title, keeping the selected copy"
                           >
                             {resolvingTitle === title ? "MERGING…" : "MERGE"}
                           </button>
@@ -552,10 +612,14 @@ export const Health: React.FC = () => {
 
                         {isExpanded && (
                           <div className="px-2.5 pb-2.5 pt-1 border-t border-gray-800/80 space-y-2">
+                            <div className="text-[9px] text-gray-500 font-mono">
+                              Click any card below to choose which file to keep before merging:
+                            </div>
                             {matches.length > 0 ? (
-                              matches.map((entry, mIdx) => {
-                                const isKeeper = mIdx === 0;
+                              matches.map((entry) => {
+                                const isKeeper = entry.item.id === selectedKeepId;
                                 const f = entry.files?.[0];
+                                const sampleFlag = isSamplePath(f?.file_path);
                                 const vqs = f?.quality_score != null ? `${Math.round(f.quality_score)}%` : "Unscored";
                                 const dur = formatDurationShort(f?.duration || entry.item.runtime);
                                 const size = formatBytes(f?.file_size);
@@ -563,22 +627,50 @@ export const Health: React.FC = () => {
                                 return (
                                   <div
                                     key={entry.item.id}
-                                    className={`p-2 rounded border text-[10px] space-y-1 ${
+                                    role="button"
+                                    tabIndex={0}
+                                    onClick={() =>
+                                      setSelectedKeepByTitle((prev) => ({ ...prev, [title]: entry.item.id }))
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter" || e.key === " ") {
+                                        e.preventDefault();
+                                        setSelectedKeepByTitle((prev) => ({ ...prev, [title]: entry.item.id }));
+                                      }
+                                    }}
+                                    className={`p-2 rounded border text-[10px] space-y-1 cursor-pointer transition-colors ${
                                       isKeeper
-                                        ? "bg-emerald-950/20 border-emerald-500/40"
-                                        : "bg-rose-950/15 border-rose-500/30"
+                                        ? "bg-emerald-950/25 border-emerald-500/60 ring-1 ring-emerald-500/20"
+                                        : "bg-rose-950/15 border-rose-500/30 hover:border-amber-500/50"
                                     }`}
+                                    title={isKeeper ? "This copy will be kept" : "Click to keep this copy instead"}
                                   >
                                     <div className="flex items-center justify-between gap-2 flex-wrap">
-                                      <span
-                                        className={`px-1.5 py-0.5 rounded font-mono text-[9px] font-bold uppercase tracking-wider ${
-                                          isKeeper
-                                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                                            : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
-                                        }`}
-                                      >
-                                        {isKeeper ? "KEEP (BEST VQS)" : "MERGE / REMOVE"}
-                                      </span>
+                                      <div className="flex items-center gap-1.5">
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded font-mono text-[9px] font-bold uppercase tracking-wider ${
+                                            isKeeper
+                                              ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                                              : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                                          }`}
+                                        >
+                                          {isKeeper
+                                            ? isCustomSelection
+                                              ? "KEEP (SELECTED)"
+                                              : "KEEP (RECOMMENDED)"
+                                            : "MERGE / REMOVE"}
+                                        </span>
+                                        {sampleFlag && (
+                                          <span className="px-1.5 py-0.5 rounded font-mono text-[9px] font-bold uppercase bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                            SAMPLE CLIP
+                                          </span>
+                                        )}
+                                        {!isKeeper && (
+                                          <span className="text-[9px] font-mono text-gray-500">
+                                            · Click to keep instead
+                                          </span>
+                                        )}
+                                      </div>
                                       <div className="flex items-center gap-2 text-gray-300 font-mono text-[9px] flex-wrap">
                                         <span className={isKeeper ? "text-emerald-300 font-bold" : "text-gray-400"}>
                                           VQS: {vqs}
@@ -590,7 +682,7 @@ export const Health: React.FC = () => {
                                         <span className="text-gray-600">·</span>
                                         <span>{dur}</span>
                                         <span className="text-gray-600">·</span>
-                                        <span>{size}</span>
+                                        <span className="font-bold text-gray-200">{size}</span>
                                       </div>
                                     </div>
 
@@ -608,7 +700,10 @@ export const Health: React.FC = () => {
                                       <span className="font-mono text-gray-500">ID: {entry.item.id.slice(0, 8)}</span>
                                     </div>
 
-                                    <div className="text-[10px] font-mono text-gray-300 bg-black/30 px-2 py-1 rounded break-all select-all leading-snug">
+                                    <div
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="text-[10px] font-mono text-gray-300 bg-black/30 px-2 py-1 rounded break-all select-all leading-snug cursor-text"
+                                    >
                                       {f?.file_path || "No file path indexed"}
                                     </div>
                                   </div>

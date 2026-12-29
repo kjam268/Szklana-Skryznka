@@ -1360,6 +1360,7 @@ pub async fn resolve_duplicate_title(
     window: tauri::WebviewWindow,
     pool: DbState<'_>,
     title: String,
+    keep_item_id: Option<String>,
 ) -> Result<usize, String> {
     require_main_window(&window)?;
     let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM media_items WHERE title = $1")
@@ -1371,7 +1372,7 @@ pub async fn resolve_duplicate_title(
         return Ok(0);
     }
     let removed = ids.len() - 1;
-    crate::scanner::merge_duplicate_item_ids(&pool, ids)
+    crate::scanner::merge_duplicate_item_ids_with_keeper(&pool, ids, keep_item_id.as_deref())
         .await
         .map_err(|e| e.to_string())?;
     let _ = crate::scanner::deduplicate_database(&pool).await;
