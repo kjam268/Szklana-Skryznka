@@ -440,7 +440,11 @@ pub async fn get_media_by_id(pool: DbState<'_>, id: String) -> Result<Option<Med
         return Ok(None);
     };
 
-    let files = sqlx::query_as::<_, MediaFile>("SELECT * FROM media_files WHERE media_item_id = $1")
+    let files = sqlx::query_as::<_, MediaFile>(
+        "SELECT * FROM media_files WHERE media_item_id = $1 \
+         ORDER BY CASE WHEN LOWER(COALESCE(video_codec, '')) LIKE '%av1%' OR LOWER(COALESCE(video_codec, '')) LIKE '%hevc%' OR LOWER(COALESCE(video_codec, '')) LIKE '%h265%' OR LOWER(COALESCE(video_codec, '')) LIKE '%h.265%' OR LOWER(COALESCE(video_codec, '')) LIKE '%h264%' OR LOWER(COALESCE(video_codec, '')) LIKE '%h.264%' OR LOWER(COALESCE(video_codec, '')) LIKE '%avc%' OR LOWER(COALESCE(video_codec, '')) LIKE '%vp9%' THEN 1 ELSE 0 END DESC, \
+         COALESCE(quality_score, 0.0) DESC"
+    )
         .bind(&id)
         .fetch_all(&*pool)
         .await
@@ -1495,13 +1499,18 @@ pub async fn get_schedule_entries(
         .with_timezone(&Utc);
 
     // Single JOIN query (eliminates 1+N per-entry lookups)
+    // Prefer modern playable codecs over legacy codecs, then highest VQS when multiple files exist.
     let rows = sqlx::query(
         "SELECT se.id, se.schedule_id, se.media_item_id, se.start_time, se.end_time, se.is_locked, se.explanation, \
          mi.title, mi.media_type, mi.runtime, mi.poster_path, mi.backdrop_path, mi.synopsis, mi.year, \
-         (SELECT mf.file_path FROM media_files mf WHERE mf.media_item_id = mi.id LIMIT 1) AS file_path, \
-         (SELECT mf.audio_tracks FROM media_files mf WHERE mf.media_item_id = mi.id LIMIT 1) AS audio_tracks, \
-         (SELECT mf.audio_language FROM media_files mf WHERE mf.media_item_id = mi.id LIMIT 1) AS audio_language, \
-         (SELECT mf.embedded_subtitles FROM media_files mf WHERE mf.media_item_id = mi.id LIMIT 1) AS embedded_subtitles, \
+         (SELECT mf.file_path FROM media_files mf WHERE mf.media_item_id = mi.id \
+          ORDER BY CASE WHEN LOWER(COALESCE(mf.video_codec, '')) LIKE '%av1%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%hevc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%avc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%vp9%' THEN 1 ELSE 0 END DESC, COALESCE(mf.quality_score, 0.0) DESC LIMIT 1) AS file_path, \
+         (SELECT mf.audio_tracks FROM media_files mf WHERE mf.media_item_id = mi.id \
+          ORDER BY CASE WHEN LOWER(COALESCE(mf.video_codec, '')) LIKE '%av1%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%hevc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%avc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%vp9%' THEN 1 ELSE 0 END DESC, COALESCE(mf.quality_score, 0.0) DESC LIMIT 1) AS audio_tracks, \
+         (SELECT mf.audio_language FROM media_files mf WHERE mf.media_item_id = mi.id \
+          ORDER BY CASE WHEN LOWER(COALESCE(mf.video_codec, '')) LIKE '%av1%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%hevc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%avc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%vp9%' THEN 1 ELSE 0 END DESC, COALESCE(mf.quality_score, 0.0) DESC LIMIT 1) AS audio_language, \
+         (SELECT mf.embedded_subtitles FROM media_files mf WHERE mf.media_item_id = mi.id \
+          ORDER BY CASE WHEN LOWER(COALESCE(mf.video_codec, '')) LIKE '%av1%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%hevc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%avc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%vp9%' THEN 1 ELSE 0 END DESC, COALESCE(mf.quality_score, 0.0) DESC LIMIT 1) AS embedded_subtitles, \
          (SELECT d.name FROM directors d JOIN media_directors md ON d.id = md.director_id WHERE md.media_item_id = mi.id LIMIT 1) AS director \
          FROM schedule_entries se \
          JOIN schedules s ON se.schedule_id = s.id \

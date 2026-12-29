@@ -2873,7 +2873,18 @@ pub async fn deduplicate_database(pool: &SqlitePool) -> Result<(), Box<dyn std::
 
     for item_id in duplicate_items {
         let files = sqlx::query(
-            "SELECT id, quality_score FROM media_files WHERE media_item_id = $1 ORDER BY quality_score DESC"
+            "SELECT id, quality_score FROM media_files WHERE media_item_id = $1 \
+             ORDER BY CASE \
+               WHEN LOWER(COALESCE(video_codec, '')) LIKE '%av1%' \
+                 OR LOWER(COALESCE(video_codec, '')) LIKE '%hevc%' \
+                 OR LOWER(COALESCE(video_codec, '')) LIKE '%h265%' \
+                 OR LOWER(COALESCE(video_codec, '')) LIKE '%h.265%' \
+                 OR LOWER(COALESCE(video_codec, '')) LIKE '%h264%' \
+                 OR LOWER(COALESCE(video_codec, '')) LIKE '%h.264%' \
+                 OR LOWER(COALESCE(video_codec, '')) LIKE '%avc%' \
+                 OR LOWER(COALESCE(video_codec, '')) LIKE '%vp9%' \
+               THEN 1 ELSE 0 END DESC, \
+             COALESCE(quality_score, 0.0) DESC"
         )
         .bind(&item_id)
         .fetch_all(pool)
@@ -3215,6 +3226,61 @@ pub async fn run_second_layer_deduplication(pool: &SqlitePool) -> Result<(), Box
     Ok(())
 }
 
+/// Returns candidate AV1 sibling file paths produced by `convert_legacy_file_to_av1`
+/// for a given original media file (returns empty if `path` is already an `.av1.mkv` file).
+fn av1_sibling_candidates(path: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let file_name_lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if file_name_lower.ends_with(".av1.mkv") {
+        return (None, None);
+    }
+    let parent = match path.parent() {
+        Some(p) => p,
+        None => return (None, None),
+    };
+    let stem = match path.file_stem().and_then(|s| s.to_str()) {
+        Some(s) if !s.is_empty() => s,
+        _ => return (None, None),
+    };
+    let explicit_av1 = parent.join(format!("{}.av1.mkv", stem));
+    let mkv_sibling = parent.join(format!("{}.mkv", stem));
+    let other_mkv = if mkv_sibling != path {
+        Some(mkv_sibling)
+    } else {
+        None
+    };
+    (Some(explicit_av1), other_mkv)
+}
+
+/// Checks whether a legacy original file already has an AV1-converted sibling
+/// (either `<stem>.av1.mkv` on disk or `<stem>.mkv` indexed as AV1 in SQLite).
+async fn has_av1_sibling(pool: &SqlitePool, path: &Path) -> bool {
+    let (explicit_av1, other_mkv) = av1_sibling_candidates(path);
+    if let Some(ref av1_path) = explicit_av1 {
+        if av1_path.exists() {
+            return true;
+        }
+    }
+    for candidate in explicit_av1.into_iter().chain(other_mkv) {
+        let candidate_str = candidate.to_string_lossy().to_string();
+        let indexed_as_av1: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM media_files WHERE file_path = $1 AND LOWER(COALESCE(video_codec, '')) LIKE '%av1%' LIMIT 1"
+        )
+        .bind(&candidate_str)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        if indexed_as_av1.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 use tauri::Emitter;
 
 /// Main library scanner service running in background
@@ -3390,6 +3456,14 @@ pub async fn scan_directory(
 
         if file_exists.is_some() {
             continue; // Already in DB
+        }
+
+        // If Keep Original File mode is active after an AV1 conversion, skip re-importing the archived
+        // legacy original when its converted AV1 sibling (`<stem>.av1.mkv` on disk or `<stem>.mkv`
+        // indexed as AV1 in SQLite) is already present.
+        if has_av1_sibling(pool, &path).await {
+            info!("Skipping archived original (AV1 conversion present): {}", file_path_str);
+            continue;
         }
 
         // Check if duplicate file (same checksum)
@@ -4205,6 +4279,22 @@ mod scanner_tests {
 
         let sample = serde_json::json!({ "data": [{ "show": { "name": "Twin Peaks" } }] });
         assert_eq!(extract_json_path(&sample, "data.0.show.name").and_then(|v| v.as_str()), Some("Twin Peaks"));
+    }
+
+    #[test]
+    fn av1_sibling_candidates_detects_legacy_originals_but_not_av1_itself() {
+        let avi = Path::new("/Movies/Classic.avi");
+        let (explicit, mkv) = av1_sibling_candidates(avi);
+        assert_eq!(explicit, Some(PathBuf::from("/Movies/Classic.av1.mkv")));
+        assert_eq!(mkv, Some(PathBuf::from("/Movies/Classic.mkv")));
+
+        let legacy_mkv = Path::new("/Movies/Classic.mkv");
+        let (explicit2, mkv2) = av1_sibling_candidates(legacy_mkv);
+        assert_eq!(explicit2, Some(PathBuf::from("/Movies/Classic.av1.mkv")));
+        assert_eq!(mkv2, None);
+
+        let av1 = Path::new("/Movies/Classic.av1.mkv");
+        assert_eq!(av1_sibling_candidates(av1), (None, None));
     }
 
     #[cfg(unix)]
