@@ -7,7 +7,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import {
   Settings2, Key, Radio, BookOpen, Info, Check, X,
   RefreshCw, Trash2, ExternalLink, Save, AlertTriangle, Download, HelpCircle, Palette, EyeOff, Sparkles, Film, Tv,
-  Keyboard, FolderPlus, RotateCcw, WifiOff, HardDriveDownload, Filter, Plus, FileEdit
+  Keyboard, FolderPlus, RotateCcw, WifiOff, HardDriveDownload, Filter, Plus, FileEdit, GraduationCap
 } from "lucide-react";
 import {
   DEFAULT_LIBRARY_FILTERS,
@@ -17,6 +17,7 @@ import {
 } from "../utils/libraryFilters";
 import { useNotificationStore, useLibraryStore, useChannelStore } from "../store";
 import { CustomRestDbBuilder } from "../components/CustomRestDbBuilder";
+import { TutorialsTab } from "../components/TutorialsTab";
 import {
   DEFAULT_STUDIO_PALETTE,
   resolveActiveSeasonalTheme,
@@ -48,7 +49,7 @@ import {
   type KeyBindingAction,
 } from "../utils/keybindings";
 
-type SettingsTab = "apis" | "broadcast" | "appearance" | "shortcuts" | "library" | "about";
+type SettingsTab = "apis" | "broadcast" | "appearance" | "shortcuts" | "library" | "tutorials" | "about";
 interface AppSettings {
   tmdb_api_key: string; omdb_api_key: string; thetvdb_api_key: string; anilist_api_key: string; opensubtitles_api_key: string;
   hls_quality: string; default_subtitle_lang: string; default_audio_lang: string;
@@ -406,6 +407,7 @@ export const Settings: React.FC = () => {
     { id: "appearance" as SettingsTab, label: t("tab_appearance", uiLang).toUpperCase(), icon: <Palette size={12} /> },
     { id: "shortcuts" as SettingsTab,  label: t("tab_shortcuts", uiLang).toUpperCase(),  icon: <Keyboard size={12} /> },
     { id: "library" as SettingsTab,    label: t("tab_library", uiLang).toUpperCase(),    icon: <BookOpen size={12} /> },
+    { id: "tutorials" as SettingsTab,  label: t("tab_tutorials", uiLang).toUpperCase(),  icon: <GraduationCap size={12} /> },
     { id: "about" as SettingsTab,      label: t("tab_about", uiLang).toUpperCase(),      icon: <Info size={12} /> },
   ];
 
@@ -1590,6 +1592,19 @@ export const Settings: React.FC = () => {
               </div>
               );
             })()}
+
+            {activeTab === "tutorials" && (
+              <TutorialsTab
+                onNavigateTab={setActiveTab}
+                readiness={{
+                  hasApiKey: Boolean(settings.tmdb_api_key.trim() || settings.omdb_api_key.trim()),
+                  watchedFolderCount: watchedPaths.length,
+                  libraryItemCount: useLibraryStore.getState().items.length,
+                  channelCount: useChannelStore.getState().channels.length,
+                  offlineMode: settings.offline_mode === "true",
+                }}
+              />
+            )}
           </>
         )}
       </div>
