@@ -579,6 +579,7 @@ export const TvClient: React.FC = () => {
         <div className="w-full h-full relative flex items-center justify-center">
           {isWebCompatible ? (
             <video
+              key={`${activeEntry.id}|${activeEntry.file_path}`}
               ref={videoRef}
               src={convertFileSrc(activeEntry.file_path)}
               className="w-full h-full object-contain"
@@ -595,6 +596,7 @@ export const TvClient: React.FC = () => {
             </video>
           ) : hlsSrc ? (
             <video
+              key={hlsSrc}
               ref={tvHlsVideoRef}
               src={hlsSrc}
               className="w-full h-full object-contain"
@@ -869,6 +871,7 @@ export const TvClient: React.FC = () => {
         // HLS stream is running but no active_entry yet (EPG polling lag) — show the stream
         <div className="w-full h-full relative">
           <video
+            key={hlsSrc}
             ref={tvHlsVideoRef}
             src={hlsSrc}
             className="w-full h-full object-contain"

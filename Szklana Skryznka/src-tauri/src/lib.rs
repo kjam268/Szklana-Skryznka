@@ -1668,9 +1668,20 @@ pub fn run() {
                      if let Some(state) = handle.try_state::<commands::TranscoderState>() {
                          let mut lock = state.process.lock().await;
                          transcoder::kill_transcoder_locked(&mut lock, &state.process_group_id).await;
+                         let mut file_lock = state.current_file.lock().await;
+                         *file_lock = None;
                      }
+                     // Clean buffered HLS segments so browsers/monitor stop immediately
+                     if let Ok(app_dir) = handle.path().app_data_dir() {
+                         let hls_dir = app_dir.join("hls_out");
+                         if hls_dir.exists() {
+                             let _ = tokio::fs::remove_dir_all(&hls_dir).await;
+                             let _ = tokio::fs::create_dir_all(&hls_dir).await;
+                         }
+                     }
+                     let _ = handle.emit("transcode-stopped", ());
                      let _ = handle.emit("tray-toast", serde_json::json!({
-                         "message": "Live HLS transcode stopped",
+                         "message": "Live broadcast & transcode stopped",
                          "level": "info"
                      }));
                  });
@@ -1714,12 +1725,14 @@ pub fn run() {
                          .await
                          .unwrap_or(None);
                      let new_val = if val.as_deref() == Some("true") { "false" } else { "true" };
+                     let is_now_offline = new_val == "true";
                      let _ = sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('offline_mode', $1)")
                          .bind(new_val)
                          .execute(&*pool)
                          .await;
+                     let _ = handle.emit("offline-mode-changed", is_now_offline);
                      let _ = handle.emit("tray-toast", serde_json::json!({
-                         "message": if new_val == "true" { "Offline Mode enabled (no external requests)" } else { "Offline Mode disabled (online metadata active)" },
+                         "message": if is_now_offline { "Offline Mode enabled (no external requests)" } else { "Offline Mode disabled (online metadata active)" },
                          "level": "info"
                      }));
                  });

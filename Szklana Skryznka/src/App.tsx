@@ -83,6 +83,7 @@ function App() {
 
     let unlistenNav: (() => void) | null = null;
     let unlistenToast: (() => void) | null = null;
+    let unlistenOffline: (() => void) | null = null;
     let cancelled = false;
     (async () => {
       const u1 = await listen<string>("tray-navigate", (event) => {
@@ -93,12 +94,17 @@ function App() {
           useNotificationStore.getState().showToast(event.payload.message, event.payload.level || "info");
         }
       });
+      const u3 = await listen<boolean>("offline-mode-changed", (event) => {
+        window.dispatchEvent(new CustomEvent("offline-mode-changed", { detail: Boolean(event.payload) }));
+      });
       if (cancelled) {
         u1();
         u2();
+        u3();
       } else {
         unlistenNav = u1;
         unlistenToast = u2;
+        unlistenOffline = u3;
       }
     })();
 
@@ -107,6 +113,7 @@ function App() {
       window.removeEventListener("switch-tab", handleSwitchTab);
       if (unlistenNav) unlistenNav();
       if (unlistenToast) unlistenToast();
+      if (unlistenOffline) unlistenOffline();
     };
   }, []);
 

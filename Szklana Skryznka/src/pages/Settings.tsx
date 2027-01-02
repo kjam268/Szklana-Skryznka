@@ -246,6 +246,18 @@ export const Settings: React.FC = () => {
 
   useEffect(() => { loadSettings(); }, [loadSettings]);
 
+  // Keep Settings UI in sync when Offline Mode is toggled from the system tray
+  useEffect(() => {
+    const onOfflineChange = (e: Event) => {
+      const custom = e as CustomEvent<boolean>;
+      if (typeof custom.detail === "boolean") {
+        setSettings((s) => ({ ...s, offline_mode: custom.detail ? "true" : "false" }));
+      }
+    };
+    window.addEventListener("offline-mode-changed", onOfflineChange);
+    return () => window.removeEventListener("offline-mode-changed", onOfflineChange);
+  }, []);
+
   const saveSetting = async (key: keyof AppSettings, value: string) => {
     setIsSaving(s => ({ ...s, [key]: true }));
     try {

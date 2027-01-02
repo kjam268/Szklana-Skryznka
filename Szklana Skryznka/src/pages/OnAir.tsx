@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useChannelStore, ScheduleEntryDetails, SubtitleRecordInfo, AudioStreamInfo } from "../store";
 import { 
@@ -715,6 +716,31 @@ export const OnAir: React.FC = () => {
     }
   }, [monitorActive]);
 
+  useEffect(() => {
+    let unlistenStop: (() => void) | null = null;
+    let cancelled = false;
+    listen("transcode-stopped", () => {
+      if (cancelled) return;
+      currentPlayingFileRef.current = null;
+      setHlsSrc("");
+      setMonitorActive(false);
+      hlsVideoRef.current?.pause();
+      videoRef.current?.pause();
+    }).then((u) => {
+      if (cancelled) u();
+      else unlistenStop = u;
+    });
+    return () => {
+      cancelled = true;
+      if (unlistenStop) unlistenStop();
+    };
+  }, []);
+
+  // Reset direct-playout fallback flag whenever the scheduled program or file changes
+  useEffect(() => {
+    setDirectVideoFailed(false);
+  }, [playoutState?.active_entry?.id, playoutState?.active_entry?.file_path]);
+
   // Synchronize direct video playout offset
   useEffect(() => {
     if (monitorActive && activeEntry && isWebCompatible && !directVideoFailed && videoRef.current) {
@@ -927,6 +953,7 @@ export const OnAir: React.FC = () => {
                   /* High-Performance Direct Hardware Playout (MP4 / MOV / M4V / MP3 / AAC) */
                   <div className="w-full h-full relative flex items-center justify-center bg-black">
                     <video
+                      key={`${activeEntry.id}|${activeEntry.file_path}`}
                       ref={videoRef}
                       src={convertFileSrc(activeEntry.file_path)}
                       className="w-full h-full object-contain"
@@ -948,6 +975,7 @@ export const OnAir: React.FC = () => {
                   <div className="w-full h-full relative flex items-center justify-center bg-zinc-950">
                     {hlsSrc ? (
                       <video
+                        key={hlsSrc}
                         ref={hlsVideoRef}
                         src={hlsSrc}
                         className="w-full h-full object-contain"

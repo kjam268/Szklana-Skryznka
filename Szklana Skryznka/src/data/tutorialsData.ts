@@ -470,32 +470,91 @@ export const TUTORIALS_CATALOG: TutorialSpec[] = [
   {
     id: "tv-broadcast",
     category: "broadcast",
-    badge: { en: "ON AIR", fr: "ANTENNE" },
-    title: { en: "Broadcasting to a TV (Go To TV & LAN Web Player)", fr: "Diffuser sur une TV (Mode TV & Lecteur Web LAN)" },
-    summary: {
-      en: "Watch live scheduled channels fullscreen on a connected TV or from any browser on your local network.",
-      fr: "Regardez vos chaînes en plein écran sur une TV ou depuis n'importe quel navigateur sur votre réseau local.",
+    badge: { en: "CONNECT TO TV", fr: "CONNEXION TV" },
+    title: {
+      en: "How to Connect Szklana Skryznka to a TV (HDMI, AirPlay & Smart TV)",
+      fr: "Comment Connecter Szklana Skryznka à une TV (HDMI, AirPlay & Smart TV)",
     },
-    keywords: "go to tv broadcast lan web player smart tv 8098 overlay 2 minutes intro fullscreen",
+    summary: {
+      en: "Complete step-by-step guide to watching your channels on any TV via HDMI/AirPlay (Go To TV), wireless LAN Web Player (:8098), or an always-on host.",
+      fr: "Guide complet étape par étape pour diffuser vos chaînes sur toute TV via HDMI/AirPlay (Go To TV), lecteur web LAN (:8098) ou hôte permanent.",
+    },
+    keywords: "connect tv hdmi airplay chromecast smart tv fire tv apple tv go to tv broadcast lan web player 8098 firewall caffeinate lid closed",
+    intro: {
+      en: "Szklana Skryznka includes a built-in broadcast server and a dedicated TV window, so you can connect to any television — wired or wireless — with zero third-party apps.",
+      fr: "Szklana Skryznka intègre un serveur de diffusion local et une fenêtre TV dédiée : vous pouvez diffuser sur n'importe quel téléviseur, avec ou sans fil, sans application tierce.",
+    },
     blocks: [
       {
-        heading: { en: "Two Ways to Watch on a Big Screen", fr: "Deux Façons de Regarder sur Grand Écran" },
+        heading: { en: "Method 1 — Direct HDMI Cable or AirPlay / Screen Mirroring (Easiest)", fr: "Méthode 1 — Câble HDMI direct ou AirPlay / Recopie d'écran (Plus simple)" },
         steps: [
           {
-            en: "Go To TV (HDMI / Desktop Fullscreen): Click Go To TV on the On Air screen to open a dedicated borderless TV window with the channel badge, sleek 2-minute program intro strip, audio/subtitle selectors, and keyboard controls.",
-            fr: "Go To TV (HDMI / Plein écran) : Cliquez sur Go To TV depuis l'écran Antenne pour ouvrir une fenêtre TV dédiée avec badge de chaîne, bandeau d'intro de 2 minutes et contrôles audio/sous-titres.",
+            en: "Connect your Mac or PC to your TV with an HDMI cable (or start AirPlay / Screen Mirroring to an Apple TV or AirPlay 2 TV).",
+            fr: "Branchez votre Mac ou PC à la TV en HDMI (ou activez AirPlay / Recopie d'écran vers une Apple TV ou TV compatible AirPlay 2).",
           },
           {
-            en: "LAN Web Player (Smart TV / Tablet / Phone): Open the local URL shown on On Air (http://<your-LAN-IP>:8098) in any browser on the same Wi-Fi/Ethernet network.",
-            fr: "Lecteur Web LAN (Smart TV / Tablette / Téléphone) : Ouvrez l'adresse locale affichée sur Antenne (http://<votre-IP-LAN>:8098) dans tout navigateur du réseau local.",
+            en: "Open Szklana Skryznka (On Air), pick your channel, and click Go To TV to open the dedicated borderless fullscreen TV window.",
+            fr: "Ouvrez Szklana Skryznka (Antenne), sélectionnez votre chaîne et cliquez sur Go To TV pour ouvrir la fenêtre TV dédiée plein écran.",
           },
           {
-            en: "Choose HLS transcoding quality (Standard, High, or Ultra) and default audio/subtitle languages in Settings → Broadcast.",
-            fr: "Réglez la qualité HLS et les langues audio/sous-titres par défaut dans Paramètres → Diffusion.",
+            en: "If using Extended Desktop mode, drag the Go To TV window onto the TV screen and double-click or press Fullscreen. You get the clean channel badge, 2-minute program intro strip, and live audio/subtitle switching.",
+            fr: "En bureau étendu, glissez la fenêtre Go To TV sur l'écran TV puis passez en plein écran : vous profitez du badge de chaîne, du bandeau d'intro de 2 min et du changement audio/sous-titres en direct.",
+          },
+        ],
+      },
+      {
+        heading: { en: "Method 2 — Wireless on Any Smart TV or Streaming Stick (LAN Web Player :8098)", fr: "Méthode 2 — Sans fil sur Smart TV ou Clé TV (Lecteur Web LAN :8098)" },
+        steps: [
+          {
+            en: "Make sure your TV (Samsung, LG WebOS, Android TV / Google TV, Fire TV, Apple TV browser, Xbox/PlayStation, or tablet) is connected to the exact same Wi-Fi or Ethernet router as your computer.",
+            fr: "Vérifiez que votre TV (Samsung, LG WebOS, Android/Google TV, Fire TV, console ou tablette) est connectée au même réseau Wi-Fi/Ethernet que votre ordinateur.",
+          },
+          {
+            en: "Look at the local broadcast address shown on the On Air screen (for example: http://192.168.1.42:8098).",
+            fr: "Repérez l'adresse locale affichée sur l'écran Antenne (par exemple : http://192.168.1.42:8098).",
+          },
+          {
+            en: "Open your TV's built-in web browser (Samsung Internet, LG Browser, Amazon Silk, Chrome, etc.), enter that exact URL, and bookmark it for one-click access next time.",
+            fr: "Ouvrez le navigateur web de votre TV (Samsung Internet, navigateur LG, Silk, Chrome…), saisissez cette adresse exacte et ajoutez-la aux favoris.",
+          },
+          {
+            en: "Click or press OK anywhere on the TV screen once to unmute audio. Use the on-screen overlay to switch channels, audio languages, and subtitles live.",
+            fr: "Cliquez ou appuyez sur OK sur l'écran TV une fois pour activer le son. L'interface permet ensuite de changer de chaîne, langue audio et sous-titres en direct.",
+          },
+        ],
+      },
+      {
+        heading: { en: "Method 3 — Keep Streaming With Laptop Closed (or 24/7)", fr: "Méthode 3 — Continuer à Diffuser Ordinateur Fermé (ou 24h/24)" },
+        steps: [
+          {
+            en: "Laptop lid closed while plugged into power (macOS): run `caffeinate -s` in Terminal (or use an app like Amphetamine) so macOS does not sleep when you close the lid — port 8098 stays alive and your TV keeps playing.",
+            fr: "Capot fermé sur secteur (macOS) : lancez `caffeinate -s` dans le Terminal (ou Amphetamine) pour empêcher la mise en veille à la fermeture du capot — le serveur :8098 reste actif.",
+          },
+          {
+            en: "Laptop completely powered off (24/7 station): because the FFmpeg + HLS server runs locally, install Szklana Skryznka on an always-on low-power host on your LAN (such as a Mac mini or mini PC attached to your media drive) and open its http://<host-IP>:8098 URL on your TV.",
+            fr: "Ordinateur éteint (station 24h/24) : comme le serveur FFmpeg/HLS tourne en local, installez Szklana Skryznka sur un petit hôte toujours allumé (Mac mini ou mini PC relié à vos disques) et ouvrez son URL http://<IP-hôte>:8098 sur votre TV.",
           },
         ],
       },
     ],
+    exampleTable: {
+      title: { en: "Quick Connection Comparison", fr: "Comparatif Rapide des Méthodes" },
+      headers: [
+        { en: "METHOD", fr: "MÉTHODE" },
+        { en: "SETUP", fr: "CONNEXION" },
+        { en: "BEST FOR", fr: "IDÉAL POUR" },
+        { en: "QUALITY", fr: "QUALITÉ" },
+      ],
+      rows: [
+        ["Go To TV (HDMI)", "HDMI cable", "Zero lag, any TV", "Native / Ultra"],
+        ["Go To TV (AirPlay)", "macOS Screen Mirror", "Apple TV / AirPlay 2 TV", "High / Ultra"],
+        ["LAN Web Player", "http://<IP>:8098", "Smart TV, Fire TV, tablets", "Standard / High"],
+      ],
+    },
+    tip: {
+      en: "If your TV cannot reach port 8098, allow incoming connections for Szklana Skryznka in macOS System Settings → Network → Firewall (or Windows Defender Firewall, Private network). On congested Wi-Fi, set HLS quality to Standard in Settings → Broadcast.",
+      fr: "Si la TV n'accède pas au port 8098, autorisez Szklana Skryznka dans le pare-feu macOS (Réglages Système → Réseau → Coupe-feu) ou Windows (réseau Privé). En cas de Wi-Fi saturé, réglez la qualité HLS sur Standard dans Paramètres → Diffusion.",
+    },
     actionTab: { tab: "broadcast", label: { en: "OPEN BROADCAST SETTINGS", fr: "OUVRIR DIFFUSION" } },
   },
   {

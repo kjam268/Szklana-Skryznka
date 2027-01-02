@@ -291,6 +291,13 @@ pub async fn start_transcode(
         args.extend([
             "-map".into(), "0:v:0".into(),
             "-map".into(), format!("0:a:{}", audio_idx),
+            "-sn".into(),
+        ]);
+    } else {
+        args.extend([
+            "-map".into(), "0:v:0".into(),
+            "-map".into(), "0:a:0?".into(),
+            "-sn".into(),
         ]);
     }
     let hw_enc = crate::media_engine::detect_hw_h264_encoder();
@@ -299,14 +306,13 @@ pub async fn start_transcode(
             Some("h264_videotoolbox") => {
                 args.extend([
                     "-c:v".into(), "h264_videotoolbox".into(),
-                    "-realtime".into(), "1".into(),
                     "-allow_sw".into(), "1".into(),
                     "-pix_fmt".into(), "yuv420p".into(),
                     "-profile:v".into(), "high".into(),
                     "-b:v".into(), target_br.into(),
                     "-maxrate".into(), max_br.into(),
                     "-bufsize".into(), buf_sz.into(),
-                    "-g".into(), "96".into(),
+                    "-g".into(), "48".into(),
                 ]);
             }
             Some(win_hw) => {
@@ -316,7 +322,7 @@ pub async fn start_transcode(
                     "-b:v".into(), target_br.into(),
                     "-maxrate".into(), max_br.into(),
                     "-bufsize".into(), buf_sz.into(),
-                    "-g".into(), "96".into(),
+                    "-g".into(), "48".into(),
                 ]);
             }
             None => {
@@ -328,8 +334,8 @@ pub async fn start_transcode(
                     "-b:v".into(), target_br.into(),
                     "-maxrate".into(), max_br.into(),
                     "-bufsize".into(), buf_sz.into(),
-                    "-g".into(), "96".into(),
-                    "-keyint_min".into(), "96".into(),
+                    "-g".into(), "48".into(),
+                    "-keyint_min".into(), "48".into(),
                     "-sc_threshold".into(), "0".into(),
                 ]);
             }
@@ -367,7 +373,7 @@ pub async fn start_transcode(
         "-hls_time".into(), "4".into(),
         "-hls_list_size".into(), "20".into(),
         "-hls_delete_threshold".into(), "12".into(),
-        "-hls_flags".into(), "split_by_time+independent_segments+delete_segments+temp_file".into(),
+        "-hls_flags".into(), "independent_segments+delete_segments+temp_file".into(),
         "-hls_segment_filename".into(), segment_path_pattern,
         m3u8_path_str,
     ]);
