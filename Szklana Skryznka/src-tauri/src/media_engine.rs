@@ -463,10 +463,12 @@ pub fn compute_quality_score_unified(input: &QualityScoreInput<'_>) -> VideoQual
     let fps_pts: f32 = if fps >= 23.9 { 5.0 } else if fps >= 15.0 { 3.0 } else { 1.0 };
 
     let technical_visual = (res_pts + bitrate_pts + color_pts + fps_pts).clamp(0.0, 100.0);
-    // If Phase 2 visual frame sampling ran, blend 75% technical + 25% sampled visual quality
+    // If Phase 2 visual frame sampling ran with a finite score, blend 75% technical + 25% sampled visual quality
     let visual_quality = match input.visual_frame_score {
-        Some(v_score) => ((technical_visual * 0.75) + ((v_score as f32).clamp(0.0, 100.0) * 0.25)).clamp(0.0, 100.0),
-        None => technical_visual,
+        Some(v_score) if v_score.is_finite() => {
+            ((technical_visual * 0.75) + ((v_score as f32).clamp(0.0, 100.0) * 0.25)).clamp(0.0, 100.0)
+        }
+        _ => technical_visual,
     };
 
     // ── 2. AUDIO QUALITY (0 – 100, Weight 25%) ──────────────────────────────────
@@ -640,7 +642,13 @@ pub fn compute_quality_score_unified(input: &QualityScoreInput<'_>) -> VideoQual
         + (integrity * 0.05)
         + (archival_quality * 0.05);
 
-    let round1 = |v: f32| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+    let round1 = |v: f32| {
+        if !v.is_finite() {
+            0.0
+        } else {
+            (v.clamp(0.0, 100.0) * 10.0).round() / 10.0
+        }
+    };
     let overall = round1(overall_raw);
     let confidence = if input.visual_frame_score.is_some() && input.ebur128_loudness.is_some() {
         96.0

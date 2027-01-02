@@ -143,6 +143,8 @@ export interface ScheduleEntryDetails {
   end_time: string;
   is_locked: number;
   explanation?: string;
+  preferred_audio_track?: number | null;
+  preferred_subtitle_id?: string | null;
   item_title: string;
   media_type: string;
   duration: number;

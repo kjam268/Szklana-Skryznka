@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { SEASONAL_THEMES, getSeasonalIconUrl, type SeasonalTheme } from "../themes/seasonalThemes";
 import { useAppLanguage, t } from "../utils/i18n";
+import { useChannelStore } from "../store";
 
 interface SidebarProps {
   activeTab: string;
@@ -15,6 +16,7 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => {
   const uiLang = useAppLanguage();
+  const isOnAirPlaying = useChannelStore((s) => Boolean(s.playoutState?.active_entry));
   const [isCollapsed, setIsCollapsed] = useState(true);
   const [tmdbStatus, setTmdbStatus] = useState<"checking" | "connected" | "disconnected" | "none">("checking");
   const [omdbStatus, setOmdbStatus] = useState<"checking" | "connected" | "disconnected" | "none">("checking");
@@ -155,9 +157,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
         {/* Header Branding */}
         <div className="flex items-center p-4 border-b border-gray-800 justify-between overflow-hidden">
           <button
-            onClick={() => setIsCollapsed(!isCollapsed)}
-            className="flex items-center focus:outline-none text-left group transition-all"
-            title={isCollapsed ? "Expand Sidebar" : "Collapse Sidebar"}
+            onClick={() => setActiveTab("onair")}
+            className="flex items-center focus:outline-none text-left group transition-all cursor-pointer"
+            title="Go to On Air"
           >
             <img
               src={getSeasonalIconUrl(activeSeasonalTheme?.id)}
@@ -208,7 +210,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
                     isCollapsed ? "opacity-0 scale-x-0 w-0 pointer-events-none" : "opacity-100 scale-x-100 w-auto"
                   }`}>
                     <span className="whitespace-nowrap">{item.label}</span>
-                    {item.highlight && (
+                    {item.highlight && isOnAirPlaying && (
                       <span className="text-[9px] bg-onair/20 text-onair px-1.5 py-0.5 rounded font-sans tracking-wide animate-pulse flex-shrink-0">
                         ON AIR
                       </span>

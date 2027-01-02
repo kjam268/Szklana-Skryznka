@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo, useDeferredValue } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { Calendar, ChevronLeft, ChevronRight, Menu, Search, X, Film, Radio, Layout } from "lucide-react";
-import { useLibraryStore, useChannelStore, useNotificationStore, MediaItemDetails } from "../store";
+import { Calendar, ChevronLeft, ChevronRight, Menu, Search, X, Film, Radio, Layout, Subtitles } from "lucide-react";
+import { useLibraryStore, useChannelStore, useNotificationStore, MediaItemDetails, AudioStreamInfo, SubtitleRecordInfo } from "../store";
 import { TemplatesPanel } from "../components/TemplatesPanel";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useKeyBindings } from "../utils/keybindings";
@@ -16,6 +16,8 @@ export const Grid: React.FC = () => {
     end_time: string;
     is_locked: number;
     explanation: string | null;
+    preferred_audio_track?: number | null;
+    preferred_subtitle_id?: string | null;
     item_title: string;
     media_type: string;
     duration: number;
@@ -31,6 +33,39 @@ export const Grid: React.FC = () => {
   const activeChannelId = useChannelStore((s) => s.activeChannelId);
   const setActiveChannelId = useChannelStore((s) => s.setActiveChannelId);
   const showToast = useNotificationStore((state) => state.showToast);
+
+  // Per-entry Audio & Subtitle pre-selection modal state
+  const [trackModalEntry, setTrackModalEntry] = useState<ScheduleEntryDetails | null>(null);
+  const [modalAudioTracks, setModalAudioTracks] = useState<AudioStreamInfo[]>([]);
+  const [modalSubtitles, setModalSubtitles] = useState<SubtitleRecordInfo[]>([]);
+  const [modalLoadingTracks, setModalLoadingTracks] = useState(false);
+  const [modalSelectedAudio, setModalSelectedAudio] = useState<string>("auto");
+  const [modalSelectedSub, setModalSelectedSub] = useState<string>("auto");
+  const [modalSavingTracks, setModalSavingTracks] = useState(false);
+
+  const openTrackModal = useCallback(async (entry: ScheduleEntryDetails) => {
+    setTrackModalEntry(entry);
+    setModalSelectedAudio(entry.preferred_audio_track != null ? String(entry.preferred_audio_track) : "auto");
+    setModalSelectedSub(entry.preferred_subtitle_id ?? "auto");
+    setModalAudioTracks([]);
+    setModalSubtitles([]);
+    setModalLoadingTracks(true);
+    try {
+      const [subs, streams] = await Promise.all([
+        invoke<SubtitleRecordInfo[]>("get_media_subtitles", {
+          mediaItemId: entry.media_item_id,
+          filePath: entry.file_path || null,
+        }).catch(() => []),
+        entry.file_path
+          ? invoke<{ audio: AudioStreamInfo[] }>("list_media_streams", { path: entry.file_path }).catch(() => ({ audio: [] }))
+          : Promise.resolve({ audio: [] }),
+      ]);
+      setModalSubtitles(subs || []);
+      setModalAudioTracks(streams?.audio || []);
+    } finally {
+      setModalLoadingTracks(false);
+    }
+  }, []);
 
 
 
@@ -493,13 +528,32 @@ export const Grid: React.FC = () => {
             className="w-full h-full overflow-auto scrollbar-thin"
           >
             <div className="min-w-[1250px] flex flex-col">
-              {/* Header row — day columns with gap-fill button */}
+              {/* Header row — day columns with gentle current-day highlight */}
               <div className="flex border-b border-gray-800 bg-gray-900/90 sticky top-0 z-30">
                 {weekDays.map((day, idx) => {
+                  const now = new Date();
+                  const isToday =
+                    day.getFullYear() === now.getFullYear() &&
+                    day.getMonth() === now.getMonth() &&
+                    day.getDate() === now.getDate();
                   return (
-                    <div key={idx} className="flex-1 p-2 text-center border-r border-gray-800 text-xs font-bold select-none">
-                      <div className="text-accent leading-tight">
-                        {day.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }).toUpperCase()}
+                    <div
+                      key={idx}
+                      className={`flex-1 p-2 text-center border-r border-gray-800 text-xs font-bold select-none transition-colors ${
+                        isToday
+                          ? "bg-accent/15 border-b-2 border-b-accent"
+                          : ""
+                      }`}
+                    >
+                      <div className="flex items-center justify-center gap-1.5 leading-tight">
+                        <span className={isToday ? "text-white" : "text-accent"}>
+                          {day.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }).toUpperCase()}
+                        </span>
+                        {isToday && (
+                          <span className="text-[8px] font-mono font-black tracking-wider px-1.5 py-0.5 rounded bg-accent/25 text-accent border border-accent/40">
+                            TODAY
+                          </span>
+                        )}
                       </div>
                     </div>
                   );
@@ -508,13 +562,22 @@ export const Grid: React.FC = () => {
 
               {/* Grid slots cells */}
               <div className="flex">
-                {weekDays.map((_dayDate, dayIdx) => {
+                {weekDays.map((dayDate, dayIdx) => {
                   const { dayStart, dayEnd, dayEntries, coveredSlots, entryLayouts } = weekDayData[dayIdx];
+                  const now = new Date();
+                  const isTodayCol =
+                    dayDate.getFullYear() === now.getFullYear() &&
+                    dayDate.getMonth() === now.getMonth() &&
+                    dayDate.getDate() === now.getDate();
 
                   return (
                     <div 
                       key={dayIdx} 
-                      className="flex-1 flex flex-col relative border-r border-gray-900"
+                      className={`flex-1 flex flex-col relative border-r border-gray-900 transition-colors ${
+                        isTodayCol
+                          ? "bg-accent/[0.045] ring-1 ring-inset ring-accent/25"
+                          : ""
+                      }`}
                     >
                       {/* Grid cells */}
                       {Array.from({ length: 48 }, (_, slotIdx) => {
@@ -860,7 +923,26 @@ export const Grid: React.FC = () => {
                                   {details.media_type}
                                 </span>
                               )}
+                              {(details.preferred_audio_track != null ||
+                                (details.preferred_subtitle_id != null && details.preferred_subtitle_id !== "")) && (
+                                <span className="text-[7px] uppercase tracking-wider bg-emerald-500/20 border border-emerald-500/40 px-1.5 py-0.5 rounded font-bold text-emerald-300 font-mono">
+                                  AUD/SUB SET
+                                </span>
+                              )}
                             </div>
+
+                            {/* Audio & Subtitle pre-selector button */}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openTrackModal(details);
+                              }}
+                              title="Select Audio Language & Subtitles for this broadcast"
+                              className="absolute top-1 left-1 p-1 rounded bg-black/50 text-gray-300 hover:text-accent hover:bg-black/80 opacity-0 group-hover/card:opacity-100 transition-all cursor-pointer z-20"
+                            >
+                              <Subtitles size={11} />
+                            </button>
 
                             {/* Delete button */}
                             <button
@@ -1155,6 +1237,123 @@ export const Grid: React.FC = () => {
             fetchSchedule();
           }}
         />
+      )}
+
+      {/* PER-ENTRY AUDIO & SUBTITLE PRE-SELECTION MODAL */}
+      {trackModalEntry && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setTrackModalEntry(null)}
+        >
+          <div
+            className="w-full max-w-md bg-gray-950 border border-accent/40 rounded-xl p-5 shadow-2xl space-y-4 font-mono"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2 border-b border-gray-800 pb-3">
+              <div className="min-w-0">
+                <p className="text-[9px] font-bold uppercase tracking-widest text-accent flex items-center gap-1.5">
+                  <Subtitles size={12} />
+                  <span>BROADCAST AUDIO &amp; SUBTITLES</span>
+                </p>
+                <p className="text-xs font-bold text-gray-100 truncate mt-1">{trackModalEntry.item_title}</p>
+                <p className="text-[10px] text-gray-500">
+                  {new Date(trackModalEntry.start_time).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false })}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTrackModalEntry(null)}
+                className="text-gray-500 hover:text-gray-200 p-1 rounded hover:bg-gray-900 cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {modalLoadingTracks ? (
+              <div className="py-6 text-center text-xs text-gray-500">Probing audio &amp; subtitle tracks…</div>
+            ) : (
+              <div className="space-y-3">
+                <div>
+                  <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">
+                    Audio Language
+                  </label>
+                  <select
+                    value={modalSelectedAudio}
+                    onChange={(e) => setModalSelectedAudio(e.target.value)}
+                    className="w-full bg-gray-900 border border-gray-800 focus:border-accent rounded px-2.5 py-2 text-xs text-gray-200 focus:outline-none cursor-pointer"
+                  >
+                    <option value="auto">Auto (Station Default)</option>
+                    {modalAudioTracks.map((trk) => {
+                      const lang = trk.language && trk.language !== "und" ? trk.language.toUpperCase() : "UND";
+                      const layout = trk.channel_layout || (trk.channels === 1 ? "Mono" : trk.channels >= 6 ? "5.1" : "Stereo");
+                      const label = `${lang} · ${layout} · ${trk.codec_name.toUpperCase()}${trk.title ? ` — ${trk.title}` : ""}`;
+                      return (
+                        <option key={trk.index} value={String(trk.index)}>
+                          {label}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-bold text-gray-400 uppercase block mb-1">
+                    Subtitles
+                  </label>
+                  <select
+                    value={modalSelectedSub}
+                    onChange={(e) => setModalSelectedSub(e.target.value)}
+                    className="w-full bg-gray-900 border border-gray-800 focus:border-accent rounded px-2.5 py-2 text-xs text-gray-200 focus:outline-none cursor-pointer"
+                  >
+                    <option value="auto">Auto (Station Default)</option>
+                    <option value="off">Off (Disabled)</option>
+                    {modalSubtitles.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-800">
+              <button
+                type="button"
+                onClick={() => setTrackModalEntry(null)}
+                className="px-3 py-1.5 text-[10px] font-bold text-gray-400 hover:text-gray-200 border border-gray-800 rounded cursor-pointer"
+              >
+                CANCEL
+              </button>
+              <button
+                type="button"
+                disabled={modalSavingTracks || modalLoadingTracks}
+                onClick={async () => {
+                  setModalSavingTracks(true);
+                  try {
+                    const audioVal = modalSelectedAudio === "auto" ? null : parseInt(modalSelectedAudio, 10);
+                    const subVal = modalSelectedSub === "auto" ? null : modalSelectedSub;
+                    await invoke("update_schedule_entry_tracks", {
+                      entryId: trackModalEntry.id,
+                      preferredAudioTrack: Number.isFinite(audioVal as number) ? audioVal : null,
+                      preferredSubtitleId: subVal,
+                    });
+                    showToast(`Saved audio & subtitle pre-selection for "${trackModalEntry.item_title}"`, "success");
+                    setTrackModalEntry(null);
+                    fetchSchedule();
+                  } catch (err) {
+                    showToast(`Failed to save tracks: ${err}`, "error");
+                  } finally {
+                    setModalSavingTracks(false);
+                  }
+                }}
+                className="px-3.5 py-1.5 text-[10px] font-bold bg-accent text-background hover:bg-accent/90 rounded transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {modalSavingTracks ? "SAVING…" : "SAVE SELECTION"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -600,7 +600,8 @@ pub fn run() {
                     let mut sub_quota_backoff_until: Option<std::time::Instant> = None;
 
                     // Startup self-heal: re-queue any files previously probed with missing ffmpeg/ffprobe
-                    // (saved as lowercase 'unknown' with duration = 0) so Phase 1 + Phase 2 restore real duration & VQS.
+                    // (saved as lowercase 'unknown' with duration = 0) or affected by NaN->NULL VQS scores
+                    // so Phase 1 + Phase 2 restore real duration & VQS automatically.
                     if let Ok(requeued) = sqlx::query(
                         "UPDATE media_files SET video_codec = 'Unknown', quality_score_done = 0 \
                          WHERE LOWER(COALESCE(video_codec, '')) = 'unknown' AND duration = 0"
@@ -616,6 +617,27 @@ pub fn run() {
                             let _ = sqlx::query(
                                 "DELETE FROM analysis_jobs WHERE media_file_id IN \
                                  (SELECT id FROM media_files WHERE video_codec = 'Unknown' AND duration = 0)"
+                            )
+                            .execute(&worker_pool)
+                            .await;
+                        }
+                    }
+
+                    if let Ok(requeued_vqs) = sqlx::query(
+                        "UPDATE media_files SET quality_score_done = 0 \
+                         WHERE (quality_score IS NULL OR quality_score <= 0.0) AND quality_score_done = 1 AND duration > 0"
+                    )
+                    .execute(&worker_pool)
+                    .await
+                    {
+                        if requeued_vqs.rows_affected() > 0 {
+                            tracing::info!(
+                                "Self-heal: re-queued {} media file(s) with NULL/0 VQS for fresh scoring",
+                                requeued_vqs.rows_affected()
+                            );
+                            let _ = sqlx::query(
+                                "DELETE FROM analysis_jobs WHERE media_file_id IN \
+                                 (SELECT id FROM media_files WHERE (quality_score IS NULL OR quality_score <= 0.0) AND quality_score_done = 0)"
                             )
                             .execute(&worker_pool)
                             .await;
@@ -1768,6 +1790,7 @@ pub fn run() {
             commands::create_schedule,
             commands::update_schedule,
             commands::delete_schedule_entry,
+            commands::update_schedule_entry_tracks,
             commands::apply_template,
             commands::get_current_program,
             commands::get_next_program,

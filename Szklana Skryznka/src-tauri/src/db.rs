@@ -130,6 +130,9 @@ pub async fn run_db_migrations(pool: &SqlitePool) -> Result<(), Box<dyn std::err
     add_column_if_missing(pool, "media_items", "imdb_id", "TEXT").await;
     add_column_if_missing(pool, "media_items", "play_count", "INTEGER DEFAULT 0").await;
 
+    add_column_if_missing(pool, "schedule_entries", "preferred_audio_track", "INTEGER").await;
+    add_column_if_missing(pool, "schedule_entries", "preferred_subtitle_id", "TEXT").await;
+
     Ok(())
 }
 

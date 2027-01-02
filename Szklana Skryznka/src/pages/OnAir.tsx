@@ -269,8 +269,10 @@ export const OnAir: React.FC = () => {
         const start = new Date();
         start.setHours(0, 0, 0, 0);
         const startIso = start.toISOString();
-        const end = new Date();
-        end.setHours(23, 59, 59, 999);
+        // Cover the full broadcast day including late-night programs extending to 06:59 next morning
+        const end = new Date(start);
+        end.setDate(end.getDate() + 1);
+        end.setHours(6, 59, 59, 999);
         const endIso = end.toISOString();
 
         const channelId = activeChannelId || channels[0]?.id || "chan_default";
@@ -334,6 +336,18 @@ export const OnAir: React.FC = () => {
       .then((res) => {
         if (cancelled) return;
         setSubtitles(res || []);
+        // Honor pre-shot subtitle selection from The Grid / Schedule Lineup first
+        if (activeEntry.preferred_subtitle_id === "off") {
+          setSelectedSubtitleId("off");
+          return;
+        }
+        if (
+          activeEntry.preferred_subtitle_id &&
+          res?.some((s) => s.id === activeEntry.preferred_subtitle_id)
+        ) {
+          setSelectedSubtitleId(activeEntry.preferred_subtitle_id);
+          return;
+        }
         const prefSub = res?.find(s => s.language?.toLowerCase().startsWith(defaultSubLang));
         const defaultSub = prefSub || res?.find(s => s.is_default === 1) || res?.[0];
         setSelectedSubtitleId(defaultSub ? defaultSub.id : "off");
@@ -351,8 +365,15 @@ export const OnAir: React.FC = () => {
           if (cancelled) return;
           const audioTracks = streams.audio || [];
           setAvailableAudioTracks(audioTracks);
-          // Pre-select preferred language track, or default track, or first track
-          const prefIdx = audioTracks.findIndex(t => t.language?.toLowerCase().startsWith(defaultAudioLang));
+          // Pre-select pre-shot audio track from The Grid / Lineup first, then preferred language, then default
+          const preShotIdx =
+            activeEntry.preferred_audio_track != null
+              ? audioTracks.findIndex((t) => t.index === activeEntry.preferred_audio_track)
+              : -1;
+          const prefIdx =
+            preShotIdx >= 0
+              ? preShotIdx
+              : audioTracks.findIndex((t) => t.language?.toLowerCase().startsWith(defaultAudioLang));
           const defaultIdx = prefIdx >= 0 ? prefIdx : audioTracks.findIndex(t => t.is_default);
           setSelectedAudioTrackIdx(defaultIdx >= 0 ? defaultIdx : 0);
         })
@@ -1438,12 +1459,17 @@ export const OnAir: React.FC = () => {
               </span>
             </div>
 
-            {/* Scrollable Schedule Queue */}
+            {/* Scrollable Schedule Queue (Full Broadcast Day) */}
             <div className="flex-1 overflow-y-auto space-y-2 pr-1 min-h-0">
               {comingPrograms.length > 0 ? (
                 comingPrograms.map((program) => {
                   const isActive = activeEntry && program.id === activeEntry.id;
                   const isSelected = selectedInspectorItem?.id === program.id;
+                  const nowMs = Date.now();
+                  const isAired = !isActive && new Date(program.end_time).getTime() < nowMs;
+                  const hasPreShot =
+                    program.preferred_audio_track != null ||
+                    (program.preferred_subtitle_id != null && program.preferred_subtitle_id !== "");
                   return (
                     <div 
                       key={program.id}
@@ -1452,21 +1478,38 @@ export const OnAir: React.FC = () => {
                           ? "bg-onair/10 border-onair/50 shadow-[0_0_12px_rgba(249,115,22,0.15)]" 
                           : isSelected
                           ? "bg-accent/10 border-accent/60"
+                          : isAired
+                          ? "bg-panel/40 border-gray-800/50 opacity-65 hover:opacity-100 hover:border-gray-700"
                           : "bg-panel/80 border-gray-800/80 hover:border-accent/40 hover:bg-panel"
                       }`}
                       onClick={() => setSelectedInspectorItem(program)}
                       onMouseEnter={() => setHoveredItem(program)}
                       onMouseLeave={() => setHoveredItem(null)}
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-1.5">
                         <div className="text-[10px] text-gray-500 font-mono font-bold">
                           {new Date(program.start_time).toLocaleTimeString("en-US", { hour: '2-digit', minute: '2-digit', hour12: false })} - {new Date(program.end_time).toLocaleTimeString("en-US", { hour: '2-digit', minute: '2-digit', hour12: false })}
                         </div>
-                        {isActive && (
-                          <div className="text-[8.5px] font-black text-onair bg-onair/20 px-1.5 py-0.5 rounded tracking-widest animate-pulse">
-                            ON AIR NOW
-                          </div>
-                        )}
+                        <div className="flex items-center gap-1">
+                          {hasPreShot && (
+                            <span className="text-[8px] font-mono font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-500/35 px-1.5 py-0.5 rounded uppercase">
+                              PRE-SHOT
+                            </span>
+                          )}
+                          {isActive ? (
+                            <div className="text-[8.5px] font-black text-onair bg-onair/20 px-1.5 py-0.5 rounded tracking-widest animate-pulse">
+                              ON AIR NOW
+                            </div>
+                          ) : isAired ? (
+                            <div className="text-[8px] font-mono font-bold text-gray-500 bg-gray-900 px-1.5 py-0.5 rounded">
+                              AIRED
+                            </div>
+                          ) : (
+                            <div className="text-[8px] font-mono font-bold text-accent/80 bg-accent/10 px-1.5 py-0.5 rounded">
+                              UP NEXT
+                            </div>
+                          )}
+                        </div>
                       </div>
 
                       <div className={`text-xs font-bold mt-1 line-clamp-1 ${isActive ? "text-gray-100" : "text-gray-300"}`}>
@@ -1480,7 +1523,7 @@ export const OnAir: React.FC = () => {
                           </span>
                           <span>{formatRuntime(program.duration)}</span>
                         </div>
-                        <span className="text-gray-600 hover:text-accent text-[8.5px]">Click to inspect</span>
+                        <span className="text-gray-600 hover:text-accent text-[8.5px]">Click to pre-set audio/subs</span>
                       </div>
                     </div>
                   );
@@ -1528,26 +1571,50 @@ export const OnAir: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Language & Subtitles Selection for Inspected Movie */}
+                {/* Language & Subtitles Selection for Inspected Movie (Live or Pre-Shot) */}
                 <div className="grid grid-cols-2 gap-2 pt-1 border-t border-gray-800/70 font-sans text-xs">
                   {/* Audio Track Selector */}
                   <div>
                     <label className="text-[8.5px] font-bold text-gray-500 uppercase block mb-1">
-                      Audio Track
+                      Audio Track {activeEntry?.id !== inspectTarget.id ? "(Pre-Shot)" : ""}
                     </label>
                     <select
-                      value={
-                        activeEntry?.id === inspectTarget.id
-                          ? String(selectedAudioTrackIdx)
-                          : "0"
-                      }
-                      onChange={(e) => {
+                      value={(() => {
+                        const tracks = activeEntry?.id === inspectTarget.id ? availableAudioTracks : inspectorAudioTracks;
+                        if (activeEntry?.id === inspectTarget.id) return String(selectedAudioTrackIdx);
+                        if (inspectTarget.preferred_audio_track != null) {
+                          const idx = tracks.findIndex((t) => t.index === inspectTarget.preferred_audio_track);
+                          if (idx >= 0) return String(idx);
+                        }
+                        return "0";
+                      })()}
+                      onChange={async (e) => {
                         const i = parseInt(e.target.value, 10);
                         const tracks = activeEntry?.id === inspectTarget.id
                           ? availableAudioTracks
                           : inspectorAudioTracks;
                         const trk = tracks[i];
-                        if (trk && activeEntry?.id === inspectTarget.id) {
+                        if (!trk) return;
+                        try {
+                          await invoke("update_schedule_entry_tracks", {
+                            entryId: inspectTarget.id,
+                            preferredAudioTrack: trk.index,
+                            preferredSubtitleId: inspectTarget.preferred_subtitle_id ?? null,
+                          });
+                          setComingPrograms((prev) =>
+                            prev.map((p) =>
+                              p.id === inspectTarget.id ? { ...p, preferred_audio_track: trk.index } : p
+                            )
+                          );
+                          setSelectedInspectorItem((prev) =>
+                            prev && prev.id === inspectTarget.id
+                              ? { ...prev, preferred_audio_track: trk.index }
+                              : prev
+                          );
+                        } catch (err) {
+                          console.error("Failed to save pre-shot audio track:", err);
+                        }
+                        if (activeEntry?.id === inspectTarget.id) {
                           handleAudioTrackSelect(trk, i);
                         }
                       }}
@@ -1562,12 +1629,35 @@ export const OnAir: React.FC = () => {
                   {/* Subtitles Selector */}
                   <div>
                     <label className="text-[8.5px] font-bold text-gray-500 uppercase block mb-1">
-                      Subtitles
+                      Subtitles {activeEntry?.id !== inspectTarget.id ? "(Pre-Shot)" : ""}
                     </label>
                     <select
-                      value={activeEntry?.id === inspectTarget.id ? selectedSubtitleId : (inspectorSubtitles[0]?.id || "off")}
-                      onChange={(e) => {
+                      value={
+                        activeEntry?.id === inspectTarget.id
+                          ? selectedSubtitleId
+                          : inspectTarget.preferred_subtitle_id ?? (inspectorSubtitles[0]?.id || "off")
+                      }
+                      onChange={async (e) => {
                         const val = e.target.value;
+                        try {
+                          await invoke("update_schedule_entry_tracks", {
+                            entryId: inspectTarget.id,
+                            preferredAudioTrack: inspectTarget.preferred_audio_track ?? null,
+                            preferredSubtitleId: val,
+                          });
+                          setComingPrograms((prev) =>
+                            prev.map((p) =>
+                              p.id === inspectTarget.id ? { ...p, preferred_subtitle_id: val } : p
+                            )
+                          );
+                          setSelectedInspectorItem((prev) =>
+                            prev && prev.id === inspectTarget.id
+                              ? { ...prev, preferred_subtitle_id: val }
+                              : prev
+                          );
+                        } catch (err) {
+                          console.error("Failed to save pre-shot subtitle:", err);
+                        }
                         if (activeEntry?.id === inspectTarget.id) {
                           setSelectedSubtitleId(val);
                         }

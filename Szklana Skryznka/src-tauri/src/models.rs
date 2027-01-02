@@ -126,6 +126,10 @@ pub struct ScheduleEntry {
     pub end_time: DateTime<Utc>,
     pub is_locked: i32, // 0 = false, 1 = true
     pub explanation: Option<String>,
+    #[sqlx(default)]
+    pub preferred_audio_track: Option<i32>,
+    #[sqlx(default)]
+    pub preferred_subtitle_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]

@@ -1044,6 +1044,27 @@ pub async fn delete_schedule_entry(pool: DbState<'_>, entry_id: String) -> Resul
 }
 
 #[tauri::command]
+pub async fn update_schedule_entry_tracks(
+    window: tauri::WebviewWindow,
+    pool: DbState<'_>,
+    entry_id: String,
+    preferred_audio_track: Option<i32>,
+    preferred_subtitle_id: Option<String>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    sqlx::query(
+        "UPDATE schedule_entries SET preferred_audio_track = $1, preferred_subtitle_id = $2 WHERE id = $3"
+    )
+    .bind(preferred_audio_track)
+    .bind(preferred_subtitle_id)
+    .bind(&entry_id)
+    .execute(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn apply_template(
     pool: DbState<'_>,
     channel_id: String,
@@ -1503,6 +1524,7 @@ pub async fn get_schedule_entries(
     // Prefer modern playable codecs over legacy codecs, then highest VQS when multiple files exist.
     let rows = sqlx::query(
         "SELECT se.id, se.schedule_id, se.media_item_id, se.start_time, se.end_time, se.is_locked, se.explanation, \
+         se.preferred_audio_track, se.preferred_subtitle_id, \
          mi.title, mi.media_type, mi.runtime, mi.poster_path, mi.backdrop_path, mi.synopsis, mi.year, \
          (SELECT mf.file_path FROM media_files mf WHERE mf.media_item_id = mi.id \
           ORDER BY CASE WHEN LOWER(COALESCE(mf.video_codec, '')) LIKE '%av1%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%hevc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.265%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%h.264%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%avc%' OR LOWER(COALESCE(mf.video_codec, '')) LIKE '%vp9%' THEN 1 ELSE 0 END DESC, COALESCE(mf.quality_score, 0.0) DESC LIMIT 1) AS file_path, \
@@ -1537,6 +1559,8 @@ pub async fn get_schedule_entries(
                 end_time: row.get("end_time"),
                 is_locked: row.get("is_locked"),
                 explanation: row.get("explanation"),
+                preferred_audio_track: row.get("preferred_audio_track"),
+                preferred_subtitle_id: row.get("preferred_subtitle_id"),
             };
             ScheduleEntryDetails {
                 entry,
